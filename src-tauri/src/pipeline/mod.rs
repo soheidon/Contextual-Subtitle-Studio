@@ -9,6 +9,8 @@
 //! (`css-asr-*`) and never shares, overwrites, or deletes ASR-Composer images.
 
 pub mod chunking;
+pub mod diarization;
+pub mod media;
 pub mod runner;
 pub mod subtitle_export;
 pub mod types;
@@ -16,6 +18,14 @@ pub mod types;
 pub use chunking::{
     build_asr_chunks, count_concurrent_lines_at, split_into_subtitle_cues, AsrChunk,
     SubtitleSplitResult,
+};
+pub use diarization::{
+    build_diarization_artifact, derive_audio_segments_from_activities, parse_rttm,
+    DiarizationArtifact,
+};
+pub use media::{
+    build_ffmpeg_extract_wav_args, build_nemo_diarize_args, create_job_work_dir, extract_pcm_wav,
+    validate_run_id,
 };
 pub use runner::{
     PipelineStage, SequentialPipelineRunner, StageEvent, StageExecutor, StageKind, StageStatus,
