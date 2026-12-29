@@ -7,9 +7,14 @@ and structured JSON output contracts.
 ## Local Build Commands (Windows / CUDA 12.6, VRAM 16GB)
 
 ```powershell
+# Phase 1A (Mandarin / Cantonese)
 docker build -t css-asr-qwen3-asr:cu126 runtime/qwen3-asr
 docker build -t css-asr-firered-asr2-aed:cu126 runtime/firered-asr2-aed
 docker build -t css-asr-forced-aligner:cu126 runtime/forced-aligner
+
+# Phase 1B (Korean)
+docker build -t css-asr-qwen3-asr-ko:cu126 runtime/qwen3-asr-ko
+docker build -t css-asr-whisper-medium-komixv2:cu126 runtime/whisper-medium-komixv2
 ```
 
 ## Notes
