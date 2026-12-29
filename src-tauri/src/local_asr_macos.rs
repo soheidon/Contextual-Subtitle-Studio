@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Notify};
 
 pub const PINNED_PYTHON_VERSION: &str = "3.11.18";
 const MACOS_ENV_META_FILENAME: &str = "env-meta.json";
-const KEYCHAIN_SERVICE: &str = "com.asrcomposer.app";
+const KEYCHAIN_SERVICE: &str = "com.contextualsubtitlestudio.app";
 const KEYCHAIN_HF_TOKEN_ACCOUNT: &str = "hf_token";
 
 #[derive(Debug, Clone)]

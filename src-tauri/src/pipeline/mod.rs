@@ -1,0 +1,30 @@
+//! v0.6.0 Phase 1A/1B/2 drama subtitle pipeline core.
+//!
+//! Strictly separates:
+//! - Phase 1A: Mandarin (`zh-CN`) end-to-end ASR + diarization/VAD + Forced Alignment + SRT/ASS
+//! - Phase 1B: Cantonese (`yue-Hant-HK`) and Korean (`ko-KR`) expansion
+//! - Phase 2:  LLM integration/correction, re-alignment, and contextual Japanese translation
+//!
+//! Contextual Subtitle Studio uses its own ASR image/environment namespace
+//! (`css-asr-*`) and never shares, overwrites, or deletes ASR-Composer images.
+
+pub mod chunking;
+pub mod runner;
+pub mod subtitle_export;
+pub mod types;
+
+pub use chunking::{
+    build_asr_chunks, count_concurrent_lines_at, split_into_subtitle_cues, AsrChunk,
+    SubtitleSplitResult,
+};
+pub use runner::{
+    PipelineStage, SequentialPipelineRunner, StageEvent, StageExecutor, StageKind, StageStatus,
+};
+pub use subtitle_export::{
+    build_phase_output_names, render_ass, render_srt, PhaseOutputNames,
+};
+pub use types::{
+    AlignmentResult, AlignmentStatus, AsrCandidate, AsrToken, AudioSegment, ChunkingParams,
+    CorrectionResult, DiarizationBackend, LanguageProfile, OverlapRegion, PipelinePhase,
+    PipelineResult, SpeakerActivity, SubtitleCue,
+};

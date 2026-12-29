@@ -126,6 +126,8 @@ fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str, &'sta
     ]
 }
 
+pub const CSS_ASR_IMAGE_PREFIX: &str = "css-asr-";
+
 pub fn resolve_asr_image_name(engine: &str, variant: &str) -> Result<String, String> {
     if !default_engine_defs().iter().any(|(e, _, _, _)| *e == engine) {
         return Err(format!("未知のASRエンジンです: {engine}"));
@@ -134,7 +136,7 @@ pub fn resolve_asr_image_name(engine: &str, variant: &str) -> Result<String, Str
         "cpu" => "cpu",
         _ => "cu126",
     };
-    Ok(format!("asr-composer-{engine}:{tag}"))
+    Ok(format!("{CSS_ASR_IMAGE_PREFIX}{engine}:{tag}"))
 }
 
 #[cfg(test)]
@@ -660,7 +662,7 @@ fn build_engine_statuses(docker: &DockerStatus, variant: &str) -> Vec<LocalAsrEn
             installed: false,
             needs_update: false,
             image_name: resolve_asr_image_name(engine, variant)
-                .unwrap_or_else(|_| format!("asr-composer-{engine}:cu126")),
+                .unwrap_or_else(|_| format!("{CSS_ASR_IMAGE_PREFIX}{engine}:cu126")),
             image_id: None,
             environment_version: None,
             expected_environment_version: Some(env_ver.to_string()),
@@ -963,10 +965,11 @@ mod tests {
     #[test]
     fn test_docker_command_builders_and_validation() {
         let image = engine_image_name("reazonspeech").unwrap();
-        assert_eq!(image, "asr-composer-reazonspeech:cu126");
+        assert_eq!(image, "css-asr-reazonspeech:cu126");
+        assert!(!image.starts_with("asr-composer-"));
         assert_eq!(
             resolve_asr_image_name("qwen3-asr", "cpu").unwrap(),
-            "asr-composer-qwen3-asr:cpu"
+            "css-asr-qwen3-asr:cpu"
         );
         assert!(engine_image_name("unknown-engine").is_err());
 

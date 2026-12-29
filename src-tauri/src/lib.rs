@@ -13,6 +13,7 @@ pub mod log;
 pub mod mcp_api_settings;
 pub mod merge;
 pub mod ollama_runtime;
+pub mod pipeline;
 pub mod process_runner;
 pub mod project;
 pub mod scraper;
