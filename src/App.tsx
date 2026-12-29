@@ -14,11 +14,13 @@ import SettingsPanel from "./components/settings/SettingsPanel";
 import { TranscribePage } from "./features/transcribe";
 import { useLlmStore } from "./stores/useLlmStore";
 import { useAppLogStore } from "./stores/useAppLogStore";
+import { applyAccentTheme, getStoredAccentTheme } from "./lib/theme";
 import "./App.css";
 
 function Init() {
   const refresh = useLlmStore((s) => s.refresh);
   useEffect(() => {
+    applyAccentTheme(getStoredAccentTheme());
     refresh();
   }, [refresh]);
 

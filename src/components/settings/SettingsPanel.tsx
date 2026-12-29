@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeft, KeyRound, Terminal, Monitor, Mic, Cpu, Server } from "lucide-react";
+import { KeyRound, Terminal, Monitor, Mic, Cpu, Server, RotateCcw } from "lucide-react";
 import {
   getServiceSettings,
   saveServiceSettings,
 } from "../../lib/tauri";
+import {
+  getStoredAccentTheme,
+  setAccentTheme,
+  type AccentTheme,
+} from "../../lib/theme";
 import ServiceSettingsPanel from "./ServiceSettings";
 import { CliToolsSettingsPanel } from "../../features/cli-tools";
 import { McpApiSettingsPanel } from "../../features/mcp-api-settings";
@@ -26,31 +30,11 @@ const SETTINGS_TABS = [
 type TabId = (typeof SETTINGS_TABS)[number]["id"];
 
 export default function SettingsPanel() {
-  const navigate = useNavigate();
-  const location = useLocation();
   const [activeTab, setActiveTab] = useState<TabId>("display");
-
-  const handleBack = () => {
-    const from = (location.state as { from?: string } | null)?.from;
-    if (typeof from === "string" && from.startsWith("/") && !from.startsWith("/settings")) {
-      navigate(from);
-    } else {
-      navigate("/");
-    }
-  };
 
   return (
     <div className="settings-layout">
       <aside className="settings-sidebar" aria-label="設定メニュー">
-        <button
-          type="button"
-          className="settings-back-btn"
-          onClick={handleBack}
-        >
-          <ArrowLeft size={16} />
-          <span>戻る</span>
-        </button>
-        <h2 className="settings-sidebar-title">設定</h2>
         <nav className="settings-nav">
           {SETTINGS_TABS.map((tab) => {
             const Icon = tab.icon;
@@ -96,6 +80,7 @@ export default function SettingsPanel() {
       {/* ---- Display tab ---- */}
       {activeTab === "display" && (
         <>
+          <ThemeSettingsCard />
           <DisplaySettingsTab />
           {/* ---- About ---- */}
           <div className="card">
@@ -107,9 +92,9 @@ export default function SettingsPanel() {
                 lineHeight: 1.6,
               }}
             >
-              Contextual Subtitle Studio — ドラマ特化の英語→日本語字幕翻訳ツール
+              Contextual Subtitle Studioは、中国語（標準語）・広東語・韓国語の映像・音声から日本語字幕を生成するアプリケーションである。
               <br />
-              バージョン 0.2.1
+              ASR-Composerと同様に、2系統の音声認識（ASR）の結果を大規模言語モデル（LLM）によって統合する。さらに、固有名詞などの辞書情報や作品の背景情報を参照することで、文脈を考慮したトランスクリプト（文字起こし原稿）を作成し、日本語字幕へと変換する。
             </p>
           </div>
         </>
@@ -120,24 +105,42 @@ export default function SettingsPanel() {
   );
 }
 
-// ---- small render helpers ----
+// ---- Accent theme settings card ----
 
-function FieldLabel({ children }: { children: string }) {
-  return <label className="form-label" style={{ marginBottom: 0 }}>{children}</label>;
-}
+const ACCENT_THEME_OPTIONS: Array<{ id: AccentTheme; label: string }> = [
+  { id: "blue", label: "ブルー" },
+  { id: "orange", label: "オレンジ" },
+];
 
-function FieldGrid({ children }: { children: React.ReactNode }) {
+function ThemeSettingsCard() {
+  const [theme, setTheme] = useState<AccentTheme>(() => getStoredAccentTheme());
+
+  const handleSelect = (next: AccentTheme) => {
+    setTheme(next);
+    setAccentTheme(next);
+  };
+
   return (
-    <div
-      style={{
-        display: "grid",
-        gridTemplateColumns: "120px 1fr auto",
-        gap: 12,
-        alignItems: "center",
-        marginBottom: 12,
-      }}
-    >
-      {children}
+    <div className="card theme-picker-card">
+      <span className="theme-picker-label">カラーテーマ</span>
+      <div className="theme-segmented" role="radiogroup" aria-label="カラーテーマ">
+        {ACCENT_THEME_OPTIONS.map((opt) => {
+          const active = theme === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              className={`theme-segmented-option${active ? " active" : ""}`}
+              onClick={() => handleSelect(opt.id)}
+            >
+              <span className={`theme-picker-swatch ${opt.id}`} aria-hidden="true" />
+              <span>{opt.label}</span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -147,11 +150,15 @@ function FieldGrid({ children }: { children: React.ReactNode }) {
 const DEFAULT_SPLASH_ENABLED = true;
 const DEFAULT_SPLASH_DURATION_MS = 2000;
 
+function clampSplashDuration(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_SPLASH_DURATION_MS;
+  return Math.min(10000, Math.max(500, Math.round(value)));
+}
+
 function DisplaySettingsTab() {
   const [enabled, setEnabled] = useState(DEFAULT_SPLASH_ENABLED);
   const [duration, setDuration] = useState(DEFAULT_SPLASH_DURATION_MS);
   const [message, setMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -161,86 +168,85 @@ function DisplaySettingsTab() {
         if (cancelled) return;
         setEnabled(settings.splash_enabled ?? DEFAULT_SPLASH_ENABLED);
         setDuration(settings.splash_duration_ms ?? DEFAULT_SPLASH_DURATION_MS);
-        setLoaded(true);
       } catch {
-        setLoaded(true);
+        // Keep defaults if settings fail to load
       }
     })();
     return () => { cancelled = true; };
   }, []);
 
-  const handleSave = async () => {
+  const persistSplash = async (nextEnabled: boolean, nextDuration: number) => {
     try {
       const current = await getServiceSettings();
       await saveServiceSettings({
         ...current,
-        splash_enabled: enabled,
-        splash_duration_ms: duration,
+        splash_enabled: nextEnabled,
+        splash_duration_ms: nextDuration,
       });
-      setMessage({ type: "ok", text: "保存しました。" });
+      setMessage(null);
     } catch (e) {
       setMessage({ type: "err", text: `保存に失敗しました: ${e}` });
     }
-    setTimeout(() => setMessage(null), 4000);
+  };
+
+  const handleToggleEnabled = (nextEnabled: boolean) => {
+    setEnabled(nextEnabled);
+    void persistSplash(nextEnabled, duration);
+  };
+
+  const handleDurationBlur = () => {
+    const clamped = clampSplashDuration(duration);
+    setDuration(clamped);
+    void persistSplash(enabled, clamped);
   };
 
   const handleReset = () => {
     setEnabled(DEFAULT_SPLASH_ENABLED);
     setDuration(DEFAULT_SPLASH_DURATION_MS);
+    void persistSplash(DEFAULT_SPLASH_ENABLED, DEFAULT_SPLASH_DURATION_MS);
   };
 
   return (
-    <div className="card">
-      <h2 className="card-title">スプラッシュ画面</h2>
-      <p
-        style={{
-          fontSize: 13,
-          color: "var(--text-secondary)",
-          marginBottom: 16,
-          lineHeight: 1.6,
-        }}
-      >
-        アプリ起動時に表示されるスプラッシュ画面の設定です。
-      </p>
+    <div className="card splash-row-card">
+      <div className="splash-row-main">
+        <span className="theme-picker-label">スプラッシュ画面</span>
 
-      <FieldGrid>
-        <FieldLabel>表示</FieldLabel>
-        <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <input
-            type="checkbox"
-            checked={enabled}
-            onChange={(e) => setEnabled(e.target.checked)}
-          />
-          <span>スプラッシュを表示する</span>
-        </label>
-        <span />
-      </FieldGrid>
+        <div className="splash-row-controls">
+          <label className="splash-row-toggle">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => handleToggleEnabled(e.target.checked)}
+            />
+            <span>表示する</span>
+          </label>
 
-      <FieldGrid>
-        <FieldLabel>表示時間 (ms)</FieldLabel>
-        <input
-          className="form-input"
-          type="number"
-          value={duration}
-          onChange={(e) => setDuration(Number(e.target.value))}
-          min={500}
-          max={10000}
-          step={100}
-          style={{ width: 120 }}
-          disabled={!enabled}
-        />
-        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-          (500〜10000ms)
-        </span>
-      </FieldGrid>
+          <div className="splash-row-duration">
+            <input
+              className="form-input splash-row-input"
+              type="number"
+              aria-label="表示時間 (ms)"
+              value={duration}
+              onChange={(e) => setDuration(Number(e.target.value))}
+              onBlur={handleDurationBlur}
+              min={500}
+              max={10000}
+              step={100}
+              disabled={!enabled}
+            />
+            <span className="splash-row-unit">ms</span>
+          </div>
 
-      <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
-        <button className="btn btn-primary" onClick={handleSave}>
-          保存
-        </button>
-        <button className="btn btn-secondary" onClick={handleReset}>
-          デフォルト
-        </button>
+          <button
+            type="button"
+            className="splash-row-reset-btn"
+            title="デフォルトに戻す"
+            aria-label="デフォルトに戻す"
+            onClick={handleReset}
+          >
+            <RotateCcw size={16} aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {message && (
@@ -253,10 +259,6 @@ function DisplaySettingsTab() {
         >
           {message.text}
         </p>
-      )}
-
-      {!loaded && (
-        <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 8 }}>読み込み中...</p>
       )}
     </div>
   );
