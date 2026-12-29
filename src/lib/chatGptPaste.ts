@@ -38,7 +38,7 @@ interface EpisodeInfo {
   episodeLabel: string | null; // "第5話"
 }
 
-function extractEpisodeFromFilename(filename: string): EpisodeInfo {
+export function extractEpisodeFromFilename(filename: string): EpisodeInfo {
   // S01E05 / S1E5 (case insensitive)
   const s00e00 = /s(\d{1,2})e(\d{1,3})/i.exec(filename);
   if (s00e00) {

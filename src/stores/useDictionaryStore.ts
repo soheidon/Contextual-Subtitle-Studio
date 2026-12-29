@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { AddressForm } from "../types";
 
 export interface Character {
   id: string;
@@ -6,6 +7,7 @@ export interface Character {
   chinese_name?: string;
   japanese_name: string;
   aliases: string[];
+  address_forms?: AddressForm[];
   role?: string;
   status?: string;
   gender?: string;

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
 import Sidebar from "./components/layout/Sidebar";
 import CharacterDictBuilder from "./components/scraper/CharacterDictBuilder";
 import AppLogPanel from "./components/layout/AppLogPanel";
@@ -11,6 +11,7 @@ import ProviderConfig from "./components/llm/ProviderConfig";
 import TranslatePanel from "./components/translation/TranslatePanel";
 import IssueList from "./components/review/IssueList";
 import SettingsPanel from "./components/settings/SettingsPanel";
+import { TranscribePage } from "./features/transcribe";
 import { useLlmStore } from "./stores/useLlmStore";
 import { useAppLogStore } from "./stores/useAppLogStore";
 import "./App.css";
@@ -30,36 +31,46 @@ function Init() {
   return null;
 }
 
+function AppShell() {
+  const location = useLocation();
+  const isSettings = location.pathname.startsWith("/settings");
+
+  return (
+    <div className="app-container">
+      <div className="app-body">
+        {!isSettings && <Sidebar />}
+        <main className={`main-content${isSettings ? " settings-mode" : ""}`}>
+          <Routes>
+            <Route path="/scrape" element={<DramaCharacterScraper />} />
+            <Route path="/" element={<CharacterDictBuilder />} />
+            <Route path="/transcribe" element={<TranscribePage />} />
+            <Route path="/srt" element={<SrtPage />} />
+            <Route
+              path="/dictionaries"
+              element={
+                <div>
+                  <CharacterDict />
+                  <div style={{ marginTop: 16 }}><GlossaryTable /></div>
+                </div>
+              }
+            />
+            <Route path="/llm" element={<ProviderConfig />} />
+            <Route path="/translate" element={<TranslatePanel />} />
+            <Route path="/review" element={<IssueList />} />
+            <Route path="/settings" element={<SettingsPanel />} />
+          </Routes>
+        </main>
+      </div>
+      {!isSettings && <AppLogPanel />}
+    </div>
+  );
+}
+
 function App() {
   return (
     <BrowserRouter>
       <Init />
-      <div className="app-container">
-        <div className="app-body">
-          <Sidebar />
-          <main className="main-content">
-            <Routes>
-              <Route path="/scrape" element={<DramaCharacterScraper />} />
-              <Route path="/" element={<CharacterDictBuilder />} />
-              <Route path="/srt" element={<SrtPage />} />
-              <Route
-                path="/dictionaries"
-                element={
-                  <div>
-                    <CharacterDict />
-                    <div style={{ marginTop: 16 }}><GlossaryTable /></div>
-                  </div>
-                }
-              />
-              <Route path="/llm" element={<ProviderConfig />} />
-              <Route path="/translate" element={<TranslatePanel />} />
-              <Route path="/review" element={<IssueList />} />
-              <Route path="/settings" element={<SettingsPanel />} />
-            </Routes>
-          </main>
-        </div>
-      <AppLogPanel />
-      </div>
+      <AppShell />
     </BrowserRouter>
   );
 }

@@ -164,6 +164,7 @@ interface SrtState {
   setFileTranslationPrompt: (path: string, translationPrompt: string | null) => void;
   setProjectBaseDir: (dir: string | null) => void;
   setActiveFilePath: (path: string | null) => void;
+  filterFiles: (keepPaths: Set<string>) => void;
   // Legacy single-file action (kept for TranslatePanel compatibility)
   setEntries: (entries: SubtitleEntry[], fileName: string, filePath?: string) => void;
   clear: () => void;
@@ -413,6 +414,14 @@ export const useSrtStore = create<SrtState>((set) => ({
   setProjectBaseDir: (dir) => set({ projectBaseDir: dir }),
 
   setActiveFilePath: (path) => set({ activeFilePath: path }),
+
+  filterFiles: (keepPaths) =>
+    set((state) => {
+      const newFiles = state.files.filter((f) => keepPaths.has(f.path));
+      const derived = deriveSingleFile({ files: newFiles, activeFilePath: state.activeFilePath });
+      const isLoaded = newFiles.some((f) => f.status === "loaded");
+      return { ...state, files: newFiles, ...derived, isLoaded };
+    }),
 
   setEntries: (entries, fileName, filePath) => {
     const singleFile: SrtFileState = {

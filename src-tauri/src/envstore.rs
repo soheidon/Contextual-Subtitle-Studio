@@ -101,18 +101,46 @@ fn mask_value(v: &str) -> String {
     }
 }
 
+pub fn strip_mcp_provider_keys(store: &mut EnvStore) {
+    store
+        .0
+        .retain(|k, _| !crate::mcp_api_settings::is_mcp_provider_env_var(k));
+}
+
+fn get_env_var_from_store(store: &EnvStore, name: &str) -> Result<Option<String>, String> {
+    if crate::mcp_api_settings::is_mcp_provider_env_var(name) {
+        return Err("この環境変数は MCP API 設定で管理されているため取得できません。".to_string());
+    }
+    if let Ok(v) = std::env::var(name) {
+        if !v.is_empty() {
+            return Ok(Some(v));
+        }
+    }
+    Ok(store.0.get(name).cloned())
+}
+
+fn list_env_vars_from_store(store: &EnvStore) -> Vec<EnvVarInfo> {
+    let mut entries: Vec<EnvVarInfo> = store
+        .0
+        .iter()
+        .filter(|(k, _)| !crate::mcp_api_settings::is_mcp_provider_env_var(k))
+        .map(|(k, v)| EnvVarInfo {
+            name: k.clone(),
+            value: v.clone(),
+            masked: mask_value(v),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
 #[tauri::command]
 pub fn get_env_var(
     state: tauri::State<EnvStoreState>,
     name: String,
 ) -> Result<Option<String>, String> {
-    if let Ok(v) = std::env::var(&name) {
-        if !v.is_empty() {
-            return Ok(Some(v));
-        }
-    }
     let store = state.0.lock().map_err(|e| e.to_string())?;
-    Ok(store.0.get(&name).cloned())
+    get_env_var_from_store(&store, &name)
 }
 
 #[tauri::command]
@@ -122,6 +150,9 @@ pub fn set_env_var(
     name: String,
     value: String,
 ) -> Result<(), String> {
+    if crate::mcp_api_settings::is_mcp_provider_env_var(&name) {
+        return Err("この環境変数は MCP API 設定から保存してください。".to_string());
+    }
     let mut store = read_store_from_disk(&app);
     store.0.insert(name.clone(), value.clone());
     write_store_to_disk(&app, &store)?;
@@ -147,15 +178,35 @@ pub fn delete_env_var(
 #[tauri::command]
 pub fn list_env_vars(state: tauri::State<EnvStoreState>) -> Result<Vec<EnvVarInfo>, String> {
     let store = state.0.lock().map_err(|e| e.to_string())?;
-    let mut entries: Vec<EnvVarInfo> = store
-        .0
-        .iter()
-        .map(|(k, v)| EnvVarInfo {
-            name: k.clone(),
-            value: v.clone(),
-            masked: mask_value(v),
-        })
-        .collect();
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(entries)
+    Ok(list_env_vars_from_store(&store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mcp_provider_keys_are_blocked_from_envstore_ipc() {
+        let mut store = EnvStore::default();
+        store
+            .0
+            .insert("DEEPSEEK_API_KEY".to_string(), "sk-secret-ds".to_string());
+        store
+            .0
+            .insert("CSS_TEST_NON_MCP_KEY".to_string(), "sk-keep-me".to_string());
+
+        assert!(get_env_var_from_store(&store, "DEEPSEEK_API_KEY").is_err());
+        assert_eq!(
+            get_env_var_from_store(&store, "CSS_TEST_NON_MCP_KEY").unwrap(),
+            Some("sk-keep-me".to_string())
+        );
+
+        let listed = list_env_vars_from_store(&store);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "CSS_TEST_NON_MCP_KEY");
+
+        strip_mcp_provider_keys(&mut store);
+        assert!(!store.0.contains_key("DEEPSEEK_API_KEY"));
+        assert!(store.0.contains_key("CSS_TEST_NON_MCP_KEY"));
+    }
 }

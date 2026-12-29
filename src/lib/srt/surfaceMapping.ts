@@ -145,6 +145,41 @@ export function convertSimplifiedToJapanese(s: string): string {
   return result;
 }
 
+// ── Supplementary zh → Japanese kanji normalization ────────────────────
+
+const ZH_TO_JA_KANJI_MAP: Record<string, string> = {
+  // Simplified chars missing from SIMPLIFIED_TO_JAPANESE
+  "凤": "鳳",
+  "镖": "鏢",
+  "总": "総",
+  "黑": "黒",
+  // Common chars (also in SIMPLIFIED_TO_JAPANESE; duplicates are harmless)
+  "仪": "儀",
+  "宫": "宮",
+  "赵": "趙",
+  // Traditional chars → Japanese shinjitai
+  "禮": "礼",
+  "臺": "台",
+  // Kyujitai → shinjitai (prevent SIMPLIFIED_TO_JAPANESE regression)
+  "國": "国",
+  // Simplified chars → Japanese (missing from SIMPLIFIED_TO_JAPANESE)
+  "锦": "錦",
+  // SIMPLIFIED_TO_JAPANESE maps these shinjitai → kyujitai; correct back
+  "將": "将",
+};
+
+/** Normalize a Chinese surface string (simplified or traditional) to Japanese kanji.
+ *  Applies convertSimplifiedToJapanese first (the large existing table), then
+ *  supplementary corrections for characters not covered or needing reversal. */
+export function normalizeChineseSurfaceToJapaneseKanji(text: string): string {
+  let result = convertSimplifiedToJapanese(text);
+  let out = "";
+  for (const ch of result) {
+    out += ZH_TO_JA_KANJI_MAP[ch] ?? ch;
+  }
+  return out;
+}
+
 /** Transform kanji-converted Chinese compound into natural Japanese.
  *  Applied AFTER convertSimplifiedToJapanese so regexes match Japanese kanji. */
 export function zhSurfaceToReadableJa(_sourceText: string, ja: string): string {
@@ -239,12 +274,33 @@ export function applyHonorificMapping(
   return ja;
 }
 
-/** Compose the full 4-stage pipeline from Chinese zh_surface to natural Japanese surface. */
+/** Insert interpunct between known official titles and personal names.
+ *  Only fires when both the English source text and the Japanese surface match
+ *  specific known patterns — avoids overbroad splitting of concatenated names. */
+export function insertTitleNameInterpunct(
+  sourceText: string,
+  _zhSurface: string,
+  ja: string,
+): string {
+  // Grand Chamberlain + 司礼太卿 + 2-3 kanji name → 司礼太卿・<name>
+  if (
+    /^Grand Chamberlain\b/i.test(sourceText) &&
+    ja.startsWith("司礼太卿") &&
+    ja.length > 4
+  ) {
+    return `司礼太卿・${ja.slice(4)}`;
+  }
+  return ja;
+}
+
+/** Compose the full pipeline from Chinese zh_surface to natural Japanese surface. */
 export function buildJapaneseSurfaceFromZh(sourceText: string, zhSurface: string): string {
   const jaBase = convertSimplifiedToJapanese(zhSurface);
   const jaReadable = zhSurfaceToReadableJa(sourceText, jaBase);
   const jaCategory = applyCategorySuffixMapping(sourceText, zhSurface, jaReadable);
-  return applyHonorificMapping(sourceText, zhSurface, jaCategory);
+  const jaHonorific = applyHonorificMapping(sourceText, zhSurface, jaCategory);
+  const jaKanji = normalizeChineseSurfaceToJapaneseKanji(jaHonorific);
+  return insertTitleNameInterpunct(sourceText, zhSurface, jaKanji);
 }
 
 export function normalizeSurfaceForCompare(s: string): string {

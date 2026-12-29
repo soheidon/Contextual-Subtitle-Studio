@@ -252,6 +252,7 @@ pub fn merged_to_dictionary(merged: Vec<MergedCharacter>) -> Vec<Character> {
                 chinese_name: m.chinese_name.value.clone(),
                 japanese_name,
                 aliases,
+                address_forms: vec![],
                 role: m.role_type.value.clone(),
                 status: None,
                 gender: m.gender.clone(),

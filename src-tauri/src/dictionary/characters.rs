@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AddressForm {
+    pub source: String,
+    pub zh: String,
+    pub ja: String,
+    #[serde(rename = "type")]
+    pub form_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Character {
     pub id: String,
     pub english_name: String,
@@ -9,6 +18,8 @@ pub struct Character {
     pub japanese_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub address_forms: Vec<AddressForm>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,6 +45,7 @@ struct CharacterCsvRow {
     chinese_name: String,
     japanese_name: String,
     aliases: String,
+    address_forms: String,
     role: String,
     status: String,
     gender: String,
@@ -68,6 +80,7 @@ pub fn load_characters_csv(csv_str: &str) -> Result<Vec<Character>, String> {
             chinese_name: optional_string(&row.chinese_name),
             japanese_name: row.japanese_name,
             aliases: parse_semicolon_list(&row.aliases),
+            address_forms: Vec::new(), // CSV doesn't support nested address_forms
             role: optional_string(&row.role),
             status: optional_string(&row.status),
             gender: optional_string(&row.gender),
@@ -169,6 +182,7 @@ mod tests {
             english_name: "Test".into(),
             japanese_name: "テスト".into(),
             aliases: vec![],
+            address_forms: vec![],
             chinese_name: None,
             role: None,
             status: None,

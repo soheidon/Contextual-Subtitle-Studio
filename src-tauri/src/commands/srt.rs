@@ -138,7 +138,8 @@ pub struct ZhDisambiguationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZhDisambiguationResponse {
     pub source_text: String,
-    pub selected: String,
+    #[serde(default)]
+    pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extracted: Option<String>,
 }
@@ -1901,6 +1902,13 @@ fn is_false_positive_unresolved(text: &str) -> bool {
             | "her highness"
             | "his majesty"
             | "her majesty"
+            | "greetings"
+            | "greeting"
+            | "farewell"
+            | "thanks"
+            | "thank you"
+            | "apologies"
+            | "sorry"
     ) {
         return true;
     }
@@ -4945,7 +4953,8 @@ pub async fn disambiguate_zh_context(
 - 各行を注意深く読み、英語のsource_textの意味に最も合致する行を1つ選んでください\
 - 複数行が同じ意味を指している場合は、最も具体的・完全な表記の行を選んでください\
 - 出力は必ず元の簡体字中国語のまま返してください（日本語漢字に変換しないでください）\
-- 該当する行がない場合は、最も関連性の高そうな行を選んでください\
+- 該当する行がない場合は selected=null, extracted=null を返してください\
+- 無理に最も近そうな行を選ばないでください\
 - JSON配列のみを出力し、説明は一切含めないでください\
 \
 selected行から固有名詞を抽出（extracted）:\
@@ -4966,7 +4975,8 @@ selected行から固有名詞を抽出（extracted）:\
 出力例:\
 [{\"source_text\":\"Emperor Pei Luo\",\"selected\":\"效忠雍皇\",\"extracted\":\"雍皇\"},\
 {\"source_text\":\"Gelin tribe\",\"selected\":\"今日不仅我哥林部不会出兵\",\"extracted\":\"哥林部\"},\
-{\"source_text\":\"Lanchuan Tribes\",\"selected\":\"在座的蓝川部\",\"extracted\":\"蓝川部\"}]";
+{\"source_text\":\"Lanchuan Tribes\",\"selected\":\"在座的蓝川部\",\"extracted\":\"蓝川部\"},\
+{\"source_text\":\"Princess Consort Pingnan\",\"selected\":null,\"extracted\":null}]";
 
     let mut user =
         String::from("以下の各用語について、対応する中国語字幕の行を選んでください:\n\n");
@@ -4980,8 +4990,22 @@ selected行から固有名詞を抽出（extracted）:\
     }
 
     let value = client.chat_json(&system, &user).await?;
-    let results: Vec<ZhDisambiguationResponse> = serde_json::from_value(value)
+    let mut results: Vec<ZhDisambiguationResponse> = serde_json::from_value(value)
         .map_err(|e| format!("Failed to parse disambiguation JSON: {}", e))?;
+
+    // Normalize empty strings to None
+    for r in &mut results {
+        if let Some(ref s) = r.selected {
+            if s.trim().is_empty() {
+                r.selected = None;
+            }
+        }
+        if let Some(ref e) = r.extracted {
+            if e.trim().is_empty() {
+                r.extracted = None;
+            }
+        }
+    }
 
     emit_log(
         &app,
@@ -5262,6 +5286,7 @@ mod tests {
                 chinese_name: None,
                 japanese_name: "燕洵".into(),
                 aliases: vec![],
+                address_forms: vec![],
                 role: None,
                 status: None,
                 gender: None,
@@ -5275,6 +5300,7 @@ mod tests {
                 chinese_name: None,
                 japanese_name: "楚喬".into(),
                 aliases: vec!["Chu".into()],
+                address_forms: vec![],
                 role: None,
                 status: None,
                 gender: None,
@@ -5589,6 +5615,7 @@ mod tests {
             chinese_name: None,
             japanese_name: "燕洵".into(),
             aliases: vec![],
+            address_forms: vec![],
             role: None,
             status: None,
             gender: None,
@@ -6855,6 +6882,7 @@ mod tests {
             chinese_name: None,
             japanese_name: jp.to_string(),
             aliases: aliases.into_iter().map(|s| s.to_string()).collect(),
+            address_forms: vec![],
             role: None,
             status: None,
             gender: None,

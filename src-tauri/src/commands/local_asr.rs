@@ -1,0 +1,842 @@
+use crate::asr_runtime_support::{
+    new_hidden_tokio_command, tail_stderr, DockerStatus, LocalAsrEngineStatus,
+};
+use crate::cli_tools::{
+    HRESULT_ERROR_CANCELLED, HRESULT_E_ACCESSDENIED, MSI_EXIT_SUCCESS,
+    MSI_EXIT_SUCCESS_REBOOT_REQUIRED, MSI_EXIT_USER_CANCELLED, MSI_EXIT_USER_ELEVATION_REQUIRED,
+    WIN32_EXIT_CANCELLED, WIN32_EXIT_ELEVATION_REQUIRED, WINGET_EXIT_INSTALL_ALREADY_INSTALLED,
+    WINGET_EXIT_INSTALL_ELEVATION_REQUIRED, WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH,
+    WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL, WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH,
+    WINGET_EXIT_UPDATE_NOT_APPLICABLE,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::Manager;
+
+const HF_TOKEN_ENV_VAR: &str = "HF_TOKEN";
+const LOCAL_ASR_SETTINGS_FILENAME: &str = "local_asr_settings.json";
+const DOCKER_DESKTOP_WINGET_PACKAGE_ID: &str = "Docker.DockerDesktop";
+
+static TRANSCRIPTION_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerDesktopInstallResult {
+    pub outcome: String,
+    pub message: String,
+    pub detected_after_install: bool,
+    pub status: DockerStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfTokenStatus {
+    pub configured: bool,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacRuntimeToolStatus {
+    pub name: String,
+    pub installed: bool,
+    pub version: Option<String>,
+    pub update_available: bool,
+    pub latest_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAsrTranscribeResult {
+    pub ok: bool,
+    pub engine: String,
+    pub message: String,
+    pub transcript_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct LocalAsrSettingsFile {
+    compute_mode: Option<String>,
+}
+
+fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(LOCAL_ASR_SETTINGS_FILENAME))
+}
+
+fn read_compute_mode(app: &tauri::AppHandle) -> String {
+    let path = match settings_path(app) {
+        Ok(p) => p,
+        Err(_) => return "auto".to_string(),
+    };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LocalAsrSettingsFile>(&s).ok())
+        .and_then(|f| f.compute_mode)
+        .filter(|m| matches!(m.as_str(), "auto" | "gpu" | "cpu"))
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+pub fn classify_docker_winget_exit_code(exit_code: Option<i32>, timed_out: bool) -> &'static str {
+    if timed_out {
+        return "failed";
+    }
+    match exit_code {
+        Some(MSI_EXIT_SUCCESS) => "installed",
+        Some(MSI_EXIT_SUCCESS_REBOOT_REQUIRED)
+        | Some(WINGET_EXIT_REBOOT_REQUIRED_FOR_INSTALL)
+        | Some(WINGET_EXIT_REBOOT_REQUIRED_TO_FINISH)
+        | Some(WINGET_EXIT_REBOOT_REQUIRED_FOR_FINISH) => "reboot_required",
+        Some(WINGET_EXIT_INSTALL_ALREADY_INSTALLED) | Some(WINGET_EXIT_UPDATE_NOT_APPLICABLE) => {
+            "already_installed"
+        }
+        Some(MSI_EXIT_USER_CANCELLED)
+        | Some(WIN32_EXIT_CANCELLED)
+        | Some(HRESULT_ERROR_CANCELLED) => "cancelled",
+        Some(WIN32_EXIT_ELEVATION_REQUIRED)
+        | Some(MSI_EXIT_USER_ELEVATION_REQUIRED)
+        | Some(WINGET_EXIT_INSTALL_ELEVATION_REQUIRED)
+        | Some(HRESULT_E_ACCESSDENIED) => "elevation_required",
+        _ => "failed",
+    }
+}
+
+fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        ("reazonspeech", "ReazonSpeech", "reazon-research/reazonspeech-espnet-v2"),
+        ("kotoba-whisper", "Kotoba Whisper v2.2", "kotoba-tech/kotoba-whisper-v2.2"),
+        ("qwen3-asr", "Qwen3-ASR", "Qwen/Qwen3-ASR"),
+    ]
+}
+
+fn engine_image_name(engine: &str) -> Result<String, String> {
+    if !default_engine_defs().iter().any(|(e, _, _)| *e == engine) {
+        return Err(format!("未知のASRエンジンです: {engine}"));
+    }
+    Ok(format!("ghcr.io/asr-composer/{engine}:latest"))
+}
+
+pub fn build_docker_pull_args(image: &str) -> Vec<String> {
+    vec!["pull".to_string(), image.to_string()]
+}
+
+pub fn build_docker_rmi_args(image: &str) -> Vec<String> {
+    vec!["rmi".to_string(), "-f".to_string(), image.to_string()]
+}
+
+pub fn build_docker_inspect_image_args(image: &str) -> Vec<String> {
+    vec![
+        "image".to_string(),
+        "inspect".to_string(),
+        "--format".to_string(),
+        "{{.Id}}".to_string(),
+        image.to_string(),
+    ]
+}
+
+fn is_winget_available() -> bool {
+    #[cfg(windows)]
+    {
+        crate::ollama_runtime::windows::find_winget_exe().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn find_docker_desktop_path() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let candidates = [r"C:\Program Files\Docker\Docker\Docker Desktop.exe"];
+        for c in candidates {
+            if Path::new(c).exists() {
+                return Some(c.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app = "/Applications/Docker.app";
+        if Path::new(app).exists() {
+            Some(app.to_string())
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+async fn check_docker_status_internal() -> DockerStatus {
+    let winget_available = is_winget_available();
+    let desktop_path = find_docker_desktop_path();
+    let desktop_found = desktop_path.is_some();
+
+    let version_out = new_hidden_tokio_command("docker")
+        .args(["version", "--format", "{{.Client.Version}}|{{.Server.Version}}"])
+        .output()
+        .await;
+
+    match version_out {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let mut parts = stdout.splitn(2, '|');
+            let cli_version = parts
+                .next()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let server_version = parts
+                .next()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let daemon_running = out.status.success() && server_version.is_some();
+            DockerStatus {
+                cli_found: true,
+                cli_version,
+                daemon_running,
+                server_version,
+                desktop_found,
+                cli_path: None,
+                desktop_path,
+                error_kind: if daemon_running {
+                    None
+                } else {
+                    Some("engine_stopped".to_string())
+                },
+                error_message: if daemon_running {
+                    None
+                } else {
+                    Some("Docker daemon が起動していません。Docker Desktop を起動してください。".to_string())
+                },
+                docker_context: None,
+                winget_available,
+            }
+        }
+        Err(_) => DockerStatus {
+            cli_found: false,
+            cli_version: None,
+            daemon_running: false,
+            server_version: None,
+            desktop_found,
+            cli_path: None,
+            desktop_path,
+            error_kind: Some("cli_missing".to_string()),
+            error_message: Some("Docker CLI が見つかりません。Docker Desktop をインストールしてください。".to_string()),
+            docker_context: None,
+            winget_available,
+        },
+    }
+}
+
+async fn inspect_docker_image_id(image: &str) -> Option<String> {
+    let args = build_docker_inspect_image_args(image);
+    let out = new_hidden_tokio_command("docker")
+        .args(&args)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if id.is_empty() { None } else { Some(id) }
+}
+
+async fn run_docker_command(args: &[String]) -> Result<String, String> {
+    run_docker_command_with_env(args, &[]).await
+}
+
+async fn run_docker_command_with_env(
+    args: &[String],
+    extra_env: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut cmd = new_hidden_tokio_command("docker");
+    cmd.args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Docker コマンド起動失敗: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let snippet = tail_stderr(&stderr, 15);
+        return Err(if snippet.is_empty() {
+            format!("Docker コマンド失敗 (exit {:?})", out.status.code())
+        } else {
+            format!("Docker コマンド失敗: {snippet}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn resolve_hf_token() -> Option<String> {
+    let creds = crate::mcp_api_settings::OsCredentialBackend;
+    if let Some(val) = crate::mcp_api_settings::CredentialBackend::get(&creds, HF_TOKEN_ENV_VAR) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    std::env::var(HF_TOKEN_ENV_VAR)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[tauri::command]
+pub fn get_host_platform() -> String {
+    if cfg!(windows) {
+        "windows".to_string()
+    } else if cfg!(target_os = "macos") {
+        "macos".to_string()
+    } else {
+        "linux".to_string()
+    }
+}
+
+#[tauri::command]
+pub async fn docker_check_status() -> Result<DockerStatus, String> {
+    Ok(check_docker_status_internal().await)
+}
+
+#[tauri::command]
+pub async fn docker_start_desktop() -> Result<DockerStatus, String> {
+    #[cfg(windows)]
+    {
+        if let Some(path) = find_docker_desktop_path() {
+            let _ = std::process::Command::new(&path).spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-a", "Docker"])
+            .spawn();
+    }
+    Ok(check_docker_status_internal().await)
+}
+
+#[tauri::command]
+pub async fn docker_install_desktop() -> Result<DockerDesktopInstallResult, String> {
+    #[cfg(not(windows))]
+    {
+        let status = check_docker_status_internal().await;
+        return Ok(DockerDesktopInstallResult {
+            outcome: "failed".to_string(),
+            message: "このOSでは WinGet による Docker Desktop の自動インストールは利用できません。".to_string(),
+            detected_after_install: status.desktop_found || status.cli_found,
+            status,
+        });
+    }
+    #[cfg(windows)]
+    {
+        let Some(winget) = crate::ollama_runtime::windows::find_winget_exe() else {
+            let status = check_docker_status_internal().await;
+            return Ok(DockerDesktopInstallResult {
+                outcome: "winget_missing".to_string(),
+                message: "WinGet（アプリ インストーラー）が見つかりません。Microsoft Store から導入するか、公式サイトからインストールしてください。".to_string(),
+                detected_after_install: status.desktop_found || status.cli_found,
+                status,
+            });
+        };
+        let out = new_hidden_tokio_command(&winget)
+            .args([
+                "install",
+                "--id",
+                DOCKER_DESKTOP_WINGET_PACKAGE_ID,
+                "--exact",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ])
+            .output()
+            .await;
+        let code = out.ok().and_then(|o| o.status.code());
+        let outcome = classify_docker_winget_exit_code(code, false);
+        let status = check_docker_status_internal().await;
+        let message = match outcome {
+            "installed" => "Docker Desktop をインストールしました。".to_string(),
+            "reboot_required" => "インストールを完了するためにPCの再起動が必要です。".to_string(),
+            "already_installed" => "Docker Desktop は既にインストールされています。".to_string(),
+            "cancelled" => "インストールをキャンセルしました。".to_string(),
+            "elevation_required" => "管理者権限の確認が必要です。".to_string(),
+            _ => "Docker Desktop のインストールに失敗しました。".to_string(),
+        };
+        Ok(DockerDesktopInstallResult {
+            outcome: outcome.to_string(),
+            message,
+            detected_after_install: status.desktop_found || status.cli_found,
+            status,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_macos_tool_version(tool: &str) -> MacRuntimeToolStatus {
+    let out = new_hidden_tokio_command(tool).arg("--version").output().await;
+    match out {
+        Ok(o) if o.status.success() => {
+            let first = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            MacRuntimeToolStatus {
+                name: tool.to_string(),
+                installed: true,
+                version: (!first.is_empty()).then_some(first),
+                update_available: false,
+                latest_version: None,
+            }
+        }
+        _ => MacRuntimeToolStatus {
+            name: tool.to_string(),
+            installed: false,
+            version: None,
+            update_available: false,
+            latest_version: None,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn macos_install_runtime_deps() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = new_hidden_tokio_command("brew")
+            .args(["install", "ffmpeg", "python@3.11", "uv"])
+            .output()
+            .await
+            .map_err(|e| format!("Homebrew 起動失敗: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "macOS ランタイム依存導入に失敗しました: {}",
+                tail_stderr(&String::from_utf8_lossy(&out.stderr), 15)
+            ));
+        }
+        Ok("macOS ランタイム依存（ffmpeg / python@3.11 / uv）を導入しました。".to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS 専用の操作です。".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn macos_get_runtime_tools_status() -> Result<Vec<MacRuntimeToolStatus>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut list = Vec::new();
+        for tool in ["brew", "ffmpeg", "python3", "uv"] {
+            list.push(probe_macos_tool_version(tool).await);
+        }
+        Ok(list)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub async fn macos_check_runtime_tool_update(
+    tool: String,
+) -> Result<MacRuntimeToolStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut st = probe_macos_tool_version(&tool).await;
+        if let Ok(out) = new_hidden_tokio_command("brew")
+            .args(["outdated", "--json", &tool])
+            .output()
+            .await
+        {
+            if out.status.success() {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(arr) = json["formulae"].as_array() {
+                        if let Some(item) = arr.first() {
+                            st.update_available = true;
+                            st.latest_version =
+                                item["current_version"].as_str().map(str::to_string);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(st)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(MacRuntimeToolStatus {
+            name: tool,
+            installed: false,
+            version: None,
+            update_available: false,
+            latest_version: None,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn macos_install_or_upgrade_runtime_tool(tool: String) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let allowed = ["ffmpeg", "python@3.11", "uv"];
+        if !allowed.contains(&tool.as_str()) {
+            return Err(format!("許可されていないツール名です: {tool}"));
+        }
+        let out = new_hidden_tokio_command("brew")
+            .args(["upgrade", &tool])
+            .output()
+            .await
+            .map_err(|e| format!("Homebrew 起動失敗: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{tool} の更新に失敗しました: {}",
+                tail_stderr(&String::from_utf8_lossy(&out.stderr), 15)
+            ));
+        }
+        Ok(format!("{tool} を更新しました。"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = tool;
+        Err("macOS 専用の操作です。".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn hf_token_get_status() -> HfTokenStatus {
+    let creds = crate::mcp_api_settings::OsCredentialBackend;
+    if crate::mcp_api_settings::CredentialBackend::get(&creds, HF_TOKEN_ENV_VAR).is_some() {
+        return HfTokenStatus {
+            configured: true,
+            source: Some("credential_store".to_string()),
+        };
+    }
+    if std::env::var(HF_TOKEN_ENV_VAR)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return HfTokenStatus {
+            configured: true,
+            source: Some("env".to_string()),
+        };
+    }
+    HfTokenStatus {
+        configured: false,
+        source: None,
+    }
+}
+
+#[tauri::command]
+pub fn hf_token_save(token: String) -> Result<HfTokenStatus, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Hugging Face トークンを入力してください。".to_string());
+    }
+    if trimmed.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err("トークンに使用できない制御文字が含まれています。".to_string());
+    }
+    let creds = crate::mcp_api_settings::OsCredentialBackend;
+    crate::mcp_api_settings::CredentialBackend::set(&creds, HF_TOKEN_ENV_VAR, trimmed)?;
+    std::env::set_var(HF_TOKEN_ENV_VAR, trimmed);
+    Ok(HfTokenStatus {
+        configured: true,
+        source: Some("credential_store".to_string()),
+    })
+}
+
+#[tauri::command]
+pub fn hf_token_delete() -> Result<HfTokenStatus, String> {
+    let creds = crate::mcp_api_settings::OsCredentialBackend;
+    crate::mcp_api_settings::CredentialBackend::delete(&creds, HF_TOKEN_ENV_VAR)?;
+    std::env::remove_var(HF_TOKEN_ENV_VAR);
+    Ok(HfTokenStatus {
+        configured: false,
+        source: None,
+    })
+}
+
+#[tauri::command]
+pub async fn local_asr_get_status() -> Result<Vec<LocalAsrEngineStatus>, String> {
+    let docker = check_docker_status_internal().await;
+    let mut results = build_engine_statuses(&docker);
+    if docker.cli_found && docker.daemon_running {
+        for status in &mut results {
+            if let Some(id) = inspect_docker_image_id(&status.image_name).await {
+                status.installed = true;
+                status.image_id = Some(id);
+                status.state = "ready".to_string();
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn local_asr_get_status_fast() -> Result<Vec<LocalAsrEngineStatus>, String> {
+    let docker = check_docker_status_internal().await;
+    Ok(build_engine_statuses(&docker))
+}
+
+#[tauri::command]
+pub async fn local_asr_get_engine_status(engine: String) -> Result<LocalAsrEngineStatus, String> {
+    let statuses = local_asr_get_status().await?;
+    statuses
+        .into_iter()
+        .find(|s| s.engine == engine)
+        .ok_or_else(|| format!("未知のASRエンジンです: {engine}"))
+}
+
+fn build_engine_statuses(docker: &DockerStatus) -> Vec<LocalAsrEngineStatus> {
+    let state = if !docker.cli_found {
+        "cli_missing"
+    } else if !docker.daemon_running {
+        "engine_stopped"
+    } else {
+        "image_missing"
+    };
+    default_engine_defs()
+        .into_iter()
+        .map(|(engine, display_name, model_name)| LocalAsrEngineStatus {
+            engine: engine.to_string(),
+            display_name: display_name.to_string(),
+            installed: false,
+            needs_update: false,
+            image_name: format!("ghcr.io/asr-composer/{engine}:latest"),
+            image_id: None,
+            environment_version: None,
+            expected_environment_version: Some("2.1.0".to_string()),
+            model_name: Some(model_name.to_string()),
+            docker_available: docker.cli_found,
+            docker_running: docker.daemon_running,
+            error_kind: docker.error_kind.clone(),
+            error_message: docker.error_message.clone(),
+            state: state.to_string(),
+            docker_context: docker.docker_context.clone(),
+            reason: None,
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn local_asr_get_compute_mode(app: tauri::AppHandle) -> String {
+    read_compute_mode(&app)
+}
+
+#[tauri::command]
+pub fn local_asr_set_compute_mode(app: tauri::AppHandle, mode: String) -> Result<String, String> {
+    let normalized = mode.trim().to_lowercase();
+    if !matches!(normalized.as_str(), "auto" | "gpu" | "cpu") {
+        return Err("compute mode は auto / gpu / cpu のいずれかを指定してください。".to_string());
+    }
+    let path = settings_path(&app)?;
+    let data = serde_json::to_string_pretty(&LocalAsrSettingsFile {
+        compute_mode: Some(normalized.clone()),
+    })
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(normalized)
+}
+
+#[tauri::command]
+pub async fn local_asr_install(engine: String) -> Result<LocalAsrEngineStatus, String> {
+    let _guard = crate::local_asr_operation_lock().lock().await;
+    let image = engine_image_name(&engine)?;
+    let docker = check_docker_status_internal().await;
+    if !docker.cli_found {
+        return Err("Docker CLI が見つかりません。".to_string());
+    }
+    if !docker.daemon_running {
+        return Err("Docker Desktop が起動していません。".to_string());
+    }
+    let args = build_docker_pull_args(&image);
+    run_docker_command(&args).await?;
+    local_asr_get_engine_status(engine).await
+}
+
+#[tauri::command]
+pub async fn local_asr_uninstall(engine: String) -> Result<LocalAsrEngineStatus, String> {
+    let _guard = crate::local_asr_operation_lock().lock().await;
+    let image = engine_image_name(&engine)?;
+    let docker = check_docker_status_internal().await;
+    if !docker.cli_found {
+        return Err("Docker CLI が見つかりません。".to_string());
+    }
+    if !docker.daemon_running {
+        return Err("Docker Desktop が起動していません。".to_string());
+    }
+    let args = build_docker_rmi_args(&image);
+    run_docker_command(&args).await?;
+    local_asr_get_engine_status(engine).await
+}
+
+pub fn build_docker_transcribe_args(
+    image: &str,
+    audio_path: &Path,
+    output_dir: &Path,
+    hf_token_present: bool,
+) -> Result<Vec<String>, String> {
+    let parent = audio_path
+        .parent()
+        .ok_or_else(|| "音声ファイルの親ディレクトリを取得できません。".to_string())?;
+    let file_name = audio_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "音声ファイル名が不正です。".to_string())?;
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-v".to_string(),
+        format!("{}:/input:ro", parent.display()),
+        "-v".to_string(),
+        format!("{}:/output", output_dir.display()),
+    ];
+    if hf_token_present {
+        args.push("-e".to_string());
+        args.push(HF_TOKEN_ENV_VAR.to_string());
+    }
+    args.push(image.to_string());
+    args.push("--input".to_string());
+    args.push(format!("/input/{file_name}"));
+    args.push("--output".to_string());
+    args.push("/output".to_string());
+    Ok(args)
+}
+
+#[tauri::command]
+pub async fn local_asr_transcribe(
+    app: tauri::AppHandle,
+    engine: String,
+    audio_path: String,
+    prompt: Option<String>,
+) -> Result<LocalAsrTranscribeResult, String> {
+    TRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    let image = engine_image_name(&engine)?;
+    let status = local_asr_get_engine_status(engine.clone()).await?;
+    crate::validate_engine_status_for_transcribe(&status)?;
+
+    let audio = Path::new(audio_path.trim());
+    if !audio.exists() {
+        return Err("指定された音声ファイルが見つかりません。".to_string());
+    }
+    let output_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("local_asr_output");
+    std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
+
+    if TRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Ok(LocalAsrTranscribeResult {
+            ok: false,
+            engine,
+            message: "文字起こしをキャンセルしました。".to_string(),
+            transcript_path: None,
+        });
+    }
+
+    let hf_token = resolve_hf_token();
+    let mut args = build_docker_transcribe_args(&image, audio, &output_dir, hf_token.is_some())?;
+    if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--prompt".to_string());
+        args.push(p.to_string());
+    }
+    let extra_env: Vec<(&str, &str)> = hf_token
+        .as_deref()
+        .map(|t| vec![(HF_TOKEN_ENV_VAR, t)])
+        .unwrap_or_default();
+    run_docker_command_with_env(&args, &extra_env).await?;
+
+    if TRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Ok(LocalAsrTranscribeResult {
+            ok: false,
+            engine,
+            message: "文字起こしをキャンセルしました。".to_string(),
+            transcript_path: None,
+        });
+    }
+
+    let transcript_path = audio
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|stem| output_dir.join(format!("{stem}.json")).to_string_lossy().to_string());
+
+    Ok(LocalAsrTranscribeResult {
+        ok: true,
+        engine,
+        message: "文字起こしが完了しました。".to_string(),
+        transcript_path,
+    })
+}
+
+#[tauri::command]
+pub fn cancel_transcription() -> bool {
+    TRANSCRIPTION_CANCELLED.store(true, Ordering::SeqCst);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_docker_winget_exit_code_matrix() {
+        assert_eq!(classify_docker_winget_exit_code(Some(MSI_EXIT_SUCCESS), false), "installed");
+        assert_eq!(
+            classify_docker_winget_exit_code(Some(WINGET_EXIT_INSTALL_ALREADY_INSTALLED), false),
+            "already_installed"
+        );
+        assert_eq!(
+            classify_docker_winget_exit_code(Some(WIN32_EXIT_CANCELLED), false),
+            "cancelled"
+        );
+        assert_eq!(
+            classify_docker_winget_exit_code(Some(WIN32_EXIT_ELEVATION_REQUIRED), false),
+            "elevation_required"
+        );
+        assert_eq!(classify_docker_winget_exit_code(Some(0), true), "failed");
+    }
+
+    #[test]
+    fn test_default_engine_defs_contains_three_engines() {
+        let defs = default_engine_defs();
+        assert_eq!(defs.len(), 3);
+    }
+
+    #[test]
+    fn test_docker_command_builders_and_validation() {
+        let image = engine_image_name("reazonspeech").unwrap();
+        assert_eq!(image, "ghcr.io/asr-composer/reazonspeech:latest");
+        assert!(engine_image_name("unknown-engine").is_err());
+
+        assert_eq!(build_docker_pull_args(&image), vec!["pull", image.as_str()]);
+        assert_eq!(build_docker_rmi_args(&image), vec!["rmi", "-f", image.as_str()]);
+        assert_eq!(
+            build_docker_inspect_image_args(&image),
+            vec!["image", "inspect", "--format", "{{.Id}}", image.as_str()]
+        );
+
+        let args = build_docker_transcribe_args(
+            &image,
+            Path::new("/tmp/sample.wav"),
+            Path::new("/tmp/out"),
+            true,
+        )
+        .unwrap();
+        assert!(args.contains(&"HF_TOKEN".to_string()));
+        assert!(args.contains(&"--input".to_string()));
+        assert!(args.contains(&"/input/sample.wav".to_string()));
+        assert!(!args.join(" ").contains("hf_secret"));
+    }
+}

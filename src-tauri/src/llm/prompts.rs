@@ -6,14 +6,17 @@ const TRANSLATION_SYSTEM_PROMPT: &str = r#"あなたは日本語字幕翻訳者�
 
 規則:
 - SRT番号とタイムコードは変更しない。
-- 出力は翻訳済みSRTのみ。
+- 出力形式はユーザープロンプトの指示に従う。
 - 固有名詞は用語表に必ず従う。
 - 性別に基づく過剰な女言葉・男言葉は避ける。
 - 基本は中性的で簡潔な字幕調にする。
 - 身分差、上下関係、親密度、敵対関係は反映する。
 - 皇帝・王・上官・師への発話では、ため口を避ける。
 - 意味を補いすぎない。
-- 1字幕あたりの文字数を増やしすぎない。"#;
+- 1字幕あたりの文字数を増やしすぎない。
+- 出力する訳文には、中国語の原文・簡体字中国語を残さないでください。
+- 中国語字幕のような文をそのまま出力してはいけません。
+- 固有名詞以外も必ず日本語に翻訳してください。"#;
 
 /// Build the system prompt for translation, incorporating character dictionary and glossary.
 pub fn build_system_prompt(
@@ -111,6 +114,48 @@ pub fn build_scene_translation_user_prompt(
     prompt.push_str("    { \"index\": 番号, \"text\": \"日本語訳\" }\n");
     prompt.push_str("  ]\n}\n");
     prompt.push_str("\n全字幕を必ず含めてください。indexは入力と同じ番号を使ってください。");
+    prompt
+}
+
+/// Build a repair prompt for a single subtitle entry that was flagged as
+/// containing untranslated Chinese text.  The LLM is asked to produce only the
+/// corrected Japanese translation (plain text, no JSON).
+pub fn build_repair_untranslated_chinese_prompt(
+    source_text: &str,
+    current_translation: &str,
+    detected_fragment: &str,
+    glossary_context: &str,
+) -> String {
+    let mut prompt = String::new();
+
+    prompt.push_str("以下の字幕翻訳に、簡体字中国語が残っていることが検出されました。\n\n");
+    prompt.push_str(&format!("英語原文: {}\n", source_text));
+    prompt.push_str(&format!("現在の訳文（中国語混入）: {}\n", current_translation));
+    prompt.push_str(&format!("検出された中国語断片: {}\n", detected_fragment));
+
+    if !glossary_context.is_empty() {
+        prompt.push('\n');
+        prompt.push_str(glossary_context);
+    }
+
+    prompt.push_str(
+        "\n\
+この字幕を、日本語のみで修正してください。\n\
+\n\
+制約:\n\
+- 出力は修正後の日本語訳テキストのみです。\n\
+- JSON、説明文、引用符、SRT番号、タイムコードは一切出力しないでください。\n\
+- 簡体字中国語を残さないでください。すべて日本語に置き換えてください。
+- 現在の訳文に含まれる中国語文は参考にせず、英語原文の意味をもとに日本語へ訳し直してください。\n\
+- 英語原文の意味から外れないでください。\n\
+- 固有名詞がある場合は用語表に従ってください。\n\
+- 1字幕として短く自然な日本語にしてください。\n\
+- 改行は現在の訳文と同程度で収めてください。\n\
+- 中国語の句読点（，。？！）は日本語の句読点（、。？！）に直してください。\n\
+\n\
+修正後の日本語訳:",
+    );
+
     prompt
 }
 

@@ -1,0 +1,3259 @@
+{
+  "schemaVersion": 1,
+  "providers": [
+    {
+      "id": "deepseek",
+      "label": "DeepSeek",
+      "modelIds": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ]
+    },
+    {
+      "id": "mimo",
+      "label": "MiMo",
+      "modelIds": [
+        "mimo-v2.6-flash",
+        "mimo-v2.6-pro",
+        "mimo-v2.6-pro-ultraspeed"
+      ]
+    },
+    {
+      "id": "zai",
+      "label": "GLM",
+      "modelIds": [
+        "glm-5.4",
+        "glm-5.3-flash",
+        "glm-5.3-flashx"
+      ]
+    },
+    {
+      "id": "minimax",
+      "label": "MiniMax",
+      "modelIds": [
+        "MiniMax-M4",
+        "MiniMax-M4-Highspeed",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M3"
+      ]
+    },
+    {
+      "id": "kimi",
+      "label": "Kimi",
+      "modelIds": [
+        "kimi-k3.1-pro",
+        "kimi-k3.1-pro-highspeed"
+      ]
+    },
+    {
+      "id": "kimi-code",
+      "label": "Kimi Code",
+      "modelIds": [
+        "k3.1-pro",
+        "k3.1-pro-highspeed",
+        "k3.2-flash",
+        "kimi-for-coding",
+        "kimi-for-coding-highspeed"
+      ]
+    },
+    {
+      "id": "anthropic",
+      "label": "Anthropic",
+      "modelIds": [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5"
+      ]
+    },
+    {
+      "id": "openrouter",
+      "label": "OpenRouter",
+      "modelIds": [
+        "anthropic/claude-fable-5.2",
+        "anthropic/claude-opus-5.6",
+        "anthropic/claude-sonnet-5.6",
+        "anthropic/claude-haiku-5.5",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4-flash-0731",
+        "deepseek/deepseek-v4-pro-0813",
+        "z-ai/glm-5.4",
+        "z-ai/glm-5.3",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5.3-flashx",
+        "z-ai/glm-5.3-prime",
+        "tencent/hy4",
+        "tencent/hy4-flash",
+        "inclusionai/ling-3.2-flash",
+        "inclusionai/ling-3.2-air",
+        "google/gemini-4-carbon",
+        "google/gemini-4-neon",
+        "google/gemini-helium",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.7-flash",
+        "stepfun/step-5",
+        "stepfun/step-3.7-flash",
+        "~openai/gpt-astra-latest",
+        "openai/gpt-6.3-astra",
+        "openai/gpt-6.2-astra-pro",
+        "openai/gpt-6.2-sol",
+        "openai/gpt-6.2-sol-pro",
+        "openai/gpt-6.1-terra",
+        "openai/gpt-6.1-terra-pro",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-luna-pro"
+      ]
+    }
+  ],
+  "models": {
+    "claude-opus-5-5": {
+      "providerId": "anthropic",
+      "displayName": "Claude Opus 5.5",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "claude-sonnet-5-5": {
+      "providerId": "anthropic",
+      "displayName": "Claude Sonnet 5.5",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "claude-haiku-5-5": {
+      "providerId": "anthropic",
+      "displayName": "Claude Haiku 5.5",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "deepseek-flash": {
+      "providerId": "deepseek",
+      "displayName": "DeepSeek-V4.1-Flash-1214",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "deepseekReviewerEligible": true,
+        "cliModelId": "deepseek-flash",
+        "reviewerReasoningEfforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "reviewerDefaultEffort": "high"
+      }
+    },
+    "deepseek-v4-pro": {
+      "providerId": "deepseek",
+      "displayName": "DeepSeek V4 Pro 0813",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "deepseekReviewerEligible": true,
+        "cliModelId": "deepseek-v4-pro",
+        "reviewerReasoningEfforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "reviewerDefaultEffort": "high"
+      }
+    },
+    "deepseek-v4-flash": {
+      "providerId": "deepseek",
+      "displayName": "deepseek-v4-flash",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    "deepseek-v4-flash-vision-exp": {
+      "providerId": "deepseek",
+      "displayName": "deepseek-v4-flash-vision-exp",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    "MiniMax-M3": {
+      "providerId": "minimax",
+      "displayName": "MiniMax M3",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "MiniMax-M2.7": {
+      "providerId": "minimax",
+      "displayName": "MiniMax M2.7",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "MiniMax-M2.7-highspeed": {
+      "providerId": "minimax",
+      "displayName": "MiniMax M2.7 Highspeed",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-k3": {
+      "providerId": "kimi",
+      "displayName": "Kimi K3",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "suppressThinkingParameter": true,
+        "forcedThinkingOptions": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    "kimi-for-coding": {
+      "providerId": "kimi-code",
+      "displayName": "Kimi for Coding",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-for-coding-highspeed": {
+      "providerId": "kimi-code",
+      "displayName": "Kimi for Coding Highspeed",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-k2.7-code": {
+      "providerId": "kimi",
+      "displayName": "Kimi K2.7 Code",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-k2.7-code-highspeed": {
+      "providerId": "kimi",
+      "displayName": "kimi-k2.7-code-highspeed",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-k2.6": {
+      "providerId": "kimi",
+      "displayName": "kimi-k2.6",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "disabled",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-k2.5": {
+      "providerId": "kimi",
+      "displayName": "kimi-k2.5",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "disabled",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "mimo-v2.6-flash": {
+      "providerId": "mimo",
+      "displayName": "MiMo-V2.6-Flash",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "mimo-v2.6-pro": {
+      "providerId": "mimo",
+      "displayName": "MiMo-V2.6-Pro",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+      "providerId": "mimo",
+      "displayName": "MiMo-V2.6-Pro-UltraSpeed",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "mimo-v2.5-pro": {
+      "providerId": "mimo",
+      "displayName": "MiMo-V2.5-Pro",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "mimo-v2.5-pro-ultraspeed": {
+      "providerId": "mimo",
+      "displayName": "MiMo-V2.5-Pro-UltraSpeed",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "glm-5.2": {
+      "providerId": "zai",
+      "displayName": "GLM-5.2",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    "glm-5.3": {
+      "providerId": "zai",
+      "displayName": "GLM-5.3",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "max"
+      }
+    },
+    "glm-5.3-flash": {
+      "providerId": "zai",
+      "displayName": "GLM-5.3 Flash",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "max"
+      }
+    },
+    "glm-5.3-flashx": {
+      "providerId": "zai",
+      "displayName": "GLM-5.3 FlashX",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "max"
+      }
+    },
+    "glm-5.4": {
+      "providerId": "zai",
+      "displayName": "GLM-5.4",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "max",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "defaultEffort": "max"
+        }
+      }
+    },
+    "anthropic/claude-fable-5.1": {
+      "providerId": "openrouter",
+      "displayName": "Claude Fable 5.1",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "anthropic/claude-haiku-5.5": {
+      "providerId": "openrouter",
+      "displayName": "Claude Haiku 5.5",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "anthropic/claude-opus-5.5": {
+      "providerId": "openrouter",
+      "displayName": "Claude Opus 5.5",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "anthropic/claude-sonnet-5.5": {
+      "providerId": "openrouter",
+      "displayName": "Claude Sonnet 5.5",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "z-ai/glm-5.3": {
+      "providerId": "openrouter",
+      "displayName": "GLM 5.3",
+      "vendor": "GLM",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "z-ai/glm-5.3-flash": {
+      "providerId": "openrouter",
+      "displayName": "GLM 5.3 Flash",
+      "vendor": "GLM",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "z-ai/glm-5.3-flashx": {
+      "providerId": "openrouter",
+      "displayName": "GLM 5.3 FlashX",
+      "vendor": "GLM",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "z-ai/glm-5.3-prime": {
+      "providerId": "openrouter",
+      "displayName": "GLM 5.3 Prime",
+      "vendor": "GLM",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "deepseek/deepseek-v4.1-flash": {
+      "providerId": "openrouter",
+      "displayName": "DeepSeek V4.1 Flash",
+      "vendor": "DeepSeek",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    "deepseek/deepseek-v4-flash-0731": {
+      "providerId": "openrouter",
+      "displayName": "DeepSeek V4 Flash 0731",
+      "vendor": "DeepSeek",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "high",
+          "max"
+        ]
+      }
+    },
+    "deepseek/deepseek-v4-pro-0813": {
+      "providerId": "openrouter",
+      "displayName": "DeepSeek V4 Pro 0813",
+      "vendor": "DeepSeek",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "high",
+          "max"
+        ]
+      }
+    },
+    "poolside/laguna-s-2.1": {
+      "providerId": "openrouter",
+      "displayName": "Laguna S 2.1",
+      "vendor": "Poolside",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "max",
+          "off"
+        ]
+      }
+    },
+    "poolside/laguna-s-2.1:free": {
+      "providerId": "openrouter",
+      "displayName": "Laguna S 2.1 (Free)",
+      "vendor": "Poolside",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "max",
+          "off"
+        ]
+      }
+    },
+    "poolside/laguna-xs-2.1": {
+      "providerId": "openrouter",
+      "displayName": "Laguna XS 2.1",
+      "vendor": "Poolside",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "on",
+          "off"
+        ]
+      }
+    },
+    "poolside/laguna-xs-2.1:free": {
+      "providerId": "openrouter",
+      "displayName": "Laguna XS 2.1 (Free)",
+      "vendor": "Poolside",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "on",
+          "off"
+        ]
+      }
+    },
+    "tencent/hy4": {
+      "providerId": "openrouter",
+      "displayName": "Hy4",
+      "vendor": "Tencent",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "high",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "high"
+        ],
+        "forcedThinkingOptions": [
+          "off",
+          "high"
+        ]
+      }
+    },
+    "tencent/hy4-preview": {
+      "providerId": "openrouter",
+      "displayName": "Hy4 Preview",
+      "vendor": "Tencent",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "high",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "high"
+        ],
+        "forcedThinkingOptions": [
+          "off",
+          "high"
+        ]
+      }
+    },
+    "tencent/hy3": {
+      "providerId": "openrouter",
+      "displayName": "Hy3",
+      "vendor": "Tencent",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "off",
+          "low",
+          "high"
+        ]
+      }
+    },
+    "tencent/hy3:free": {
+      "providerId": "openrouter",
+      "displayName": "Hy3 (Free)",
+      "vendor": "Tencent",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "off",
+          "low",
+          "high"
+        ]
+      }
+    },
+    "inclusionai/ring-2.6-1t": {
+      "providerId": "openrouter",
+      "displayName": "Ring 2.6 1T",
+      "vendor": "InclusionAI",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    "inclusionai/ling-2.6-1t": {
+      "providerId": "openrouter",
+      "displayName": "Ling 2.6 1T",
+      "vendor": "InclusionAI",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "suppressThinkingParameter": true,
+        "thinkingDefault": "none",
+        "thinkingPolicy": "none",
+        "supportsReasoningEffort": false
+      }
+    },
+    "inclusionai/ling-2.6-flash": {
+      "providerId": "openrouter",
+      "displayName": "Ling 2.6 Flash",
+      "vendor": "InclusionAI",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "suppressThinkingParameter": true,
+        "thinkingDefault": "none",
+        "thinkingPolicy": "none",
+        "supportsReasoningEffort": false
+      }
+    },
+    "inclusionai/ling-3.0-flash:free": {
+      "providerId": "openrouter",
+      "displayName": "Ling 3.0 Flash (Free)",
+      "vendor": "InclusionAI",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "optional",
+        "supportsReasoningEffort": false,
+        "forcedThinkingOptions": [
+          "off",
+          "on"
+        ]
+      }
+    },
+    "google/gemini-3.1-pro-preview": {
+      "providerId": "openrouter",
+      "displayName": "Gemini 3.1 Pro Preview",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    "google/gemini-3.7-flash": {
+      "providerId": "openrouter",
+      "displayName": "Gemini 3.7 Flash",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    "google/gemini-3.8-flash": {
+      "providerId": "openrouter",
+      "displayName": "Gemini 3.8 Flash",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    "openai/gpt-6.2-sol": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.2 Sol",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6.2-sol",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "low",
+        "defaultReasoningEffort": "medium"
+      }
+    },
+    "openai/gpt-6.2-sol-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.2 Sol Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium"
+      }
+    },
+    "openai/gpt-6.2-astra": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.2 Astra",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6.2-astra",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-6.2-astra-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.2 Astra Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium"
+      }
+    },
+    "openai/gpt-6.1-sol": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.1 Sol",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6.1-sol",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-6.1-sol-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.1 Sol Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-6.1-terra": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.1 Terra",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6.1-terra",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-6.1-terra-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.1 Terra Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false,
+        "forcedReasoningMode": "pro",
+        "reasoning": {
+          "supportedEfforts": [],
+          "defaultEffort": "pro"
+        },
+        "reasoningEffortOptions": []
+      }
+    },
+    "openai/gpt-6-sol": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6 Sol",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6-sol",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-6-sol-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6 Sol Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-6-luna": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6 Luna",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6-luna",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-6-luna-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6 Luna Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-6-astra": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6 Astra",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6-astra",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-6-astra-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6 Astra Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-astra-latest": {
+      "providerId": "openrouter",
+      "displayName": "GPT Astra Latest",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-5.6-sol": {
+      "providerId": "openrouter",
+      "displayName": "GPT-5.6 Sol",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-5.6-sol-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-5.6 Sol Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-5.6-terra": {
+      "providerId": "openrouter",
+      "displayName": "GPT-5.6 Terra",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-5.6-terra-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-5.6 Terra Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "openai/gpt-5.6-luna": {
+      "providerId": "openrouter",
+      "displayName": "GPT-5.6 Luna",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-5.6-luna",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "openai/gpt-5.6-luna-pro": {
+      "providerId": "openrouter",
+      "displayName": "GPT-5.6 Luna Pro",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "reasoning": {
+          "supportedEfforts": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "reasoningEffortOptions": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "stepfun/step-3.7-flash": {
+      "providerId": "openrouter",
+      "displayName": "Step 3.7 Flash",
+      "vendor": "StepFun",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    "stepfun/step-3.5-flash": {
+      "providerId": "openrouter",
+      "displayName": "Step 3.5 Flash",
+      "vendor": "StepFun",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "thinking_mode",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": false,
+        "forcedThinkingOptions": [
+          "on"
+        ]
+      }
+    },
+    "mimo-v2.5": {
+      "providerId": "mimo",
+      "displayName": "MiMo-V2.5",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "deepseek-v4.1-flash": {
+      "providerId": "deepseek",
+      "displayName": "DeepSeek V4.1 Flash",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ]
+      }
+    },
+    "google/gemini-3.5-flash-lite": {
+      "providerId": "openrouter",
+      "displayName": "Gemini 3.7 Flash",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "forced",
+        "supportsReasoningEffort": true,
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    "MiniMax-M3.1-Flash": {
+      "providerId": "minimax",
+      "displayName": "MiniMax M3.1 Flash",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "max"
+      }
+    },
+    "kimi-k3.1-pro": {
+      "providerId": "kimi",
+      "displayName": "Kimi K3.1 Pro",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "kimi-k3.1-pro-highspeed": {
+      "providerId": "kimi",
+      "displayName": "Kimi K3.1 Pro Highspeed",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": false
+      }
+    },
+    "k3.1-pro": {
+      "providerId": "kimi-code",
+      "displayName": "Kimi K3.1 Pro (Coding Plan)",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "high"
+      }
+    },
+    "k3.1-pro-highspeed": {
+      "providerId": "kimi-code",
+      "displayName": "Kimi K3.1 Pro Highspeed (Coding Plan)",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "high"
+      }
+    },
+    "MiniMax-M4": {
+      "providerId": "minimax",
+      "displayName": "MiniMax M4",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "max",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "max"
+        }
+      }
+    },
+    "MiniMax-M4-Highspeed": {
+      "providerId": "minimax",
+      "displayName": "MiniMax M4 Highspeed",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": true,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "max",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "max"
+        }
+      }
+    },
+    "anthropic/claude-fable-5.2": {
+      "providerId": "openrouter",
+      "displayName": "Claude Fable 5.2",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "high",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "high"
+        }
+      }
+    },
+    "anthropic/claude-opus-5.6": {
+      "providerId": "openrouter",
+      "displayName": "Claude Opus 5.6",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        }
+      }
+    },
+    "anthropic/claude-sonnet-5.6": {
+      "providerId": "openrouter",
+      "displayName": "Claude Sonnet 5.6",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        }
+      }
+    },
+    "deepseek/deepseek-v4.1-flash-1214": {
+      "providerId": "openrouter",
+      "displayName": "DeepSeek V4.1 Flash 1214",
+      "vendor": "DeepSeek",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "high",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "defaultEffort": "high"
+        }
+      }
+    },
+    "z-ai/glm-5.4": {
+      "providerId": "openrouter",
+      "displayName": "GLM 5.4",
+      "vendor": "GLM",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "max",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "defaultEffort": "max"
+        }
+      }
+    },
+    "tencent/hy4-flash": {
+      "providerId": "openrouter",
+      "displayName": "Hy4 Flash",
+      "vendor": "Tencent",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "inclusionai/ling-3.2-flash": {
+      "providerId": "openrouter",
+      "displayName": "Ling 3.2 Flash",
+      "vendor": "InclusionAI",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "inclusionai/ling-3.2-air": {
+      "providerId": "openrouter",
+      "displayName": "Ling 3.2 Air",
+      "vendor": "InclusionAI",
+      "capabilities": {
+        "supportsVision": false,
+        "supportsVideo": false,
+        "supportsImageUrl": false,
+        "supportsImageBase64": false,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": false,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "toggleable",
+        "supportsReasoningEffort": false
+      }
+    },
+    "google/gemini-4-carbon": {
+      "providerId": "openrouter",
+      "displayName": "Gemini 4 Carbon",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "defaultEffort": "medium"
+        },
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high"
+        ]
+      }
+    },
+    "google/gemini-4-neon": {
+      "providerId": "openrouter",
+      "displayName": "Gemini 4 Neon",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "defaultEffort": "medium"
+        },
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    "google/gemini-helium": {
+      "providerId": "openrouter",
+      "displayName": "Gemini Helium",
+      "vendor": "Google",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "defaultEffort": "medium"
+        },
+        "forcedThinkingOptions": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    "stepfun/step-5": {
+      "providerId": "openrouter",
+      "displayName": "Step 5",
+      "vendor": "StepFun",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "max",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "max"
+        },
+        "forcedThinkingOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    "~openai/gpt-astra-latest": {
+      "providerId": "openrouter",
+      "displayName": "GPT Astra Latest",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "reasoning_effort",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        }
+      }
+    },
+    "openai/gpt-6.3-astra": {
+      "providerId": "openrouter",
+      "displayName": "GPT-6.3 Astra",
+      "vendor": "OpenAI",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        },
+        "codexReviewerEligible": true,
+        "cliModelId": "gpt-6.3-astra",
+        "reviewerReasoningEfforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "reviewerDefaultEffort": "medium"
+      }
+    },
+    "claude-opus-5-6": {
+      "providerId": "anthropic",
+      "displayName": "Claude Opus 5.6",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        }
+      }
+    },
+    "claude-sonnet-5-6": {
+      "providerId": "anthropic",
+      "displayName": "Claude Sonnet 5.6",
+      "vendor": "Anthropic",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": false,
+        "supportsImageUrl": true,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "medium",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "medium"
+        }
+      }
+    },
+    "k3.2-flash": {
+      "providerId": "kimi-code",
+      "displayName": "Kimi K3.2 Flash (Coding Plan)",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": true,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultReasoningEffort": "high",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "defaultEffort": "high"
+        }
+      }
+    },
+    "kimi-k3.2-flash": {
+      "providerId": "kimi",
+      "displayName": "Kimi K3.2 Flash",
+      "capabilities": {
+        "supportsVision": true,
+        "supportsVideo": true,
+        "supportsImageUrl": false,
+        "supportsImageBase64": true,
+        "supportsVideoUrl": false,
+        "supportsVideoBase64": false,
+        "forceThinking": true,
+        "thinkingDefault": "default",
+        "thinkingPolicy": "thinking_only",
+        "supportsReasoningEffort": true,
+        "reasoningEffortOptions": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "defaultReasoningEffort": "max",
+        "reasoning": {
+          "supportedEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "defaultEffort": "max"
+        }
+      }
+    }
+  },
+  "contextWindows": {
+    "anthropic:claude-opus-5-5": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-10-12"
+    },
+    "anthropic:claude-sonnet-5-5": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-10-12"
+    },
+    "anthropic:claude-haiku-5-5": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:anthropic/claude-fable-5.1": {
+      "context_length": 1000000,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:anthropic/claude-haiku-5.5": {
+      "context_length": 1000000,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:anthropic/claude-opus-5.5": {
+      "context_length": 1000000,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:anthropic/claude-sonnet-5.5": {
+      "context_length": 1000000,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:z-ai/glm-5.3": {
+      "context_length": 1048576,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:z-ai/glm-5.3-flash": {
+      "context_length": 1048576,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:z-ai/glm-5.3-flashx": {
+      "context_length": 1048576,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "openrouter:z-ai/glm-5.3-prime": {
+      "context_length": 1000000,
+      "source": "provider_api",
+      "verified_at": "2026-10-12"
+    },
+    "deepseek:deepseek-flash": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-09-10"
+    },
+    "deepseek:deepseek-v4-flash": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "deepseek:deepseek-v4-flash-vision-exp": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-21"
+    },
+    "deepseek:deepseek-v4-pro": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "deepseek:deepseek-v4-pro (from 2026-08-16)": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-16"
+    },
+    "deepseek:deepseek-v4-flash (from 2026-08-16)": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-16"
+    },
+    "openrouter:deepseek/deepseek-v4.1-flash": {
+      "context_length": 1048576,
+      "source": "builtin"
+    },
+    "openrouter:deepseek/deepseek-v4-flash-0731": {
+      "context_length": 1310720,
+      "source": "builtin"
+    },
+    "openrouter:deepseek/deepseek-v4-pro-0813": {
+      "context_length": 1048576,
+      "source": "builtin"
+    },
+    "kimi:kimi-k2.5": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "kimi:kimi-k2.6": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "kimi:kimi-k2.7-code": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "kimi:kimi-k2.7-code-highspeed": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "kimi:kimi-k3": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "kimi-code:kimi-for-coding": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-09-12"
+    },
+    "kimi-code:kimi-for-coding-highspeed": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-09-12"
+    },
+    "minimax:MiniMax-M2.7": {
+      "context_length": 204800,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "minimax:MiniMax-M2.7-highspeed": {
+      "context_length": 204800,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "minimax:MiniMax-M3": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "mimo:mimo-v2.6-flash": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-09-22"
+    },
+    "mimo:mimo-v2.6-pro": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-09-22"
+    },
+    "mimo:mimo-v2.6-pro-ultraspeed": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-09-22"
+    },
+    "mimo:mimo-v2.5": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "mimo:mimo-v2.5-pro": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "mimo:mimo-v2.5-pro-ultraspeed": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "zai:glm-5.2": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-10-12"
+    },
+    "zai:glm-5.3": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "zai:glm-5.3-flash": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "zai:glm-5.3-flashx": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "zai:glm-5.4": {
+      "context_length": 1000000,
+      "source": "official",
+      "verified_at": "2026-11-25"
+    },
+    "openrouter:google/gemini-3.1-pro-preview": {
+      "context_length": 1000000,
+      "source": "builtin"
+    },
+    "openrouter:google/gemini-3.5-flash-lite": {
+      "context_length": 1000000,
+      "source": "builtin"
+    },
+    "openrouter:google/gemini-3.7-flash": {
+      "context_length": 1000000,
+      "source": "builtin"
+    },
+    "openrouter:google/gemini-3.8-flash": {
+      "context_length": 1048576,
+      "source": "builtin"
+    },
+    "openai/gpt-5.6-sol": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "openai/gpt-5.6-terra": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "openai/gpt-5.6-luna": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-08-02"
+    },
+    "openai/gpt-6-astra": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-09-12"
+    },
+    "openai/gpt-6.2-sol": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-11-18"
+    },
+    "openai/gpt-6.2-sol-pro": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-11-18"
+    },
+    "openai/gpt-6.2-astra": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-11-18"
+    },
+    "openai/gpt-6.2-astra-pro": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-11-18"
+    },
+    "openai/gpt-6-astra-pro": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-09-12"
+    },
+    "openai/gpt-astra-latest": {
+      "context_length": 1050000,
+      "source": "official",
+      "verified_at": "2026-09-12"
+    },
+    "openrouter:openai/gpt-5.6-sol-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-5.6-terra-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-5.6-luna-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6-astra": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6-astra-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-astra-latest": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6.1-sol": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6.1-sol-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6.1-terra": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6.1-terra-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6-sol": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6-sol-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6-luna": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:openai/gpt-6-luna-pro": {
+      "context_length": 1050000,
+      "source": "builtin"
+    },
+    "openrouter:poolside/laguna-s-2.1": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:poolside/laguna-s-2.1:free": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:poolside/laguna-xs-2.1": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:poolside/laguna-xs-2.1:free": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:tencent/hy4": {
+      "context_length": 1048576,
+      "source": "builtin"
+    },
+    "openrouter:tencent/hy4-preview": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:tencent/hy3": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:tencent/hy3:free": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:inclusionai/ring-2.6-1t": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:inclusionai/ling-2.6-1t": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:inclusionai/ling-2.6-flash": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:inclusionai/ling-3.0-flash:free": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:stepfun/step-3.7-flash": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "openrouter:stepfun/step-3.5-flash": {
+      "context_length": 262144,
+      "source": "builtin"
+    },
+    "minimax:MiniMax-M3.1-Flash": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "kimi:kimi-k3.1-pro": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "kimi:kimi-k3.1-pro-highspeed": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "kimi-code:k3.1-pro": {
+      "context_length": 262144,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "kimi-code:k3.1-pro-highspeed": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-10-31"
+    },
+    "kimi-code:k3.2-flash": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-12-23"
+    },
+    "kimi:kimi-k3.2-flash": {
+      "context_length": 1048576,
+      "source": "official",
+      "verified_at": "2026-12-23"
+    }
+  }
+}

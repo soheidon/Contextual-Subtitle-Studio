@@ -5,12 +5,20 @@ export interface SubtitleEntry {
   text: string;
 }
 
+export interface AddressForm {
+  source: string;   // English (e.g. "Lord Zhan")
+  zh: string;       // Chinese surface (e.g. "詹大人")
+  ja: string;       // Japanese surface (e.g. "詹大人")
+  type: "honorific" | "title_full" | "nickname" | "alternate_name";
+}
+
 export interface Character {
   id: string;
   english_name: string;
   chinese_name?: string;
   japanese_name: string;
   aliases: string[];
+  address_forms?: AddressForm[];
   role?: string;
   status?: string;
   gender?: string;
@@ -436,6 +444,8 @@ export interface ServiceSettings {
   tmdb_env_var_name: string;
   tmdb_base_url: string;
   srt_en_pattern: string;
+  splash_enabled: boolean;
+  splash_duration_ms: number;
 }
 
 export interface SrtFileEntry {
@@ -487,6 +497,21 @@ export interface BatchTermRequest {
   aliases?: string[];
 }
 
+export type EntityType =
+  | "person_name"      // bare name without title prefix (Zhan Zi Yu, Chu Qiao)
+  | "titled_person"    // name with title prefix (Prince Pingnan, Lady Dingguo)
+  | "honorific"        // short title + surname match (Lord Zhan → Zhan Zi Yu)
+  | "title_full"       // full title + full name match (Grand Chamberlain Zhan Zi Yu)
+  | "character_alias"  // alias/nickname matching a known character (Chun Er → Zhao Chun'er)
+  | "place"            // location with place suffix (Qingshan House, Yanbei City)
+  | "organization"     // group with org suffix (Northwest Army, Heixiong Tribe)
+  | "role_title"       // standalone title word only (Physician, Guard, Greetings)
+  | "object"           // physical object (Dragon Sword, Jade Seal)
+  | "medicine"         // medicine/poison (Heartbreak Poison)
+  | "unknown";         // cannot classify
+
+export type SaveTarget = "characters" | "glossary" | "pending" | "skip";
+
 export interface UnresolvedTerm {
   source_text: string;
   surface_ja: string;
@@ -505,6 +530,19 @@ export interface UnresolvedTerm {
   first_time?: string;       // earliest SRT timestamp where this term appears (e.g. "00:03:45,123")
   zh_context?: string;       // Chinese subtitle text around first_time from paired zh SRT (raw search context)
   zh_surface?: string;       // simplified Chinese term selected from zh_context (before Japanese conversion)
+
+  // Post-processing metadata (added by unresolvedPostprocess.ts)
+  original_source_text?: string;    // original source_text before any normalization (preserves first value)
+  candidate_kind?: string;          // "title_person" | "person_or_title"
+  split_from?: string;              // original source_text when split from a compound
+  needs_zh_confirmation?: boolean;  // true when has title prefix and should get Chinese context
+  normalization_note?: string;      // human-readable note about what post-processing did
+  skip_reason?: string;             // reason zh context lookup was skipped (e.g. "disambig_no_selected")
+
+  // Entity classification (heuristic, pre-AI; added by unresolvedPostprocess.ts)
+  entity_type?: EntityType;       // heuristic entity classification from source_text
+  save_target?: SaveTarget;       // derived save destination (display only; save routing is future work)
+  reversed_character_id?: string; // character id this term links to (set during honorific/title_full/character_alias classification)
 }
 
 export interface ZhDisambiguationRequest {
@@ -514,7 +552,7 @@ export interface ZhDisambiguationRequest {
 
 export interface ZhDisambiguationResponse {
   source_text: string;
-  selected: string;
+  selected: string | null;
   extracted?: string | null;
 }
 
@@ -618,4 +656,79 @@ export interface MdlPageInfo {
   body_preview: string;
   has_tauri: boolean;
   body_length: number;
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary suggestion generation & import
+// ---------------------------------------------------------------------------
+
+export type DictionarySuggestionCategory =
+  | "proper_noun" | "person" | "place" | "organization" | "tribe"
+  | "title" | "honorific" | "relationship_call"
+  | "forbidden_translation" | "style";
+
+export type DictionarySuggestionApplyAs = "exact" | "substring" | "word_boundary" | "regex";
+export type SuggestionConfidence = "high" | "medium" | "low";
+
+export interface DictionarySuggestionEntry {
+  category: DictionarySuggestionCategory;
+  source_text: string;
+  zh: string;
+  ja: string;
+  aliases: string[];
+  wrong_forms: string[];
+  apply_as: DictionarySuggestionApplyAs;
+  priority: number;
+  confidence: SuggestionConfidence;
+  reason: string;
+}
+
+export interface NormalizationRuleSuggestion {
+  category: "script_normalization";
+  from: string;
+  to: string;
+  apply_as: DictionarySuggestionApplyAs;
+  priority: number;
+  confidence: SuggestionConfidence;
+  reason: string;
+}
+
+export interface DictionaryConflict {
+  source_text: string;
+  existing: Record<string, unknown>;
+  suggested: Record<string, unknown>;
+  reason: string;
+}
+
+export interface IgnoredDictionaryItem {
+  text: string;
+  reason: string;
+}
+
+export interface DictionarySuggestionFile {
+  version: number;
+  source: { work_title_zh: string; episode: string; input_type: "translated_srt_review" };
+  entries: DictionarySuggestionEntry[];
+  normalization_rules: NormalizationRuleSuggestion[];
+  conflicts: DictionaryConflict[];
+  ignored_items: IgnoredDictionaryItem[];
+}
+
+/** 保存・適用用の正規化ルール型（ChatGPT提案 + wrong_forms自動生成の両方に対応） */
+export interface NormalizationRule {
+  category: string;
+  from: string;
+  to: string;
+  apply_as: "exact" | "substring" | "word_boundary" | "regex";
+  priority: number;
+  confidence?: "high" | "medium" | "low";
+  reason?: string;
+  created_at?: string;
+}
+
+export interface ChangeRecord {
+  index: number;
+  from: string;
+  to: string;
+  rule_category: string;
 }

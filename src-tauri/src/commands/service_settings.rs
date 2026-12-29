@@ -87,6 +87,9 @@ impl Default for LlmTaskModelSettings {
     }
 }
 
+const DEFAULT_SPLASH_ENABLED: bool = true;
+const DEFAULT_SPLASH_DURATION_MS: u64 = 2000;
+
 /// TMDb-only settings (kept separate from LLM provider settings).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceSettings {
@@ -94,10 +97,22 @@ pub struct ServiceSettings {
     pub tmdb_base_url: String,
     #[serde(default = "default_srt_en_pattern")]
     pub srt_en_pattern: String,
+    #[serde(default = "default_splash_enabled")]
+    pub splash_enabled: bool,
+    #[serde(default = "default_splash_duration_ms")]
+    pub splash_duration_ms: u64,
 }
 
 fn default_srt_en_pattern() -> String {
     DEFAULT_SRT_EN_PATTERN.to_string()
+}
+
+fn default_splash_enabled() -> bool {
+    DEFAULT_SPLASH_ENABLED
+}
+
+fn default_splash_duration_ms() -> u64 {
+    DEFAULT_SPLASH_DURATION_MS
 }
 
 impl Default for ServiceSettings {
@@ -106,6 +121,8 @@ impl Default for ServiceSettings {
             tmdb_env_var_name: DEFAULT_TMDB_ENV_VAR.to_string(),
             tmdb_base_url: DEFAULT_TMDB_BASE_URL.to_string(),
             srt_en_pattern: DEFAULT_SRT_EN_PATTERN.to_string(),
+            splash_enabled: DEFAULT_SPLASH_ENABLED,
+            splash_duration_ms: DEFAULT_SPLASH_DURATION_MS,
         }
     }
 }
@@ -439,6 +456,12 @@ pub fn get_service_settings(app: tauri::AppHandle) -> ServiceSettings {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| DEFAULT_SRT_EN_PATTERN.to_string()),
+        splash_enabled: settings["splash_enabled"]
+            .as_bool()
+            .unwrap_or(DEFAULT_SPLASH_ENABLED),
+        splash_duration_ms: settings["splash_duration_ms"]
+            .as_u64()
+            .unwrap_or(DEFAULT_SPLASH_DURATION_MS),
     }
 }
 
@@ -451,6 +474,8 @@ pub fn save_service_settings(
     current["tmdb_env_var_name"] = serde_json::Value::String(settings.tmdb_env_var_name);
     current["tmdb_base_url"] = serde_json::Value::String(settings.tmdb_base_url);
     current["srt_en_pattern"] = serde_json::Value::String(settings.srt_en_pattern);
+    current["splash_enabled"] = serde_json::Value::Bool(settings.splash_enabled);
+    current["splash_duration_ms"] = serde_json::json!(settings.splash_duration_ms);
     write_settings(&app, &current)
 }
 

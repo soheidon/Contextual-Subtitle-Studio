@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::commands::project::AppState;
-use crate::dictionary::{Character, GlossaryEntry};
+use crate::dictionary::{Character, GlossaryEntry, NormalizationRule};
 use crate::envstore::EnvStoreState;
 use crate::llm::{LlmClient, TranslationConfig};
 use crate::log::emit_log;
@@ -90,6 +90,7 @@ pub async fn start_translation(
     entries: Vec<SubtitleEntry>,
     translation_config: TranslationConfig,
     srt_path: Option<String>,
+    normalization_rules: Option<Vec<NormalizationRule>>,
 ) -> Result<TranslationResult, String> {
     let characters: Vec<Character> = {
         let stored = state.characters.lock().map_err(|e| e.to_string())?;
@@ -117,6 +118,7 @@ pub async fn start_translation(
 
     let client = LlmClient::new(provider);
 
+    let rules = normalization_rules.unwrap_or_default();
     let (translated, issues) = run_translation_pipeline(
         &app,
         &entries,
@@ -124,6 +126,7 @@ pub async fn start_translation(
         &glossary,
         &translation_config,
         &client,
+        &rules,
     )
     .await?;
 

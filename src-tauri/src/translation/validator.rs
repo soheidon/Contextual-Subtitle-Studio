@@ -192,28 +192,78 @@ pub(crate) fn is_removable_credit_line(text: &str) -> bool {
         || text.contains("提供:")
 }
 
-/// Song/media credits (e.g. `"Rebirth" - Curley Gao`) — keep in output, skip
-/// untranslated validation.
-pub(crate) fn is_preservable_metadata_line(text: &str) -> bool {
-    let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
+/// Detect `"Title" - Artist` credit patterns with various quote types.
+fn is_song_title_credit_line(text: &str) -> bool {
+    let t = text.trim();
+    let has_quote_title =
+        (t.starts_with('"') && t.contains('"')) ||
+        (t.starts_with('\u{201c}') && t.contains('\u{201d}')) || // " "
+        (t.starts_with('\u{300c}') && t.contains('\u{300d}')) || // 「」
+        (t.starts_with('\u{300a}') && t.contains('\u{300b}'));   // 《》
+    let has_dash = t.contains('-') || t.contains('\u{2013}') || t.contains('\u{2014}');
+    has_quote_title && has_dash
+}
 
-    let has_song_title_dash = (trimmed.contains('"')
-        || trimmed.contains('「')
-        || trimmed.contains('」')
-        || trimmed.contains('\u{201c}')
-        || trimmed.contains('\u{201d}'))
-        && (trimmed.contains(" - ") || trimmed.contains(" – ") || trimmed.contains(" — "));
-
-    let has_music_credit_keyword = lower.contains("sung by")
+/// Detect music/song credit keywords in short lines (≤60 chars to avoid
+/// false positives on dialogue that happens to mention singing or a song).
+fn is_music_credit_keyword_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 60 { return false; }
+    let lower = t.to_ascii_lowercase();
+    // English patterns
+    lower.contains("sung by")
         || lower.contains("performed by")
         || lower.contains("lyrics by")
         || lower.contains("music by")
         || lower.contains("opening theme")
         || lower.contains("ending theme")
-        || lower.contains("ost");
+        // OST with word-boundary guard (avoids false positives on "lost", "ghost", "most")
+        || lower == "ost"
+        || lower.starts_with("ost ")
+        || lower.starts_with("ost:")
+        || lower.starts_with("ost：")
+        || lower.contains(" ost ")
+        // Chinese song-title markers (simplified + traditional)
+        || t.contains("主题曲") || t.contains("主題曲")
+        || t.contains("主题歌") || t.contains("主題歌")
+        || t.contains("片头曲") || t.contains("片頭曲")
+        || t.contains("片尾曲")
+        || t.contains("插曲")
+        // Chinese artist credits (simplified + traditional)
+        || t.contains("演唱")
+        || t.contains("歌手")
+        || t.contains("作词") || t.contains("作詞")
+        || t.contains("作曲")
+        || t.contains("编曲") || t.contains("編曲")
+        || t.contains("演唱者")
+        || t.contains("词曲") || t.contains("詞曲")
+        || t.contains("歌曲")
+        // Japanese credit markers
+        || t.contains("歌：")
+        || t.contains("エンディング曲")
+        // OP/ED standalone
+        || lower == "op" || lower == "ed"
+        || lower.starts_with("op:") || lower.starts_with("ed:")
+        || lower.starts_with("op：") || lower.starts_with("ed：")
+        || lower.starts_with("op -") || lower.starts_with("ed -")
+}
 
-    has_music_credit_keyword || (has_song_title_dash && lower.contains("curley gao"))
+/// Song/media credits (e.g. `"Rebirth" - Curley Gao`, `片尾曲《重生》`,
+/// `演唱：高嘉朗`) — keep in output, skip untranslated validation.
+pub(crate) fn is_preservable_metadata_line(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() { return false; }
+
+    // Song title credit with dash: "Title" - Artist
+    if is_song_title_credit_line(t) { return true; }
+
+    // Music note markers
+    if t.contains('♫') || t.contains('♪') { return true; }
+
+    // Credit keywords (short lines only)
+    if is_music_credit_keyword_line(t) { return true; }
+
+    false
 }
 
 pub(crate) fn should_ignore_for_untranslated_validation(text: &str) -> bool {
@@ -310,69 +360,79 @@ pub fn validate_translations(
     issues.extend(validate_srt_structure(original, translated));
     issues.extend(validate_proper_nouns(translated, glossary));
     issues.extend(validate_gendered_speech(translated));
-    issues.extend(validate_untranslated_chinese(translated, scene_index));
+    issues.extend(validate_untranslated_chinese(original, translated, scene_index));
     issues
 }
 
+/// Simplified Chinese indicator characters used to detect likely untranslated Chinese.
+/// Characters identical to common Japanese shinjitai are intentionally excluded
+/// to avoid false positives in normal Japanese subtitles.
+const SIMPLIFIED_HINTS: &[char] = &[
+    '过', '这', '进', '还', '们', '乔', '宫', '说', '让', '问', '闻', '军',
+    '图',
+];
+
 /// Check for untranslated simplified Chinese characters in the translated text.
-///
-/// Only flags entries that contain NO Japanese kana — because Japanese text
-/// naturally shares many kanji with simplified Chinese (e.g. 来, 国, 独).
 fn contains_simplified_chinese(text: &str) -> bool {
-    // Representative high-frequency simplified characters not shared with kanji.
-    const SIMPLIFIED_HINTS: &[char] = &[
-        '过', '这', '进', '还', '们', '乔', '宫', '来', '说', '让', '时', '问', '闻', '军', '马',
-        '国', '门', '关', '药', '个', '为', '会', '对', '实', '应', '当', '从', '给', '义',
-    ];
     text.chars().any(|c| SIMPLIFIED_HINTS.contains(&c))
 }
 
-/// Returns true if the text contains any Japanese kana (hiragana or katakana).
-fn contains_japanese_kana(text: &str) -> bool {
-    text.chars()
-        .any(|c| matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}'))
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
 
-/// Extract contiguous simplified Chinese fragments from text.
-/// Uses the same SIMPLIFIED_HINTS as `contains_simplified_chinese`.
+/// Extract CJK (kanji/hanzi) spans that contain at least one simplified Chinese
+/// hint character. Returns the full CJK span, not just the hint char.
 fn find_chinese_fragments(text: &str) -> Vec<String> {
-    const SIMPLIFIED_HINTS: &[char] = &[
-        '过', '这', '进', '还', '们', '乔', '宫', '来', '说', '让', '时', '问', '闻', '军', '马',
-        '国', '门', '关', '药', '个', '为', '会', '对', '实', '应', '当', '从', '给', '义',
-    ];
+    let chars: Vec<char> = text.chars().collect();
     let mut fragments = Vec::new();
-    let mut current = String::new();
-    for c in text.chars() {
-        if SIMPLIFIED_HINTS.contains(&c) {
-            current.push(c);
-        } else {
-            if !current.is_empty() {
-                fragments.push(current.clone());
-                current.clear();
+    let mut i = 0;
+    while i < chars.len() {
+        if is_cjk(chars[i]) {
+            let start = i;
+            let mut has_simplified_hint = SIMPLIFIED_HINTS.contains(&chars[i]);
+            i += 1;
+            while i < chars.len() && is_cjk(chars[i]) {
+                if SIMPLIFIED_HINTS.contains(&chars[i]) {
+                    has_simplified_hint = true;
+                }
+                i += 1;
             }
+            if has_simplified_hint {
+                fragments.push(chars[start..i].iter().collect());
+            }
+        } else {
+            i += 1;
         }
-    }
-    if !current.is_empty() {
-        fragments.push(current);
     }
     fragments
 }
 
 pub fn validate_untranslated_chinese(
-    entries: &[crate::srt::SubtitleEntry],
+    original: &[crate::srt::SubtitleEntry],
+    translated: &[crate::srt::SubtitleEntry],
     scene_index: Option<usize>,
 ) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
-    for entry in entries {
-        if contains_simplified_chinese(&entry.text) && !contains_japanese_kana(&entry.text) {
+    let original_by_index: std::collections::HashMap<u32, &crate::srt::SubtitleEntry> =
+        original.iter().map(|e| (e.index, e)).collect();
+    for entry in translated {
+        if should_ignore_for_untranslated_validation(&entry.text) {
+            continue;
+        }
+        if contains_simplified_chinese(&entry.text) {
             let fragments: Vec<String> = find_chinese_fragments(&entry.text);
             let detected_fragment = fragments.first().cloned();
+            let source_text = original_by_index
+                .get(&entry.index)
+                .map(|e| e.text.clone())
+                .unwrap_or_default();
             issues.push(ValidationIssue {
                 index: entry.index,
                 issue_type: "untranslated_chinese".into(),
                 severity: "high".into(),
                 message: "Translated line appears to contain untranslated simplified Chinese text.".into(),
-                source_text: String::new(),
+                source_text,
                 translation: entry.text.clone(),
                 suggestion: Some("Translate this line into Japanese.".into()),
                 scene_index,
@@ -483,9 +543,10 @@ mod tests {
 
     #[test]
     fn test_untranslated_chinese_real() {
-        // Pure Chinese text with no kana — should be flagged
-        let entries = vec![make_entry(1, "这是一个测试")];
-        let issues = validate_untranslated_chinese(&entries, None);
+        // Pure Chinese text with simplified hints — should be flagged
+        let original = vec![make_entry(1, "This is a test")];
+        let translated = vec![make_entry(1, "这是一个测试")];
+        let issues = validate_untranslated_chinese(&original, &translated, None);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].issue_type, "untranslated_chinese");
         assert_eq!(issues[0].severity, "high");
@@ -493,26 +554,32 @@ mod tests {
 
     #[test]
     fn test_untranslated_chinese_japanese_false_positive() {
-        // Japanese text that contains shared kanji like 来 and 国 — should NOT be flagged
-        let entries = vec![make_entry(
+        // Japanese text with shared kanji (国 is no longer in SIMPLIFIED_HINTS) —
+        // should NOT be flagged
+        let original = vec![make_entry(
+            1,
+            "Three independent nations. Biantang prospered.",
+        )];
+        let translated = vec![make_entry(
             1,
             "三つの独立国。卞唐は繁栄し、他国に干渉しない。",
         )];
-        let issues = validate_untranslated_chinese(&entries, None);
+        let issues = validate_untranslated_chinese(&original, &translated, None);
         assert!(
             issues.is_empty(),
-            "Japanese text with kana should not flag as Chinese"
+            "Japanese text without simplified hints should not flag as Chinese"
         );
     }
 
     #[test]
     fn test_untranslated_chinese_japanese_with_kana() {
-        // Japanese text containing 来 and 国 with kana — should be skipped
-        let entries = vec![make_entry(1, "どこから来て どこへも帰れぬ")];
-        let issues = validate_untranslated_chinese(&entries, None);
+        // Japanese text with only Japanese kanji and kana — neither 来 nor 国 are hints now
+        let original = vec![make_entry(1, "Come from nowhere and return nowhere")];
+        let translated = vec![make_entry(1, "どこから来て どこへも帰れぬ")];
+        let issues = validate_untranslated_chinese(&original, &translated, None);
         assert!(
             issues.is_empty(),
-            "Japanese text with kana should not flag as Chinese"
+            "Japanese text without simplified hints should not flag as Chinese"
         );
     }
 
@@ -795,9 +862,9 @@ mod tests {
 
     #[test]
     fn test_find_chinese_fragments_detects() {
-        // Use characters actually in SIMPLIFIED_HINTS: 乔, 过
+        // 乔 and 过 are in SIMPLIFIED_HINTS — full CJK span returned
         let fragments = find_chinese_fragments("乔过大人、落ち着いてください。");
-        assert!(fragments.iter().any(|s| s.contains("乔过")));
+        assert_eq!(fragments, vec!["乔过大人"]);
     }
 
     #[test]
@@ -809,15 +876,213 @@ mod tests {
 
     #[test]
     fn test_find_chinese_fragments_multiple() {
+        // Full CJK span containing hint char 过
         let fragments = find_chinese_fragments("过国门关是实");
-        // 是 is not in SIMPLIFIED_HINTS, so two fragments
-        assert_eq!(fragments, vec!["过国门关", "实"]);
+        assert_eq!(fragments, vec!["过国门关是实"]);
     }
 
     #[test]
     fn test_find_chinese_fragments_japanese_mixed() {
-        // Japanese with kana — 来 and 国 are in SIMPLIFIED_HINTS
+        // 来 and 国 are no longer in SIMPLIFIED_HINTS — no hint chars
         let fragments = find_chinese_fragments("どこから来て国へ帰れぬ");
-        assert!(!fragments.is_empty());
+        assert!(fragments.is_empty());
+    }
+
+    #[test]
+    fn detects_chinese_fragment_in_japanese_context() {
+        let original = vec![make_entry(1, "Lord Tu Mu, please calm down.")];
+        let translated = vec![make_entry(1, "图穆大人、落ち着いてください。")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].source_text, "Lord Tu Mu, please calm down.");
+        assert_eq!(
+            issues[0].translation,
+            "图穆大人、落ち着いてください。"
+        );
+        assert_eq!(issues[0].detected_fragment.as_deref(), Some("图穆大人"));
+    }
+
+    #[test]
+    fn detects_pure_chinese_text() {
+        let original = vec![make_entry(1, "Lord Tu Mu")];
+        let translated = vec![make_entry(1, "图穆大人")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].detected_fragment.as_deref(), Some("图穆大人"));
+    }
+
+    #[test]
+    fn does_not_flag_pure_japanese_kanji_1() {
+        let original = vec![make_entry(1, "Lord Tu Mu")];
+        let translated = vec![make_entry(1, "図穆卿、落ち着いてください。")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn does_not_flag_pure_japanese_kanji_2() {
+        let original = vec![make_entry(1, "Commander Chen")];
+        let translated = vec![make_entry(1, "陳統領、確認しました。")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+
+        assert!(issues.is_empty());
+    }
+
+    // ── is_song_title_credit_line ────────────────────────────────────────
+
+    #[test]
+    fn test_song_title_credit_straight_quotes() {
+        assert!(is_song_title_credit_line("\"Rebirth\" - Curley Gao"));
+    }
+
+    #[test]
+    fn test_song_title_credit_curly_quotes() {
+        assert!(is_song_title_credit_line("\u{201c}Rebirth\u{201d} - Curley Gao"));
+    }
+
+    #[test]
+    fn test_song_title_credit_dash_no_spaces() {
+        assert!(is_song_title_credit_line("\"Rebirth\"-Curley Gao"));
+    }
+
+    #[test]
+    fn test_song_title_credit_cjk_brackets() {
+        assert!(is_song_title_credit_line("\u{300c}重生\u{300d}- カーリー・ガオ"));
+    }
+
+    #[test]
+    fn test_song_title_credit_cjk_brackets_spaced() {
+        assert!(is_song_title_credit_line("\u{300c}重生\u{300d} - カーリー・ガオ"));
+    }
+
+    #[test]
+    fn test_song_title_credit_book_brackets() {
+        assert!(is_song_title_credit_line("\u{300a}重生\u{300b}- 高嘉朗"));
+    }
+
+    #[test]
+    fn test_song_title_credit_not_without_dash() {
+        assert!(!is_song_title_credit_line("As the rain falls"));
+    }
+
+    #[test]
+    fn test_song_title_credit_not_plain_text() {
+        assert!(!is_song_title_credit_line("Chu Qiao."));
+    }
+
+    // ── is_music_credit_keyword_line ─────────────────────────────────────
+
+    #[test]
+    fn test_music_credit_cn_song_markers() {
+        assert!(is_music_credit_keyword_line("片尾曲《重生》"));
+        assert!(is_music_credit_keyword_line("主題曲《重生》"));
+        assert!(is_music_credit_keyword_line("插曲：测试"));
+    }
+
+    #[test]
+    fn test_music_credit_cn_artist_markers() {
+        assert!(is_music_credit_keyword_line("演唱：高嘉朗"));
+        assert!(is_music_credit_keyword_line("作词：某某"));
+        assert!(is_music_credit_keyword_line("作曲：xxx"));
+    }
+
+    #[test]
+    fn test_music_credit_english() {
+        assert!(is_music_credit_keyword_line("Sung by Zhang Bichen"));
+        assert!(is_music_credit_keyword_line("Opening Theme"));
+        assert!(is_music_credit_keyword_line("OP: Song Name"));
+    }
+
+    #[test]
+    fn test_music_credit_ost_standalone() {
+        assert!(is_music_credit_keyword_line("OST"));
+        assert!(is_music_credit_keyword_line("OST: Song Name"));
+    }
+
+    #[test]
+    fn test_music_credit_ost_no_false_positive() {
+        assert!(!is_music_credit_keyword_line("I lost my way."));
+        assert!(!is_music_credit_keyword_line("A ghost appeared."));
+        assert!(!is_music_credit_keyword_line("Most people left."));
+    }
+
+    #[test]
+    fn test_music_credit_long_dialogue_rejected() {
+        assert!(!is_music_credit_keyword_line(
+            "I heard someone singing in the palace."
+        ));
+    }
+
+    #[test]
+    fn test_music_credit_song_word_alone_not_match() {
+        assert!(!is_music_credit_keyword_line("The song reminds me of home."));
+    }
+
+    // ── is_preservable_metadata_line ─────────────────────────────────────
+
+    #[test]
+    fn test_preservable_music_note_marker() {
+        assert!(is_preservable_metadata_line("♫ As the rain falls ♫"));
+        assert!(is_preservable_metadata_line("♪ la la la ♪"));
+    }
+
+    #[test]
+    fn test_preservable_song_title_credit() {
+        assert!(is_preservable_metadata_line("\"Rebirth\" - Curley Gao"));
+    }
+
+    #[test]
+    fn test_preservable_cn_credit() {
+        assert!(is_preservable_metadata_line("主题曲《重生》"));
+    }
+
+    #[test]
+    fn test_preservable_normal_dialogue_rejected() {
+        assert!(!is_preservable_metadata_line(
+            "As the rain falls, haunting thoughts resurface"
+        ));
+    }
+
+    #[test]
+    fn test_preservable_quote_without_dash_rejected() {
+        assert!(!is_preservable_metadata_line("\"Rebirth\""));
+    }
+
+    // ── untranslated_chinese gate ────────────────────────────────────────
+
+    #[test]
+    fn test_untranslated_chinese_skips_credit_singer() {
+        let original = vec![make_entry(1, "Opening Theme")];
+        let translated = vec![make_entry(1, "演唱：高嘉朗")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+        assert!(issues.is_empty(),
+            "Credit line '演唱：' should be skipped in untranslated Chinese validation, got: {:?}", issues);
+    }
+
+    #[test]
+    fn test_untranslated_chinese_skips_music_note() {
+        let original = vec![make_entry(1, "Song title")];
+        let translated = vec![make_entry(1, "♫ 春风拂过桃花开满枝 ♫")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn test_untranslated_chinese_still_catches_real_chinese() {
+        let original = vec![make_entry(1, "Hello world")];
+        let translated = vec![make_entry(1, "过村进了城门听见有人说汉语")];
+
+        let issues = validate_untranslated_chinese(&original, &translated, None);
+        assert!(!issues.is_empty(),
+            "Real Chinese in dialogue should still be flagged");
     }
 }

@@ -5,9 +5,10 @@ import { useSrtStore } from "../../stores/useSrtStore";
 import { useDictionaryStore } from "../../stores/useDictionaryStore";
 import { useLlmStore } from "../../stores/useLlmStore";
 import { useTranslationStore } from "../../stores/useTranslationStore";
-import { startTranslation, saveSrtFile, getTranslationReadinessForSrt } from "../../lib/tauri";
+import { startTranslation, saveSrtFile, getTranslationReadinessForSrt, applyNormalizationRules, loadNormalizationRules } from "../../lib/tauri";
+import { buildNormalizationPath } from "../../lib/normalizationSync";
 import type { TranslationConfig, TranslationModelTier, TranslationProgress } from "../../types";
-import type { ValidationIssue } from "../../types";
+import type { ValidationIssue, NormalizationRule, ChangeRecord } from "../../types";
 import { useNavigate } from "react-router-dom";
 
 interface FileReadiness {
@@ -45,6 +46,21 @@ export default function TranslatePanel() {
   const [batchTotal, setBatchTotal] = useState(0);
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [normPreviewMap, setNormPreviewMap] = useState<Map<string, { file: ReturnType<typeof useSrtStore.getState>["files"][0]; rules: NormalizationRule[]; changes: ChangeRecord[] } | null>>(new Map());
+  const [normApplying, setNormApplying] = useState<Set<string>>(new Set());
+  const [normApplied, setNormApplied] = useState<Set<string>>(new Set());
+
+  const [selectedTranslatePaths, setSelectedTranslatePaths] = useState<Set<string>>(new Set());
+  const selectionManuallyEditedRef = useRef(false);
+
+  const loadedPathKey = files
+    .filter((f) => f.status === "loaded")
+    .map((f) => f.path)
+    .sort()
+    .join("\n");
+
+  const prevLoadedPathKeyRef = useRef(loadedPathKey);
+  const prevProjectBaseDirRef = useRef(projectBaseDir);
 
   const unlistenRef = useRef<(() => void) | null>(null);
   const currentEpRef = useRef<string | null>(null);
@@ -93,6 +109,19 @@ export default function TranslatePanel() {
     };
   }, [batchRunning, epStates]);
 
+  // Reset manual-edit gate when loaded path set or projectBaseDir changes
+  // Uses stable path key (not files array reference) to avoid resetting on store updates
+  useEffect(() => {
+    if (
+      loadedPathKey !== prevLoadedPathKeyRef.current ||
+      projectBaseDir !== prevProjectBaseDirRef.current
+    ) {
+      selectionManuallyEditedRef.current = false;
+      prevLoadedPathKeyRef.current = loadedPathKey;
+      prevProjectBaseDirRef.current = projectBaseDir;
+    }
+  }, [loadedPathKey, projectBaseDir]);
+
   // Scan translation readiness for all loaded files
   useEffect(() => {
     const scan = async () => {
@@ -125,6 +154,14 @@ export default function TranslatePanel() {
     };
     scan();
   }, [files, projectBaseDir]);
+
+  // Auto-select all canTranslate paths when readiness map updates
+  useEffect(() => {
+    if (selectionManuallyEditedRef.current) return;
+    const paths: string[] = [];
+    fileReadinessMap.forEach((r) => { if (r.canTranslate) paths.push(r.srtPath); });
+    setSelectedTranslatePaths(new Set(paths));
+  }, [fileReadinessMap]);
 
   const refreshReadiness = useCallback(async (srtPath: string, fileName: string) => {
     const updated = await getTranslationReadinessForSrt(srtPath, projectBaseDir ?? undefined);
@@ -183,32 +220,6 @@ export default function TranslatePanel() {
     return { jpPath, issues: result.issues };
   };
 
-  const handleTranslateEp = async (srtPath: string) => {
-    currentEpRef.current = srtPath;
-    setEpStates(prev => {
-      const next = new Map(prev);
-      next.set(srtPath, { running: true, progress: 0, currentChunk: 0, totalChunks: 0, detail: "", issues: [], savedPath: null, error: null });
-      return next;
-    });
-
-    try {
-      const { jpPath, issues } = await translateOne(srtPath);
-      setEpStates(prev => {
-        const next = new Map(prev);
-        next.set(srtPath, { running: false, progress: 100, currentChunk: 0, totalChunks: 0, detail: "", issues, savedPath: jpPath, error: null });
-        return next;
-      });
-    } catch (e) {
-      setEpStates(prev => {
-        const next = new Map(prev);
-        next.set(srtPath, { running: false, progress: 0, currentChunk: 0, totalChunks: 0, detail: "", issues: [], savedPath: null, error: String(e) });
-        return next;
-      });
-    } finally {
-      currentEpRef.current = null;
-    }
-  };
-
   const handleBatchTranslate = async (paths: string[]) => {
     setBatchRunning(true);
     setBatchTotal(paths.length);
@@ -250,15 +261,49 @@ export default function TranslatePanel() {
     currentEpRef.current = null;
   };
 
-  const translatablePaths = Array.from(fileReadinessMap.values())
-    .filter(r => r.canTranslate)
-    .map(r => r.srtPath);
+  const handlePreviewNormalization = async (srtPath: string) => {
+    if (!projectBaseDir) return;
+    const normPath = buildNormalizationPath(projectBaseDir);
+    setNormApplying(prev => { const n = new Set(prev); n.add(srtPath); return n; });
+    try {
+      const rules = await loadNormalizationRules(normPath);
+      if (rules.length === 0) {
+        setNormPreviewMap(prev => { const n = new Map(prev); n.set(srtPath, null); return n; });
+        return;
+      }
+      const file = useSrtStore.getState().files.find(f => f.path === srtPath);
+      if (!file) return;
+      const { changes } = await applyNormalizationRules(file.entries, rules);
+      setNormPreviewMap(prev => { const n = new Map(prev); n.set(srtPath, { file, rules, changes }); return n; });
+    } catch (e) {
+      console.error("Normalization preview error:", e);
+      setNormPreviewMap(prev => { const n = new Map(prev); n.set(srtPath, null); return n; });
+    } finally {
+      setNormApplying(prev => { const n = new Set(prev); n.delete(srtPath); return n; });
+    }
+  };
 
-  const untranslatedPaths = Array.from(fileReadinessMap.values())
-    .filter(r => r.canTranslate && !r.hasJpSrt)
-    .map(r => r.srtPath);
+  const handleApplyNormalization = async (srtPath: string) => {
+    const preview = normPreviewMap.get(srtPath);
+    if (!preview || !projectBaseDir) return;
+    try {
+      const jpPath = srtPath.replace(/_en\.srt$/i, "_jp.srt");
+      const store = useSrtStore.getState();
+      const { entries } = await applyNormalizationRules(preview.file.entries, preview.rules);
+      await saveSrtFile(jpPath, entries);
+      store.setFileEntries(srtPath, entries);
+      setNormApplied(prev => { const n = new Set(prev); n.add(srtPath); return n; });
+      setNormPreviewMap(prev => { const n = new Map(prev); n.delete(srtPath); return n; });
+    } catch (e) {
+      console.error("Normalization apply error:", e);
+    }
+  };
 
   const sortedReadiness = Array.from(fileReadinessMap.values());
+
+  const currentEpName = currentEpRef.current
+    ? fileReadinessMap.get(currentEpRef.current)?.fileName ?? currentEpRef.current
+    : "";
 
   // Compute batch progress with actual per-episode progress
   let batchProgressPct = 0;
@@ -330,27 +375,47 @@ export default function TranslatePanel() {
                 </label>
               )}
 
-              {/* Batch translate buttons */}
-              {translatablePaths.length > 0 && (
-                <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+              {/* Selection controls */}
+              {sortedReadiness.length > 0 && (
+                <div style={{ display: "flex", gap: 8, marginBottom: 14, alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    className="btn btn-sm"
+                    style={{ fontSize: 12 }}
+                    disabled={batchRunning || Array.from(epStates.values()).some(s => s.running)}
+                    onClick={() => {
+                      selectionManuallyEditedRef.current = true;
+                      const paths: string[] = [];
+                      sortedReadiness.forEach(r => { if (r.canTranslate) paths.push(r.srtPath); });
+                      setSelectedTranslatePaths(new Set(paths));
+                    }}
+                  >
+                    すべて選択
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    style={{ fontSize: 12 }}
+                    disabled={batchRunning || Array.from(epStates.values()).some(s => s.running)}
+                    onClick={() => {
+                      selectionManuallyEditedRef.current = true;
+                      setSelectedTranslatePaths(new Set());
+                    }}
+                  >
+                    選択解除
+                  </button>
                   <button
                     className="btn btn-primary"
-                    onClick={() => handleBatchTranslate(translatablePaths)}
-                    disabled={batchRunning || Array.from(epStates.values()).some(s => s.running)}
+                    disabled={selectedTranslatePaths.size === 0 || batchRunning || Array.from(epStates.values()).some(s => s.running)}
+                    onClick={() => {
+                      const selectedReadyPaths = Array.from(selectedTranslatePaths).filter((path) => {
+                        const r = fileReadinessMap.get(path);
+                        return r?.canTranslate;
+                      });
+                      handleBatchTranslate(selectedReadyPaths);
+                    }}
                   >
                     <Play size={16} />
-                    翻訳可能な{translatablePaths.length}話を一括翻訳
+                    選択した字幕を翻訳（{selectedTranslatePaths.size}件）
                   </button>
-                  {untranslatedPaths.length > 0 && untranslatedPaths.length !== translatablePaths.length && (
-                    <button
-                      className="btn btn-secondary"
-                      onClick={() => handleBatchTranslate(untranslatedPaths)}
-                      disabled={batchRunning || Array.from(epStates.values()).some(s => s.running)}
-                    >
-                      <Play size={16} />
-                      未翻訳の{untranslatedPaths.length}話を一括翻訳
-                    </button>
-                  )}
                 </div>
               )}
 
@@ -364,7 +429,7 @@ export default function TranslatePanel() {
                     />
                   </div>
                   <p style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                    一括翻訳中: Ep {batchCurrent}/{batchTotal}
+                    翻訳中: {batchCurrent} / {batchTotal}{currentEpName ? ` (${currentEpName})` : ""}
                   </p>
                 </div>
               )}
@@ -379,6 +444,7 @@ export default function TranslatePanel() {
                     borderRadius: 4,
                     fontSize: 13,
                     color: "var(--error)",
+                    whiteSpace: "pre-wrap",
                   }}
                 >
                   {batchError}
@@ -406,9 +472,27 @@ export default function TranslatePanel() {
                       borderRadius: 6,
                       padding: "10px 14px",
                       background: isTranslating ? "rgba(59,130,246,0.04)" : "var(--bg-primary)",
+                      opacity: r.canTranslate ? 1 : 0.65,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                      <div style={{ flexShrink: 0, display: "flex", alignItems: "center" }}>
+                        <input
+                          type="checkbox"
+                          checked={selectedTranslatePaths.has(r.srtPath)}
+                          disabled={!r.canTranslate || isTranslating || batchRunning}
+                          style={{ cursor: r.canTranslate ? "pointer" : "not-allowed" }}
+                          onChange={() => {
+                            selectionManuallyEditedRef.current = true;
+                            setSelectedTranslatePaths(prev => {
+                              const next = new Set(prev);
+                              if (prev.has(r.srtPath)) next.delete(r.srtPath);
+                              else next.add(r.srtPath);
+                              return next;
+                            });
+                          }}
+                        />
+                      </div>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ fontSize: 13, fontWeight: 500, color: "var(--text-primary)", marginBottom: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {r.fileName}
@@ -426,17 +510,6 @@ export default function TranslatePanel() {
                           }
                         </div>
                       </div>
-                      {(r.canTranslate || r.hasJpSrt) && (
-                        <button
-                          className="btn btn-sm btn-primary"
-                          style={{ flexShrink: 0, fontSize: 12 }}
-                          disabled={isTranslating || batchRunning || (Array.from(epStates.values()).some(s => s.running) && !isTranslating)}
-                          onClick={() => handleTranslateEp(r.srtPath)}
-                        >
-                          <Play size={12} />
-                          {isTranslating ? "翻訳中..." : "翻訳"}
-                        </button>
-                      )}
                     </div>
 
                     {/* Inline progress for this episode */}
@@ -456,24 +529,78 @@ export default function TranslatePanel() {
 
                     {/* Completed: saved path + issues */}
                     {epSaved && !isTranslating && (
-                      <div style={{ marginTop: 6, fontSize: 11, color: "var(--text-secondary)" }}>
-                        <span style={{ color: "var(--success)" }}>保存: {epSaved}</span>
-                        {epIssues.length > 0 && (
-                          <span style={{ marginLeft: 8, color: "var(--warning)" }}>
-                            {epIssues.length}件の課題
-                          </span>
+                      <>
+                        <div style={{ marginTop: 6, fontSize: 11, color: "var(--text-secondary)" }}>
+                          <span style={{ color: "var(--success)" }}>保存: {epSaved}</span>
+                          {epIssues.length > 0 && (
+                            <span style={{ marginLeft: 8, color: "var(--warning)" }}>
+                              {epIssues.length}件の課題
+                            </span>
+                          )}
+                          {epIssues.length === 0 && (
+                            <span style={{ marginLeft: 8, color: "var(--success)" }}>
+                              課題なし
+                            </span>
+                          )}
+                        </div>
+                        {/* Normalization rule apply */}
+                        {normApplied.has(r.srtPath) ? (
+                          <div style={{ marginTop: 4, fontSize: 11, color: "var(--success)" }}>
+                            正規化ルール適用済み
+                          </div>
+                        ) : normPreviewMap.has(r.srtPath) && normPreviewMap.get(r.srtPath) === null ? (
+                          <div style={{ marginTop: 4, fontSize: 11, color: "var(--text-secondary)" }}>
+                            正規化ルールがありません
+                          </div>
+                        ) : normPreviewMap.get(r.srtPath) ? (
+                          (() => {
+                            const p = normPreviewMap.get(r.srtPath)!;
+                            return (
+                              <div style={{ marginTop: 6, padding: 8, background: "rgba(34,197,94,0.06)", border: "1px solid var(--success)", borderRadius: 4 }}>
+                                <div style={{ fontSize: 11, color: "var(--text-primary)", marginBottom: 4 }}>
+                                  正規化ルール適用プレビュー: <strong>{p.changes.length}件</strong>の変更
+                                </div>
+                                <div style={{ maxHeight: 120, overflowY: "auto", marginBottom: 4 }}>
+                                  {p.changes.slice(0, 10).map((c, i) => (
+                                    <div key={i} style={{ fontSize: 10, fontFamily: "monospace", color: "var(--text-secondary)", marginBottom: 2 }}>
+                                      #{c.index}: <span style={{ color: "var(--error)" }}>{c.from}</span> → <span style={{ color: "var(--success)" }}>{c.to}</span>
+                                      <span style={{ color: "var(--muted)", marginLeft: 4 }}>({c.rule_category})</span>
+                                    </div>
+                                  ))}
+                                  {p.changes.length > 10 && (
+                                    <div style={{ fontSize: 10, color: "var(--text-secondary)" }}>
+                                      ...他 {p.changes.length - 10}件
+                                    </div>
+                                  )}
+                                </div>
+                                <button
+                                  className="btn btn-sm"
+                                  style={{ fontSize: 11, background: "var(--success)", color: "#fff" }}
+                                  onClick={() => handleApplyNormalization(r.srtPath)}
+                                >
+                                  適用して保存
+                                </button>
+                              </div>
+                            );
+                          })()
+                        ) : (
+                          <div style={{ marginTop: 4 }}>
+                            <button
+                              className="btn btn-sm"
+                              style={{ fontSize: 11 }}
+                              disabled={normApplying.has(r.srtPath)}
+                              onClick={() => handlePreviewNormalization(r.srtPath)}
+                            >
+                              {normApplying.has(r.srtPath) ? "確認中..." : "正規化ルールを確認"}
+                            </button>
+                          </div>
                         )}
-                        {epIssues.length === 0 && (
-                          <span style={{ marginLeft: 8, color: "var(--success)" }}>
-                            課題なし
-                          </span>
-                        )}
-                      </div>
+                      </>
                     )}
 
                     {/* Error */}
                     {epError && !isTranslating && (
-                      <div style={{ marginTop: 6, fontSize: 11, color: "var(--error)" }}>
+                      <div style={{ marginTop: 6, fontSize: 11, color: "var(--error)", whiteSpace: "pre-wrap" }}>
                         {epError}
                       </div>
                     )}

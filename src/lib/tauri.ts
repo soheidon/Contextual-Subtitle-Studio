@@ -39,6 +39,8 @@ import type {
   WebTermResolution,
   BatchTermRequest,
   TranslationReadiness,
+  NormalizationRule,
+  ChangeRecord,
 } from "../types";
 
 // Project
@@ -126,8 +128,18 @@ export const listEnvVars = () =>
   invoke<EnvVarInfo[]>("list_env_vars");
 
 // Translation
-export const startTranslation = (entries: SubtitleEntry[], translationConfig: TranslationConfig, srtPath?: string) =>
-  invoke<TranslationResult>("start_translation", { entries, translationConfig, srtPath: srtPath ?? null });
+export const startTranslation = (
+  entries: SubtitleEntry[],
+  translationConfig: TranslationConfig,
+  srtPath?: string,
+  normalizationRules?: NormalizationRule[],
+) =>
+  invoke<TranslationResult>("start_translation", {
+    entries,
+    translationConfig,
+    srtPath: srtPath ?? null,
+    normalizationRules: normalizationRules ?? null,
+  });
 
 export const cancelTranslation = () =>
   invoke<void>("cancel_translation");
@@ -391,7 +403,17 @@ export const resolveUnresolvedTermsBatchOpenai = (params: {
 });
 
 export const disambiguateZhContext = (requests: Array<{ source_text: string; zh_context: string }>) =>
-  invoke<Array<{ source_text: string; selected: string; extracted?: string | null }>>("disambiguate_zh_context", { requests });
+  invoke<Array<{ source_text: string; selected: string | null; extracted?: string | null }>>("disambiguate_zh_context", { requests });
 
 export const testOpenaiAiConfirm = () =>
   invoke<boolean>("test_openai_ai_confirm");
+
+// Normalization rules
+export const applyNormalizationRules = (entries: SubtitleEntry[], rules: NormalizationRule[]) =>
+  invoke<{ entries: SubtitleEntry[]; changes: ChangeRecord[] }>("apply_normalization_rules_command", { entries, rules });
+
+export const loadNormalizationRules = (path: string) =>
+  invoke<NormalizationRule[]>("load_normalization_rules", { path });
+
+export const saveNormalizationRules = (path: string, rules: NormalizationRule[]) =>
+  invoke<void>("save_normalization_rules", { path, rules });

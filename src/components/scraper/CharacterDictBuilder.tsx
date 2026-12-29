@@ -16,6 +16,9 @@ function normalizeDoubanUrl(url: string): string | null {
 
 type Tab = "douban" | "imdb" | "mdl" | "merge";
 
+// Temporarily hide drama search/scraping/merge sections without deleting existing implementation.
+const SHOW_DRAMA_SCRAPER_SECTIONS = false;
+
 export default function CharacterDictBuilder() {
   const [activeTab, setActiveTab] = useState<Tab>("douban");
   const [doubanUrl, setDoubanUrl] = useState("");
@@ -655,7 +658,14 @@ export default function CharacterDictBuilder() {
         </div>
       </div>
 
-      {/* Drama search panel */}
+      {/* Drama search panel & scraper tabs (temporarily hidden) */}
+      {!SHOW_DRAMA_SCRAPER_SECTIONS && (
+        <div className="card" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+          作品検索・豆瓣・TMDb・MyDramaList・統合セクションは一時的に非表示にしています。
+        </div>
+      )}
+      {SHOW_DRAMA_SCRAPER_SECTIONS && (
+        <>
       <DramaSearchPanel
         titleZh={searchTitleZh}
         titleEn={searchTitleEn}
@@ -1389,6 +1399,8 @@ export default function CharacterDictBuilder() {
               </pre>
             </div>
           )}
+        </>
+      )}
         </>
       )}
     </div>
