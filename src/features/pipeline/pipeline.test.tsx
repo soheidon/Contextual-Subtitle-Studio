@@ -5,7 +5,9 @@ import {
   CanonicalEditorView,
   deriveSegmentStatus,
   isDocumentDirty,
+  pipelineBuildCorrectionPrompt,
   pipelineGetLanguageProfiles,
+  pipelineGetTranslationPresets,
   pipelineParseRttm,
   pipelineResplitSubtitles,
   renderSideBySideDiff,
@@ -143,5 +145,29 @@ describe("pipeline frontend slice", () => {
     expect(screen.getByText("Qwen3-ASR")).toBeInTheDocument();
     expect(screen.getByText("FireRedASR2")).toBeInTheDocument();
     expect(screen.getByText("要確認")).toBeInTheDocument();
+  });
+
+  it("invokes Phase 2 correction prompt and translation preset IPC commands", async () => {
+    mockedInvoke.mockResolvedValueOnce({ systemPrompt: "sys", userPrompt: "usr" });
+    await pipelineBuildCorrectionPrompt({
+      language: "yue-Hant-HK",
+      mode: "standard",
+      items: [],
+      glossaryHint: "",
+      charactersHint: "",
+      backgroundHint: "",
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("pipeline_build_correction_prompt", {
+      language: "yue-Hant-HK",
+      mode: "standard",
+      items: [],
+      glossaryHint: "",
+      charactersHint: "",
+      backgroundHint: "",
+    });
+
+    mockedInvoke.mockResolvedValueOnce([]);
+    await pipelineGetTranslationPresets();
+    expect(mockedInvoke).toHaveBeenCalledWith("pipeline_get_translation_presets");
   });
 });

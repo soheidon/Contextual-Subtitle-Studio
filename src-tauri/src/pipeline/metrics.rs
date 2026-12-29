@@ -237,6 +237,84 @@ pub fn evaluate_diarization_and_splitting(
     }
 }
 
+/// Dual-ASR complementarity and LLM over-correction metrics (returns `None` when denominator is 0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComplementaryErrorReport {
+    pub asr1_error_count: usize,
+    pub asr2_error_count: usize,
+    pub asr2_can_fix_asr1_rate: Option<f64>,
+    pub asr1_can_fix_asr2_rate: Option<f64>,
+    pub complementarity_realized_rate: Option<f64>,
+    pub over_correction_rate: Option<f64>,
+}
+
+/// Compare per-segment exact matches of ASR 1, ASR 2, and corrected output against ground truth.
+pub fn compute_complementarity_and_overcorrection(
+    references: &[String],
+    asr1: &[String],
+    asr2: &[String],
+    corrected: &[String],
+) -> ComplementaryErrorReport {
+    let n = references
+        .len()
+        .min(asr1.len())
+        .min(asr2.len())
+        .min(corrected.len());
+    let mut asr1_err = 0usize;
+    let mut asr2_err = 0usize;
+    let mut asr2_fixes_1 = 0usize;
+    let mut asr1_fixes_2 = 0usize;
+    let mut one_correct = 0usize;
+    let mut one_correct_realized = 0usize;
+    let mut asr1_correct = 0usize;
+    let mut over_corrected = 0usize;
+
+    for i in 0..n {
+        let r = references[i].trim();
+        let a1 = asr1[i].trim() == r;
+        let a2 = asr2[i].trim() == r;
+        let c = corrected[i].trim() == r;
+
+        if a1 {
+            asr1_correct += 1;
+            if !c {
+                over_corrected += 1;
+            }
+        } else {
+            asr1_err += 1;
+            if a2 {
+                asr2_fixes_1 += 1;
+            }
+        }
+
+        if !a2 {
+            asr2_err += 1;
+            if a1 {
+                asr1_fixes_2 += 1;
+            }
+        }
+
+        if a1 ^ a2 {
+            one_correct += 1;
+            if c {
+                one_correct_realized += 1;
+            }
+        }
+    }
+
+    ComplementaryErrorReport {
+        asr1_error_count: asr1_err,
+        asr2_error_count: asr2_err,
+        asr2_can_fix_asr1_rate: (asr1_err > 0).then(|| asr2_fixes_1 as f64 / asr1_err as f64),
+        asr1_can_fix_asr2_rate: (asr2_err > 0).then(|| asr1_fixes_2 as f64 / asr2_err as f64),
+        complementarity_realized_rate: (one_correct > 0)
+            .then(|| one_correct_realized as f64 / one_correct as f64),
+        over_correction_rate: (asr1_correct > 0)
+            .then(|| over_corrected as f64 / asr1_correct as f64),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +380,22 @@ mod tests {
         assert_eq!(report.over_split_rate, Some(0.0));
         assert_eq!(report.under_split_rate, Some(0.0));
         assert_eq!(report.der_approx, Some(0.0));
+    }
+
+    #[test]
+    fn test_compute_complementarity_and_overcorrection() {
+        let refs = vec!["A".into(), "B".into(), "C".into(), "D".into()];
+        let asr1 = vec!["A".into(), "X".into(), "C".into(), "D".into()];
+        let asr2 = vec!["Y".into(), "B".into(), "C".into(), "D".into()];
+        let corr = vec!["A".into(), "B".into(), "Z".into(), "D".into()];
+        let r = compute_complementarity_and_overcorrection(&refs, &asr1, &asr2, &corr);
+        assert_eq!(r.asr1_error_count, 1);
+        assert_eq!(r.asr2_error_count, 1);
+        assert_eq!(r.asr2_can_fix_asr1_rate, Some(1.0));
+        assert_eq!(r.asr1_can_fix_asr2_rate, Some(1.0));
+        // A (a1 only) realized + B (a2 only) realized => 2/2 = 1.0
+        assert_eq!(r.complementarity_realized_rate, Some(1.0));
+        // asr1 got A, C, D right (3); corr broke C (1) => 1/3
+        assert!((r.over_correction_rate.unwrap() - (1.0 / 3.0)).abs() < 1e-9);
     }
 }

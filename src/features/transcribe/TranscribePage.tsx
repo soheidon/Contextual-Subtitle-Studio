@@ -14,6 +14,7 @@ import {
 import {
   CanonicalEditorView,
   Phase1Workbench,
+  Phase2Panel,
   type CompareSegmentRow,
   type TranscriptDocument as CanonicalTranscriptDocument,
 } from "../pipeline";
@@ -833,6 +834,7 @@ export function TranscribePage() {
         )}
 
         <Phase1Workbench />
+        <Phase2Panel />
     </div>
   );
 }

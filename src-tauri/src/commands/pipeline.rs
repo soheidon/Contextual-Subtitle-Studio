@@ -1,10 +1,14 @@
 use crate::pipeline::{
-    build_asr_chunks, build_diarization_artifact, build_phase_output_names, drama_engine_defs,
+    build_asr_chunks, build_diarization_artifact, build_multilingual_translation_prompt,
+    build_phase_output_names, build_source_correction_prompt,
+    compute_complementarity_and_overcorrection, default_translation_presets, drama_engine_defs,
     evaluate_diarization_and_splitting, parse_rttm, probe_phase1_prerequisites, render_ass,
-    render_srt, split_into_subtitle_cues, AlignmentResult, AsrChunk, AudioSegment, ChunkingParams,
-    DiarizationArtifact, DiarizationBackend, DiarizationEvalReport, DramaAsrEngineDef,
-    LanguageProfile, OverlapRegion, Phase1PrerequisitesReport, PhaseOutputNames, SpeakerActivity,
-    SubtitleCue, SubtitleSplitResult,
+    render_srt, split_into_subtitle_cues, validate_correction_output, AlignmentResult, AsrChunk,
+    AudioSegment, ChunkingParams, ComplementaryErrorReport, CorrectionMode,
+    CorrectionValidationReport, DiarizationArtifact, DiarizationBackend, DiarizationEvalReport,
+    DramaAsrEngineDef, LanguageProfile, OverlapRegion, Phase1PrerequisitesReport, PhaseOutputNames,
+    SourceCorrectionItem, SourceCorrectionPrompt, SpeakerActivity, SubtitleCue,
+    SubtitleSplitResult, TranslationModelPreset,
 };
 use crate::pipeline::types::default_language_profiles;
 use serde::{Deserialize, Serialize};
@@ -129,6 +133,64 @@ pub fn pipeline_evaluate_diarization(
         total_duration_ms,
         turn_tolerance_ms.unwrap_or(250),
     )
+}
+
+#[tauri::command]
+pub fn pipeline_get_translation_presets() -> Vec<TranslationModelPreset> {
+    default_translation_presets()
+}
+
+#[tauri::command]
+pub fn pipeline_build_correction_prompt(
+    language: String,
+    mode: CorrectionMode,
+    items: Vec<SourceCorrectionItem>,
+    glossary_hint: String,
+    characters_hint: String,
+    background_hint: String,
+) -> SourceCorrectionPrompt {
+    build_source_correction_prompt(
+        &language,
+        mode,
+        &items,
+        &glossary_hint,
+        &characters_hint,
+        &background_hint,
+    )
+}
+
+#[tauri::command]
+pub fn pipeline_validate_correction_output(
+    language: String,
+    expected_items: Vec<SourceCorrectionItem>,
+    raw_json_output: String,
+) -> Result<CorrectionValidationReport, String> {
+    validate_correction_output(&language, &expected_items, &raw_json_output)
+}
+
+#[tauri::command]
+pub fn pipeline_build_translation_prompt(
+    source_lang: String,
+    dictionary_hint: String,
+    characters_hint: String,
+    avoid_gendered_speech: bool,
+) -> String {
+    build_multilingual_translation_prompt(
+        &source_lang,
+        &dictionary_hint,
+        &characters_hint,
+        avoid_gendered_speech,
+    )
+}
+
+#[tauri::command]
+pub fn pipeline_evaluate_complementarity(
+    references: Vec<String>,
+    asr1: Vec<String>,
+    asr2: Vec<String>,
+    corrected: Vec<String>,
+) -> ComplementaryErrorReport {
+    compute_complementarity_and_overcorrection(&references, &asr1, &asr2, &corrected)
 }
 
 #[cfg(test)]

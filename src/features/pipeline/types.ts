@@ -160,3 +160,56 @@ export interface Phase1PrerequisitesReport {
   nemoSpeech: ToolAvailability;
   docker: ToolAvailability;
 }
+
+export type PipelineCorrectionMode =
+  | "minimal"
+  | "conservative"
+  | "standard"
+  | "moderate"
+  | "aggressive";
+
+export interface SourceCorrectionItem {
+  segmentId: string;
+  asr1Text: string;
+  asr2Text: string;
+  asr1Confidence?: number | null;
+  asr2Confidence?: number | null;
+}
+
+export interface SourceCorrectionPrompt {
+  systemPrompt: string;
+  userPrompt: string;
+}
+
+export interface CorrectionResult {
+  segmentId: string;
+  correctedText: string;
+  sourceSummary: string;
+  changeKind: string;
+  needsReview: boolean;
+}
+
+export interface CorrectionValidationReport {
+  valid: boolean;
+  missingIds: string[];
+  duplicateIds: string[];
+  unexpectedIds: string[];
+  cantoneseLeakageWarnings: string[];
+  results: CorrectionResult[];
+}
+
+export interface TranslationModelPreset {
+  id: string;
+  displayName: string;
+  modelRef: string;
+  notes: string;
+}
+
+export interface ComplementaryErrorReport {
+  asr1ErrorCount: number;
+  asr2ErrorCount: number;
+  asr2CanFixAsr1Rate: number | null;
+  asr1CanFixAsr2Rate: number | null;
+  complementarityRealizedRate: number | null;
+  overCorrectionRate: number | null;
+}

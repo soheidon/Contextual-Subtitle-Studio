@@ -4,6 +4,8 @@ import type {
   AsrChunk,
   AudioSegment,
   ChunkingParams,
+  ComplementaryErrorReport,
+  CorrectionValidationReport,
   DiarizationArtifact,
   DiarizationBackend,
   DiarizationEvalReport,
@@ -12,9 +14,13 @@ import type {
   LanguageProfile,
   OverlapRegion,
   Phase1PrerequisitesReport,
+  PipelineCorrectionMode,
+  SourceCorrectionItem,
+  SourceCorrectionPrompt,
   SpeakerActivity,
   SubtitleCue,
   SubtitleSplitResult,
+  TranslationModelPreset,
 } from "./types";
 
 export function pipelineGetLanguageProfiles(): Promise<LanguageProfile[]> {
@@ -86,4 +92,45 @@ export function pipelineEvaluateDiarization(args: {
   turnToleranceMs?: number;
 }): Promise<DiarizationEvalReport> {
   return invoke<DiarizationEvalReport>("pipeline_evaluate_diarization", args);
+}
+
+export function pipelineGetTranslationPresets(): Promise<TranslationModelPreset[]> {
+  return invoke<TranslationModelPreset[]>("pipeline_get_translation_presets");
+}
+
+export function pipelineBuildCorrectionPrompt(args: {
+  language: string;
+  mode: PipelineCorrectionMode;
+  items: SourceCorrectionItem[];
+  glossaryHint: string;
+  charactersHint: string;
+  backgroundHint: string;
+}): Promise<SourceCorrectionPrompt> {
+  return invoke<SourceCorrectionPrompt>("pipeline_build_correction_prompt", args);
+}
+
+export function pipelineValidateCorrectionOutput(args: {
+  language: string;
+  expectedItems: SourceCorrectionItem[];
+  rawJsonOutput: string;
+}): Promise<CorrectionValidationReport> {
+  return invoke<CorrectionValidationReport>("pipeline_validate_correction_output", args);
+}
+
+export function pipelineBuildTranslationPrompt(args: {
+  sourceLang: string;
+  dictionaryHint: string;
+  charactersHint: string;
+  avoidGenderedSpeech: boolean;
+}): Promise<string> {
+  return invoke<string>("pipeline_build_translation_prompt", args);
+}
+
+export function pipelineEvaluateComplementarity(args: {
+  references: string[];
+  asr1: string[];
+  asr2: string[];
+  corrected: string[];
+}): Promise<ComplementaryErrorReport> {
+  return invoke<ComplementaryErrorReport>("pipeline_evaluate_complementarity", args);
 }

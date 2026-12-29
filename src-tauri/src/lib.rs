@@ -370,6 +370,11 @@ pub fn run() {
             commands::pipeline::pipeline_resplit_subtitles,
             commands::pipeline::pipeline_export_subtitles,
             commands::pipeline::pipeline_evaluate_diarization,
+            commands::pipeline::pipeline_get_translation_presets,
+            commands::pipeline::pipeline_build_correction_prompt,
+            commands::pipeline::pipeline_validate_correction_output,
+            commands::pipeline::pipeline_build_translation_prompt,
+            commands::pipeline::pipeline_evaluate_complementarity,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

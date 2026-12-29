@@ -9,6 +9,7 @@
 //! (`css-asr-*`) and never shares, overwrites, or deletes ASR-Composer images.
 
 pub mod chunking;
+pub mod correction;
 pub mod diarization;
 pub mod engines;
 pub mod media;
@@ -16,11 +17,17 @@ pub mod metrics;
 pub mod runner;
 pub mod runtime_exec;
 pub mod subtitle_export;
+pub mod translation_ext;
 pub mod types;
 
 pub use chunking::{
     build_asr_chunks, count_concurrent_lines_at, split_into_subtitle_cues, AsrChunk,
     SubtitleSplitResult,
+};
+pub use correction::{
+    build_source_correction_prompt, detect_cantonese_mandarin_leakage, run_phase2_orchestration,
+    validate_correction_output, CorrectionMode, CorrectionValidationReport, SourceCorrectionItem,
+    SourceCorrectionPrompt,
 };
 pub use diarization::{
     build_diarization_artifact, derive_audio_segments_from_activities, parse_rttm,
@@ -35,7 +42,11 @@ pub use media::{
     validate_run_id,
 };
 pub use metrics::{
-    compute_cer, evaluate_diarization_and_splitting, CerResult, DiarizationEvalReport,
+    compute_cer, compute_complementarity_and_overcorrection, evaluate_diarization_and_splitting,
+    CerResult, ComplementaryErrorReport, DiarizationEvalReport,
+};
+pub use translation_ext::{
+    build_multilingual_translation_prompt, default_translation_presets, TranslationModelPreset,
 };
 pub use runner::{
     PipelineStage, SequentialPipelineRunner, StageEvent, StageExecutor, StageKind, StageStatus,
