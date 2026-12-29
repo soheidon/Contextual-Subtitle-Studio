@@ -11,6 +11,11 @@ import {
   type SharedTranscriptDocument,
   type TranscribeMode,
 } from "../../stores/useTranscribeInputStore";
+import {
+  CanonicalEditorView,
+  type CompareSegmentRow,
+  type TranscriptDocument as CanonicalTranscriptDocument,
+} from "../pipeline";
 
 export type { TranscribeMode, CorrectionMode, OutputFormat };
 export type TranscriptDocument = SharedTranscriptDocument;
@@ -293,15 +298,17 @@ export function TranscribePage() {
         setResult1(text1);
         setSegments(segs1);
       } else {
-        const [res1, res2] = await Promise.all([
-          runSingleEngine(opt1, audioPath, runOpts),
-          runSingleEngine(opt2, audioPath, runOpts),
-        ]);
+        // VRAM 16GB 制約対応: 並列実行 (Promise.all) を避け、ASR 1 → ASR 2 の順に逐次実行する。
+        setStatusMessage(`デュアル文字起こし実行中 (1/2): ${opt1.label}`);
+        const res1 = await runSingleEngine(opt1, audioPath, runOpts);
         text1 = res1.text;
-        text2 = res2.text;
         segs1 = res1.segments;
-        segs2 = res2.segments;
         setResult1(text1);
+
+        setStatusMessage(`デュアル文字起こし実行中 (2/2): ${opt2.label}`);
+        const res2 = await runSingleEngine(opt2, audioPath, runOpts);
+        text2 = res2.text;
+        segs2 = res2.segments;
         setResult2(text2);
         setSegments(anchorEngine === "2" ? segs2 : segs1);
       }
@@ -318,7 +325,12 @@ export function TranscribePage() {
           language,
           text: primaryText,
           segments: primarySegments,
-          ...(mode === "dual" ? { secondaryEngine: opt2.id, secondaryText: text2 } : {}),
+          ...(mode === "dual"
+            ? {
+                secondaryEngine: useSecond ? opt1.id : opt2.id,
+                secondaryText: useSecond ? text1 : text2,
+              }
+            : {}),
         };
         const saved = await invoke<string[]>("export_transcript_bundle", {
           outputDir: outputDir.trim(),
@@ -767,6 +779,54 @@ export function TranscribePage() {
                   />
                 </div>
               )}
+              {mode === "dual" && result1 && result2 && (() => {
+                const canonicalDoc: CanonicalTranscriptDocument = {
+                  schemaVersion: 1,
+                  mediaPath: audioPath,
+                  mediaFileName: audioPath.split(/[/\\]/).pop() || "transcript",
+                  createdAt: "",
+                  updatedAt: "",
+                  language: normalizeLocalLanguageCode(language),
+                  sourceEngine: engine1,
+                  sourceRunId: null,
+                  segments: [
+                    {
+                      id: "seg-000001",
+                      start: 0,
+                      end: durationSecs ?? 0,
+                      speaker: null,
+                      originalSpeaker: null,
+                      text: result1,
+                      originalText: result1,
+                      sourceEngine: engine1,
+                      sourceSegmentId: "1",
+                      sourceRunId: null,
+                      status: "raw",
+                    },
+                  ],
+                };
+                const compareRows: Record<string, CompareSegmentRow> = {
+                  "seg-000001": {
+                    segmentId: "seg-000001",
+                    engine1Text: result1,
+                    engine2Text: result2,
+                    needsReview: result1.trim() !== result2.trim(),
+                  },
+                };
+                return (
+                  <div style={{ marginTop: 8 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6, color: "var(--on-surface-variant)" }}>
+                      正本比較プレビュー（ASR-Composer 移植）
+                    </div>
+                    <CanonicalEditorView
+                      document={canonicalDoc}
+                      engine1Label={engine1}
+                      engine2Label={engine2}
+                      compareRows={compareRows}
+                    />
+                  </div>
+                );
+              })()}
             </div>
           </section>
         )}
