@@ -14,6 +14,7 @@ pub mod engines;
 pub mod media;
 pub mod metrics;
 pub mod runner;
+pub mod runtime_exec;
 pub mod subtitle_export;
 pub mod types;
 
