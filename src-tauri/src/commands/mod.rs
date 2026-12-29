@@ -7,6 +7,7 @@ pub mod llm;
 pub mod local_asr;
 pub mod normalization;
 pub mod ollama_settings;
+pub mod pipeline;
 pub mod project;
 pub mod scraper;
 pub mod service_settings;

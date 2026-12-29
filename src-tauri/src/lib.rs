@@ -361,6 +361,13 @@ pub fn run() {
             commands::transcribe::load_transcript_document,
             commands::transcribe::export_transcript_bundle,
             commands::transcribe::read_context_text_file,
+            commands::pipeline::pipeline_get_language_profiles,
+            commands::pipeline::pipeline_get_default_chunking_params,
+            commands::pipeline::pipeline_parse_rttm,
+            commands::pipeline::pipeline_build_asr_chunks,
+            commands::pipeline::pipeline_resplit_subtitles,
+            commands::pipeline::pipeline_export_subtitles,
+            commands::pipeline::pipeline_evaluate_diarization,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

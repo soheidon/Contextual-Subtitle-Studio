@@ -11,6 +11,7 @@
 pub mod chunking;
 pub mod diarization;
 pub mod media;
+pub mod metrics;
 pub mod runner;
 pub mod subtitle_export;
 pub mod types;
@@ -26,6 +27,9 @@ pub use diarization::{
 pub use media::{
     build_ffmpeg_extract_wav_args, build_nemo_diarize_args, create_job_work_dir, extract_pcm_wav,
     validate_run_id,
+};
+pub use metrics::{
+    compute_cer, evaluate_diarization_and_splitting, CerResult, DiarizationEvalReport,
 };
 pub use runner::{
     PipelineStage, SequentialPipelineRunner, StageEvent, StageExecutor, StageKind, StageStatus,

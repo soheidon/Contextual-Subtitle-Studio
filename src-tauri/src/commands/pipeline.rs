@@ -1,0 +1,154 @@
+use crate::pipeline::{
+    build_asr_chunks, build_diarization_artifact, build_phase_output_names,
+    evaluate_diarization_and_splitting, parse_rttm, render_ass, render_srt,
+    split_into_subtitle_cues, AlignmentResult, AsrChunk, AudioSegment, ChunkingParams,
+    DiarizationArtifact, DiarizationBackend, DiarizationEvalReport, LanguageProfile,
+    OverlapRegion, PhaseOutputNames, SpeakerActivity, SubtitleCue, SubtitleSplitResult,
+};
+use crate::pipeline::types::default_language_profiles;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[tauri::command]
+pub fn pipeline_get_language_profiles() -> Vec<LanguageProfile> {
+    default_language_profiles()
+}
+
+#[tauri::command]
+pub fn pipeline_get_default_chunking_params() -> ChunkingParams {
+    ChunkingParams::default()
+}
+
+#[tauri::command]
+pub fn pipeline_parse_rttm(
+    rttm_text: String,
+    backend: DiarizationBackend,
+    params: Option<ChunkingParams>,
+) -> Result<DiarizationArtifact, String> {
+    let activities = parse_rttm(&rttm_text)?;
+    Ok(build_diarization_artifact(
+        backend,
+        activities,
+        &params.unwrap_or_default(),
+    ))
+}
+
+#[tauri::command]
+pub fn pipeline_build_asr_chunks(
+    segments: Vec<AudioSegment>,
+    params: Option<ChunkingParams>,
+) -> Vec<AsrChunk> {
+    build_asr_chunks(&segments, &params.unwrap_or_default())
+}
+
+/// Independently re-split saved speaker activities, overlaps, and alignments into subtitle cues
+/// WITHOUT re-running ASR.
+#[tauri::command]
+pub fn pipeline_resplit_subtitles(
+    activities: Vec<SpeakerActivity>,
+    overlaps: Vec<OverlapRegion>,
+    alignments: Vec<AlignmentResult>,
+    params: Option<ChunkingParams>,
+) -> SubtitleSplitResult {
+    split_into_subtitle_cues(
+        &activities,
+        &overlaps,
+        &alignments,
+        &params.unwrap_or_default(),
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedSubtitlesResult {
+    pub names: PhaseOutputNames,
+    pub saved_paths: Vec<String>,
+}
+
+#[tauri::command]
+pub fn pipeline_export_subtitles(
+    output_dir: String,
+    stem: String,
+    lang_code: String,
+    is_translated_jp: bool,
+    title: String,
+    cues: Vec<SubtitleCue>,
+) -> Result<ExportedSubtitlesResult, String> {
+    let dir_trimmed = output_dir.trim();
+    if dir_trimmed.is_empty() {
+        return Err("保存先フォルダが空です。".to_string());
+    }
+    let names = build_phase_output_names(&stem, &lang_code, is_translated_jp)?;
+    let dir = PathBuf::from(dir_trimmed);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("保存先フォルダ作成失敗: {e}"))?;
+
+    let srt_path = dir.join(&names.srt);
+    let ass_path = dir.join(&names.ass);
+    let srt_content = render_srt(&cues);
+    let ass_content = render_ass(&cues, &title);
+
+    std::fs::write(&srt_path, srt_content.as_bytes())
+        .map_err(|e| format!("SRT 保存失敗: {e}"))?;
+    std::fs::write(&ass_path, ass_content.as_bytes())
+        .map_err(|e| format!("ASS 保存失敗: {e}"))?;
+
+    Ok(ExportedSubtitlesResult {
+        names,
+        saved_paths: vec![
+            srt_path.to_string_lossy().to_string(),
+            ass_path.to_string_lossy().to_string(),
+        ],
+    })
+}
+
+#[tauri::command]
+pub fn pipeline_evaluate_diarization(
+    reference_activities: Vec<SpeakerActivity>,
+    hypothesis_activities: Vec<SpeakerActivity>,
+    reference_cues: Vec<SubtitleCue>,
+    hypothesis_cues: Vec<SubtitleCue>,
+    total_duration_ms: u64,
+    turn_tolerance_ms: Option<u64>,
+) -> DiarizationEvalReport {
+    evaluate_diarization_and_splitting(
+        &reference_activities,
+        &hypothesis_activities,
+        &reference_cues,
+        &hypothesis_cues,
+        total_duration_ms,
+        turn_tolerance_ms.unwrap_or(250),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pipeline_export_subtitles_writes_srt_and_ass() {
+        let dir = tempfile::tempdir().unwrap();
+        let cues = vec![SubtitleCue {
+            cue_id: "cue-00001".to_string(),
+            start_ms: 500,
+            end_ms: 2500,
+            text: "你好".to_string(),
+            speaker_id: Some("S0".to_string()),
+            position_slot: 0,
+            needs_review: false,
+            review_reasons: vec![],
+        }];
+        let res = pipeline_export_subtitles(
+            dir.path().to_string_lossy().to_string(),
+            "ep01".to_string(),
+            "zh-CN".to_string(),
+            false,
+            "EP01".to_string(),
+            cues,
+        )
+        .unwrap();
+        assert_eq!(res.names.srt, "ep01_zh.srt");
+        assert_eq!(res.names.ass, "ep01_zh.ass");
+        assert!(dir.path().join("ep01_zh.srt").exists());
+        assert!(dir.path().join("ep01_zh.ass").exists());
+    }
+}
