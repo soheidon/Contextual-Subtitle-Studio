@@ -589,14 +589,14 @@ export default function CliToolsCard({
                 {/* Auth status block */}
                 {auth && tool.name !== "dsh" && (
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
-                    <span style={{ fontSize: 11, fontWeight: 600, color: "#57606a" }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "#57606a" }}>
                       {t("cliTools.authStatus")}:
                     </span>
                     <span
                       style={{
-                        fontSize: 10,
-                        padding: "1px 6px",
-                        borderRadius: 4,
+                        fontSize: 12,
+                        padding: "3px 10px",
+                        borderRadius: 6,
                         fontWeight: 600,
                         background:
                           auth.status === "authenticated"
@@ -666,17 +666,17 @@ export default function CliToolsCard({
                     : { label: t("cliTools.dshReadinessUntested"), bg: "#ddf4ff", fg: "#0969da", border: "#54aeff", state: "untested" };
                   return (
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
-                      <span style={{ fontSize: 11, fontWeight: 600, color: "#57606a" }}>
+                      <span style={{ fontSize: 13, fontWeight: 600, color: "#57606a" }}>
                         {t("cliTools.authStatus")}:
                       </span>
                       <span
                         style={{
-                          fontSize: 10,
+                          fontSize: 12,
                           fontWeight: 600,
                           background: readiness.bg,
                           color: readiness.fg,
-                          padding: "1px 6px",
-                          borderRadius: 4,
+                          padding: "3px 10px",
+                          borderRadius: 6,
                           border: `1px solid ${readiness.border}`,
                         }}
                         data-testid="dsh-readiness-badge"
@@ -1074,15 +1074,15 @@ export default function CliToolsCard({
                   marginTop: 2,
                 }}
               >
-                <span style={{ fontSize: 11, fontWeight: 600, color: "#57606a" }}>
+                <span style={{ fontSize: 13, fontWeight: 600, color: "#57606a" }}>
                   {t("cliTools.authStatus")}:
                 </span>
                 <span
                   data-testid="auth-badge-antigravity_cli"
                   style={{
-                    fontSize: 10,
-                    padding: "1px 6px",
-                    borderRadius: 4,
+                    fontSize: 12,
+                    padding: "3px 10px",
+                    borderRadius: 6,
                     fontWeight: 600,
                     background:
                       antigravityCliStatus.auth_status === "authenticated"
@@ -1158,17 +1158,26 @@ export default function CliToolsCard({
               {/* 4. Executable path (matches Codex CLI) */}
               {antigravityCliStatus.path && (
                 <div
-                  style={{ fontSize: 11, color: "#57606a", fontFamily: "monospace", wordBreak: "break-all" }}
+                  style={{
+                    fontSize: 11,
+                    color: "#57606a",
+                    fontFamily: "monospace",
+                    wordBreak: "break-all",
+                    display: "flex",
+                    alignItems: "baseline",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
                   data-testid="antigravity-cli-path"
                 >
                   {antigravityCliStatus.path_source && (
-                    <div style={{ fontFamily: "inherit", marginBottom: 2 }}>
+                    <span style={{ fontFamily: "var(--font-body)" }}>
                       {t(antigravityCliStatus.path_source === "default"
                         ? "cliTools.antigravityPathDefault"
                         : "cliTools.antigravityPathEnvironment")}
-                    </div>
+                    </span>
                   )}
-                  {antigravityCliStatus.path}
+                  <span>{antigravityCliStatus.path}</span>
                 </div>
               )}
 

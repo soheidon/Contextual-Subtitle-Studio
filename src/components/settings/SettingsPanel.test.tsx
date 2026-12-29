@@ -81,32 +81,32 @@ describe("SettingsPanel sidebar layout", () => {
     const navButtons = nav.querySelectorAll(".settings-nav-item");
     expect(Array.from(navButtons).map((b) => b.textContent)).toEqual([
       "全般",
-      "APIキー",
-      "ASR用API",
-      "ローカルASR",
-      "Ollama",
-      "CLI",
+      "APIキー設定",
+      "ASR用API連携",
+      "ローカルASR環境",
+      "Ollama設定",
+      "CLI設定",
     ]);
     expect(screen.getByRole("button", { name: "全般" })).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText("スプラッシュ画面")).toBeInTheDocument();
     expect(screen.getByText("このアプリについて")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "APIキー" }));
-    expect(screen.getByRole("button", { name: "APIキー" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "APIキー設定" }));
+    expect(screen.getByRole("button", { name: "APIキー設定" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText("このアプリについて")).not.toBeInTheDocument();
     expect(screen.queryByText("作業別モデル")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "ASR用API" }));
+    fireEvent.click(screen.getByRole("button", { name: "ASR用API連携" }));
     expect(screen.getByTestId("asr-api-panel-mock")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "ローカルASR" }));
+    fireEvent.click(screen.getByRole("button", { name: "ローカルASR環境" }));
     expect(screen.getByTestId("local-asr-panel-mock")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Ollama" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ollama設定" }));
     expect(screen.getByTestId("ollama-panel-mock")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "CLI" }));
-    expect(screen.getByRole("button", { name: "CLI" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("button", { name: "CLI設定" }));
+    expect(screen.getByRole("button", { name: "CLI設定" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByTestId("cli-tools-panel-mock")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "SRT" })).not.toBeInTheDocument();
     expect(screen.queryByText("字幕読み込み")).not.toBeInTheDocument();

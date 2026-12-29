@@ -137,7 +137,8 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 38px;
+  gap: 12px;
+  height: 46px;
   padding: 0 0 0 12px;
   background: var(--surface);
   border-bottom: 1px solid var(--outline-variant);
@@ -145,6 +146,59 @@ button, input, select, textarea {
   z-index: 100;
   user-select: none;
   -webkit-app-region: drag;
+}
+
+.titlebar-center {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  -webkit-app-region: no-drag;
+}
+
+.titlebar-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface-container-low);
+  border: 1px solid var(--outline-variant);
+}
+
+.titlebar-mode-tab {
+  border: none;
+  background: transparent;
+  color: var(--on-surface-variant);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 7px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.titlebar-mode-tab:hover:not(.active) {
+  background: var(--surface-container);
+  color: var(--on-surface);
+}
+
+.titlebar-mode-tab.active {
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+
+.titlebar-version {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  white-space: nowrap;
 }
 
 .titlebar-left {
@@ -2610,4 +2664,63 @@ code {
 
 .local-asr-delete-btn:hover:not(:disabled) {
   background: #fef2f2;
+}
+
+/* CLI Settings harmonized with ASR/Local-ASR/Ollama settings template */
+.cli-tools-page {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.cli-tools-page > .settings-tile {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
+}
+
+.cli-tools-page > .settings-tile > div:first-child h3 {
+  font-size: 18px !important;
+  font-weight: 700 !important;
+  color: var(--on-surface) !important;
+  letter-spacing: -0.01em;
+}
+
+.cli-tools-page > .settings-tile > p {
+  font-size: 13px !important;
+  color: var(--on-surface-variant) !important;
+  margin: 0 0 12px 0 !important;
+  line-height: 1.5;
+}
+
+.cli-tools-page > .settings-tile > div:not(:first-child) [style*="border: 1px solid"],
+.cli-tools-page > .settings-tile > div[style*="border: 1px solid"] {
+  border-radius: 10px !important;
+  border-color: var(--outline-variant) !important;
+  background-color: var(--surface-container-lowest);
+}
+
+.cli-tools-page .btn {
+  border-radius: 8px;
+  font-size: 13px !important;
+  padding: 6px 14px !important;
+}
+
+.cli-tools-page .btn-danger-outline {
+  border: 1px solid #f87171;
+  background: var(--surface-container-lowest);
+  color: #dc2626;
+}
+
+.cli-tools-page .btn-danger-outline:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.cli-tools-page input[type="text"],
+.cli-tools-page input[type="password"] {
+  border-radius: 8px;
+  border-color: var(--outline-variant);
+  background: var(--surface-container-lowest);
 }

@@ -17,7 +17,7 @@ export default function CliToolsSettingsPanel({
   showNodePrerequisites = true,
 }: CliToolsSettingsPanelProps = {}) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }} data-testid="cli-tools-settings-panel">
+    <div className="cli-tools-page" data-testid="cli-tools-settings-panel">
       {showNodePrerequisites && <NodePrerequisitesCard client={client} />}
       {enabledTools.length > 0 && <CliToolsCard client={client} enabledTools={enabledTools} />}
     </div>

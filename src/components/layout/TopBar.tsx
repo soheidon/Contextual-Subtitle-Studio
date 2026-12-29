@@ -1,4 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useLocation, useNavigate } from "react-router-dom";
+import { History } from "lucide-react";
+import pkg from "../../../package.json";
 
 function runWindowAction(action: (win: ReturnType<typeof getCurrentWindow>) => Promise<void>) {
   try {
@@ -9,7 +12,16 @@ function runWindowAction(action: (win: ReturnType<typeof getCurrentWindow>) => P
   }
 }
 
+const APP_VERSION = pkg.version;
+
 export default function TopBar() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const isHomeActive = location.pathname === "/";
+  const isTranscribeActive = location.pathname.startsWith("/transcribe");
+  const isSettingsActive = location.pathname.startsWith("/settings");
+
   return (
     <header
       className="titlebar"
@@ -22,6 +34,45 @@ export default function TopBar() {
           Contextual Subtitle Studio
         </span>
       </div>
+
+      <div className="titlebar-center" onMouseDown={(e) => e.stopPropagation()}>
+        <nav className="titlebar-mode-tabs" aria-label="メインメニュー">
+          <button
+            type="button"
+            className={`titlebar-mode-tab${isHomeActive ? " active" : ""}`}
+            aria-current={isHomeActive ? "page" : undefined}
+            onClick={() => navigate("/")}
+          >
+            ドラマ情報統合
+          </button>
+          <button
+            type="button"
+            className={`titlebar-mode-tab${isTranscribeActive ? " active" : ""}`}
+            aria-current={isTranscribeActive ? "page" : undefined}
+            onClick={() => navigate("/transcribe")}
+          >
+            文字起こし
+          </button>
+          <button
+            type="button"
+            className={`titlebar-mode-tab${isSettingsActive ? " active" : ""}`}
+            aria-current={isSettingsActive ? "page" : undefined}
+            onClick={() =>
+              navigate("/settings", {
+                state: isSettingsActive ? undefined : { from: location.pathname },
+              })
+            }
+          >
+            設定
+          </button>
+        </nav>
+
+        <span className="titlebar-version" title={`バージョン v${APP_VERSION}`}>
+          <History size={14} aria-hidden="true" />
+          <span>v{APP_VERSION}</span>
+        </span>
+      </div>
+
       <div className="titlebar-right">
         <div className="window-controls">
           <button

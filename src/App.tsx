@@ -1,6 +1,5 @@
 import { useEffect } from "react";
 import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
-import Sidebar from "./components/layout/Sidebar";
 import TopBar from "./components/layout/TopBar";
 import CharacterDictBuilder from "./components/scraper/CharacterDictBuilder";
 import AppLogPanel from "./components/layout/AppLogPanel";
@@ -40,7 +39,6 @@ function AppShell() {
     <div className="app-container">
       <TopBar />
       <div className="app-body">
-        {!isSettings && <Sidebar />}
         <main className={`main-content${isSettings ? " settings-mode" : ""}`}>
           <Routes>
             <Route path="/scrape" element={<DramaCharacterScraper />} />

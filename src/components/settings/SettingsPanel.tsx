@@ -16,11 +16,11 @@ import { OllamaSettingsPanel } from "../../features/ollama-settings";
 
 const SETTINGS_TABS = [
   { id: "display" as const, label: "全般", icon: Monitor },
-  { id: "api-keys" as const, label: "APIキー", icon: KeyRound },
-  { id: "asr-api" as const, label: "ASR用API", icon: Mic },
-  { id: "local-asr" as const, label: "ローカルASR", icon: Cpu },
-  { id: "ollama" as const, label: "Ollama", icon: Server },
-  { id: "cli" as const, label: "CLI", icon: Terminal },
+  { id: "api-keys" as const, label: "APIキー設定", icon: KeyRound },
+  { id: "asr-api" as const, label: "ASR用API連携", icon: Mic },
+  { id: "local-asr" as const, label: "ローカルASR環境", icon: Cpu },
+  { id: "ollama" as const, label: "Ollama設定", icon: Server },
+  { id: "cli" as const, label: "CLI設定", icon: Terminal },
 ];
 
 type TabId = (typeof SETTINGS_TABS)[number]["id"];
