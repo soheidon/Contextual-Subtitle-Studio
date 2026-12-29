@@ -17,6 +17,7 @@ pub mod process_runner;
 pub mod project;
 pub mod scraper;
 pub mod srt;
+pub mod transcript;
 pub mod translation;
 pub mod web_search;
 
@@ -357,6 +358,8 @@ pub fn run() {
             commands::transcribe::save_text_file,
             commands::transcribe::save_transcript_document,
             commands::transcribe::load_transcript_document,
+            commands::transcribe::export_transcript_bundle,
+            commands::transcribe::read_context_text_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

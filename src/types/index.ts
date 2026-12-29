@@ -85,17 +85,6 @@ export interface TranslationConfig {
   model_tier?: TranslationModelTier;
 }
 
-export interface LlmTaskModelSettings {
-  synopsis_generation: ModelTier;
-  scene_detection: ModelTier;
-  scene_context_analysis: ModelTier;
-  proper_noun_confirmation: ModelTier;
-  subtitle_translation: ModelTier;
-  lightweight_cleanup: ModelTier;
-  kanji_correction: ModelTier;
-  zh_context_disambiguation: ModelTier;
-}
-
 export interface ProjectConfig {
   project: ProjectInfo;
   translation: TranslationSettings;

@@ -1,6 +1,7 @@
 use crate::asr_runtime_support::new_hidden_tokio_command;
+use crate::transcript::{self, RawSegment};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +42,279 @@ fn validate_transcript_document(doc: &TranscriptDocument) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// Convert the legacy UI TranscriptDocument to ASR-Composer's canonical schema v1 document.
+pub fn to_canonical_document(doc: &TranscriptDocument) -> transcript::TranscriptDocument {
+    let media_file_name = Path::new(&doc.source_audio_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("transcript")
+        .to_string();
+    let raw_segments: Vec<RawSegment> = if !doc.segments.is_empty() {
+        doc.segments
+            .iter()
+            .map(|seg| RawSegment {
+                start: seg.start_secs,
+                end: seg.end_secs,
+                speaker: seg.speaker.clone(),
+                text: seg.text.clone(),
+            })
+            .collect()
+    } else if !doc.text.trim().is_empty() {
+        vec![RawSegment {
+            start: 0.0,
+            end: 0.0,
+            speaker: None,
+            text: doc.text.clone(),
+        }]
+    } else {
+        Vec::new()
+    };
+    transcript::TranscriptDocument::from_raw_segments(
+        raw_segments,
+        doc.source_audio_path.clone(),
+        media_file_name,
+        Some(doc.language.clone()),
+        Some(doc.engine.clone()),
+        None,
+    )
+}
+
+fn format_timestamp(secs: f64, decimal_sep: char) -> String {
+    let clamped = if secs.is_finite() && secs >= 0.0 { secs } else { 0.0 };
+    let total_ms = (clamped * 1000.0).round() as u64;
+    let h = total_ms / 3_600_000;
+    let m = (total_ms % 3_600_000) / 60_000;
+    let s = (total_ms % 60_000) / 1000;
+    let ms = total_ms % 1000;
+    format!("{h:02}:{m:02}:{s:02}{decimal_sep}{ms:03}")
+}
+
+fn effective_segments(doc: &TranscriptDocument) -> Vec<TranscriptSegment> {
+    if !doc.segments.is_empty() {
+        return doc.segments.clone();
+    }
+    vec![TranscriptSegment {
+        start_secs: 0.0,
+        end_secs: 0.0,
+        text: doc.text.clone(),
+        speaker: None,
+    }]
+}
+
+pub fn render_transcript_format(doc: &TranscriptDocument, format: &str) -> Result<String, String> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "txt" | "text" => Ok(doc.text.clone()),
+        "md" | "markdown" => {
+            let mut out = format!("# {}\n\n- エンジン: {}\n- 言語: {}\n\n", doc.source_audio_path, doc.engine, doc.language);
+            for seg in effective_segments(doc) {
+                let speaker = seg
+                    .speaker
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("**{s}**: "))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- [{} - {}] {}{}\n",
+                    format_timestamp(seg.start_secs, '.'),
+                    format_timestamp(seg.end_secs, '.'),
+                    speaker,
+                    seg.text
+                ));
+            }
+            Ok(out)
+        }
+        "srt" => {
+            let lines = effective_segments(doc)
+                .into_iter()
+                .enumerate()
+                .map(|(i, seg)| {
+                    let prefix = seg
+                        .speaker
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("[{s}] "))
+                        .unwrap_or_default();
+                    format!(
+                        "{}\n{} --> {}\n{}{}",
+                        i + 1,
+                        format_timestamp(seg.start_secs, ','),
+                        format_timestamp(seg.end_secs, ','),
+                        prefix,
+                        seg.text
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(format!("{}\n", lines.join("\n\n")))
+        }
+        "vtt" => {
+            let lines = effective_segments(doc)
+                .into_iter()
+                .map(|seg| {
+                    let prefix = seg
+                        .speaker
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("<v {s}>"))
+                        .unwrap_or_default();
+                    format!(
+                        "{} --> {}\n{}{}",
+                        format_timestamp(seg.start_secs, '.'),
+                        format_timestamp(seg.end_secs, '.'),
+                        prefix,
+                        seg.text
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(format!("WEBVTT\n\n{}\n", lines.join("\n\n")))
+        }
+        "csv" => {
+            let mut out = String::from("index,start,end,speaker,text\n");
+            for (i, seg) in effective_segments(doc).into_iter().enumerate() {
+                let speaker = seg.speaker.unwrap_or_default().replace('"', "\"\"");
+                let text = seg.text.replace('"', "\"\"");
+                out.push_str(&format!(
+                    "{},{:.3},{:.3},\"{}\",\"{}\"\n",
+                    i + 1,
+                    seg.start_secs,
+                    seg.end_secs,
+                    speaker,
+                    text
+                ));
+            }
+            Ok(out)
+        }
+        other => Err(format!("未対応の出力形式です: {other}")),
+    }
+}
+
+#[tauri::command]
+pub fn export_transcript_bundle(
+    output_dir: String,
+    base_name: String,
+    formats: Vec<String>,
+    document: TranscriptDocument,
+) -> Result<Vec<String>, String> {
+    validate_transcript_document(&document)?;
+    let dir_trimmed = output_dir.trim();
+    if dir_trimmed.is_empty() {
+        return Err("保存先フォルダが空です。".to_string());
+    }
+    let stem = base_name.trim();
+    if stem.is_empty() || stem.contains('/') || stem.contains('\\') || stem.contains("..") {
+        return Err("出力ファイル名が不正です。".to_string());
+    }
+    if formats.is_empty() {
+        return Err("出力形式を1つ以上選択してください。".to_string());
+    }
+    let dir = PathBuf::from(dir_trimmed);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("保存先フォルダ作成失敗: {e}"))?;
+
+    let mut saved_paths = Vec::new();
+    for fmt in formats {
+        let norm = fmt.trim().to_ascii_lowercase();
+        let target = match norm.as_str() {
+            "json" => {
+                let canonical = to_canonical_document(&document);
+                let path = dir.join(format!("{stem}.asrc.json"));
+                transcript::save_transcript_document_atomic(&path, &canonical)?;
+                path
+            }
+            "txt" | "text" => {
+                let path = dir.join(format!("{stem}.txt"));
+                let content = render_transcript_format(&document, "txt")?;
+                std::fs::write(&path, content.as_bytes()).map_err(|e| format!("TXT 保存失敗: {e}"))?;
+                path
+            }
+            "md" | "markdown" => {
+                let path = dir.join(format!("{stem}.md"));
+                let content = render_transcript_format(&document, "md")?;
+                std::fs::write(&path, content.as_bytes()).map_err(|e| format!("Markdown 保存失敗: {e}"))?;
+                path
+            }
+            "srt" => {
+                let path = dir.join(format!("{stem}.srt"));
+                let content = render_transcript_format(&document, "srt")?;
+                std::fs::write(&path, content.as_bytes()).map_err(|e| format!("SRT 保存失敗: {e}"))?;
+                path
+            }
+            "csv" => {
+                let path = dir.join(format!("{stem}.csv"));
+                let content = render_transcript_format(&document, "csv")?;
+                std::fs::write(&path, content.as_bytes()).map_err(|e| format!("CSV 保存失敗: {e}"))?;
+                path
+            }
+            "vtt" => {
+                let path = dir.join(format!("{stem}.vtt"));
+                let content = render_transcript_format(&document, "vtt")?;
+                std::fs::write(&path, content.as_bytes()).map_err(|e| format!("VTT 保存失敗: {e}"))?;
+                path
+            }
+            other => return Err(format!("未対応の出力形式です: {other}")),
+        };
+        saved_paths.push(target.to_string_lossy().to_string());
+    }
+    Ok(saved_paths)
+}
+
+fn validate_context_text_path(path: &str) -> Result<PathBuf, String> {
+    const ALLOWED_EXTS: &[&str] = &["csv", "tsv", "txt", "md"];
+    const FORBIDDEN_COMPONENTS: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".codex",
+        ".gemini",
+        ".claude",
+        ".git",
+    ];
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("ファイルパスが空です。".to_string());
+    }
+    let raw = PathBuf::from(trimmed);
+    let canonical = std::fs::canonicalize(&raw)
+        .map_err(|e| format!("ファイル確認失敗: {e}"))?;
+    if !canonical.is_file() {
+        return Err("通常ファイルのみ読み込めます。".to_string());
+    }
+    let file_name = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if file_name.starts_with(".env") || file_name.starts_with('.') {
+        return Err("隠しファイルは読み込めません。".to_string());
+    }
+    for comp in canonical.components() {
+        if let Some(name) = comp.as_os_str().to_str() {
+            let lower = name.to_ascii_lowercase();
+            if FORBIDDEN_COMPONENTS.contains(&lower.as_str()) {
+                return Err("保護されたディレクトリ配下のファイルは読み込めません。".to_string());
+            }
+        }
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ALLOWED_EXTS.contains(&ext.as_str()) {
+        return Err("辞書・背景情報として許可されていない拡張子です（csv/tsv/txt/md のみ）。".to_string());
+    }
+    Ok(canonical)
+}
+
+#[tauri::command]
+pub fn read_context_text_file(path: String) -> Result<String, String> {
+    const MAX_BYTES: u64 = 512 * 1024;
+    let canonical = validate_context_text_path(&path)?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("ファイル確認失敗: {e}"))?;
+    if meta.len() > MAX_BYTES {
+        return Err("ファイルサイズが上限 (512 KB) を超えています。".to_string());
+    }
+    std::fs::read_to_string(&canonical).map_err(|e| format!("ファイル読み込み失敗: {e}"))
 }
 
 #[tauri::command]
@@ -171,5 +445,74 @@ mod tests {
             secondary_text: None,
         };
         assert!(validate_transcript_document(&bad_seg).is_err());
+    }
+
+    #[test]
+    fn test_export_transcript_bundle_writes_all_formats_and_canonical_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = TranscriptDocument {
+            version: 1,
+            source_audio_path: "C:/audio/ep01.wav".to_string(),
+            engine: "kotoba-whisper".to_string(),
+            language: "ja-JP".to_string(),
+            text: "テスト発言".to_string(),
+            segments: vec![TranscriptSegment {
+                start_secs: 1.25,
+                end_secs: 3.5,
+                text: "テスト発言".to_string(),
+                speaker: Some("SPEAKER_00".to_string()),
+            }],
+            secondary_engine: None,
+            secondary_text: None,
+        };
+        let saved = export_transcript_bundle(
+            dir.path().to_string_lossy().to_string(),
+            "ep01".to_string(),
+            vec![
+                "txt".to_string(),
+                "json".to_string(),
+                "md".to_string(),
+                "srt".to_string(),
+                "csv".to_string(),
+                "vtt".to_string(),
+            ],
+            doc,
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 6);
+        assert!(dir.path().join("ep01.txt").exists());
+        assert!(dir.path().join("ep01.md").exists());
+        assert!(dir.path().join("ep01.srt").exists());
+        assert!(dir.path().join("ep01.csv").exists());
+        assert!(dir.path().join("ep01.vtt").exists());
+
+        let canonical = transcript::load_transcript_document(&dir.path().join("ep01.asrc.json")).unwrap();
+        assert_eq!(canonical.schema_version, 1);
+        assert_eq!(canonical.segments[0].start, 1.25);
+        assert_eq!(canonical.segments[0].end, 3.5);
+        assert_eq!(canonical.segments[0].speaker.as_deref(), Some("SPEAKER_00"));
+    }
+
+    #[test]
+    fn test_read_context_text_file_enforces_extension_and_hidden_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("glossary.csv");
+        std::fs::write(&allowed, "term,reading\n東京,とうきょう\n").unwrap();
+        let content = read_context_text_file(allowed.to_string_lossy().to_string()).unwrap();
+        assert!(content.contains("東京"));
+
+        let bad_ext = dir.path().join("secret.pem");
+        std::fs::write(&bad_ext, "dummy").unwrap();
+        assert!(read_context_text_file(bad_ext.to_string_lossy().to_string()).is_err());
+
+        let hidden = dir.path().join(".env.txt");
+        std::fs::write(&hidden, "SECRET=1").unwrap();
+        assert!(read_context_text_file(hidden.to_string_lossy().to_string()).is_err());
+
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_txt = ssh_dir.join("note.txt");
+        std::fs::write(&ssh_txt, "dummy").unwrap();
+        assert!(read_context_text_file(ssh_txt.to_string_lossy().to_string()).is_err());
     }
 }

@@ -7,6 +7,7 @@ import type { PastedEntry, CharacterDict, DramaInfo, TmdbSearchResult, SynopsisS
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { persistCharacters, appendToGlossary, properNounsToGlossaryEntries } from "../../lib/dictionarySync";
+import { InputFileCard, OutputSettingsCard } from "../../features/transcribe";
 
 function normalizeDoubanUrl(url: string): string | null {
   const m = url.match(/douban\.com\/subject\/(\d+)/);
@@ -658,12 +659,11 @@ export default function CharacterDictBuilder() {
         </div>
       </div>
 
+      {/* Audio / video input file selector & output settings (moved from Transcribe page) */}
+      <InputFileCard />
+      <OutputSettingsCard />
+
       {/* Drama search panel & scraper tabs (temporarily hidden) */}
-      {!SHOW_DRAMA_SCRAPER_SECTIONS && (
-        <div className="card" style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-          作品検索・豆瓣・TMDb・MyDramaList・統合セクションは一時的に非表示にしています。
-        </div>
-      )}
       {SHOW_DRAMA_SCRAPER_SECTIONS && (
         <>
       <DramaSearchPanel

@@ -1,47 +1,16 @@
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeft, KeyRound, Terminal, FileText, Monitor, Mic, Cpu, Server } from "lucide-react";
-import { useAppLogStore } from "../../stores/useAppLogStore";
+import { ArrowLeft, KeyRound, Terminal, Monitor, Mic, Cpu, Server } from "lucide-react";
 import {
   getServiceSettings,
   saveServiceSettings,
-  getLlmTaskModelSettings,
-  saveLlmTaskModelSettings,
 } from "../../lib/tauri";
-import type { LlmTaskModelSettings, ModelTier } from "../../types";
 import ServiceSettingsPanel from "./ServiceSettings";
 import { CliToolsSettingsPanel } from "../../features/cli-tools";
 import { McpApiSettingsPanel } from "../../features/mcp-api-settings";
 import { AsrApiSettingsPanel } from "../../features/asr-api-settings";
 import { LocalAsrSettingsPanel } from "../../features/local-asr";
 import { OllamaSettingsPanel } from "../../features/ollama-settings";
-
-// ---- Constants ----
-
-const DEFAULT_TASK_MODEL_SETTINGS: LlmTaskModelSettings = {
-  synopsis_generation: "pro",
-  scene_detection: "pro",
-  scene_context_analysis: "pro",
-  proper_noun_confirmation: "pro",
-  subtitle_translation: "pro",
-  lightweight_cleanup: "flash",
-  kanji_correction: "pro",
-  zh_context_disambiguation: "flash",
-};
-
-const TASK_MODEL_ROWS: Array<{
-  key: keyof LlmTaskModelSettings;
-  label: string;
-}> = [
-  { key: "synopsis_generation", label: "あらすじ生成" },
-  { key: "scene_detection", label: "場面検出" },
-  { key: "scene_context_analysis", label: "場面文脈分析" },
-  { key: "proper_noun_confirmation", label: "固有名詞確認" },
-  { key: "subtitle_translation", label: "通常翻訳" },
-  { key: "lightweight_cleanup", label: "軽い補正・検証" },
-  { key: "kanji_correction", label: "漢字補正" },
-  { key: "zh_context_disambiguation", label: "中文候補の曖昧性判定" },
-];
 
 // ---- Component ----
 
@@ -52,13 +21,11 @@ const SETTINGS_TABS = [
   { id: "local-asr" as const, label: "ローカルASR", icon: Cpu },
   { id: "ollama" as const, label: "Ollama", icon: Server },
   { id: "cli" as const, label: "CLI", icon: Terminal },
-  { id: "srt" as const, label: "SRT", icon: FileText },
 ];
 
 type TabId = (typeof SETTINGS_TABS)[number]["id"];
 
 export default function SettingsPanel() {
-  const addLog = useAppLogStore((s) => s.addLog);
   const navigate = useNavigate();
   const location = useLocation();
   const [activeTab, setActiveTab] = useState<TabId>("display");
@@ -70,44 +37,6 @@ export default function SettingsPanel() {
     } else {
       navigate("/");
     }
-  };
-
-  const [taskModels, setTaskModels] = useState<LlmTaskModelSettings>(DEFAULT_TASK_MODEL_SETTINGS);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const savedTaskModels = await getLlmTaskModelSettings();
-        if (!cancelled) setTaskModels(savedTaskModels);
-      } catch {
-        if (!cancelled) setTaskModels(DEFAULT_TASK_MODEL_SETTINGS);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const persistTaskModels = async (models: LlmTaskModelSettings) => {
-    try {
-      await saveLlmTaskModelSettings(models);
-    } catch (e) {
-      addLog("error", "LLM", `作業別モデル設定の保存失敗: ${e}`);
-    }
-  };
-
-  const updateTaskModel = (key: keyof LlmTaskModelSettings, value: ModelTier) => {
-    setTaskModels((current) => {
-      const next = { ...current, [key]: value };
-      persistTaskModels(next);
-      return next;
-    });
-  };
-
-  const resetTaskModels = () => {
-    setTaskModels(DEFAULT_TASK_MODEL_SETTINGS);
-    persistTaskModels(DEFAULT_TASK_MODEL_SETTINGS);
   };
 
   return (
@@ -148,41 +77,6 @@ export default function SettingsPanel() {
       {/* ---- MCP Plan API settings ---- */}
       <McpApiSettingsPanel />
 
-      <div className="card">
-        <h2 className="card-title">作業別モデル</h2>
-        <div style={{ display: "grid", gap: 10 }}>
-          {TASK_MODEL_ROWS.map((row) => (
-            <div
-              key={row.key}
-              style={{
-                display: "grid",
-                gridTemplateColumns: "180px minmax(0, 1fr)",
-                gap: 12,
-                alignItems: "center",
-              }}
-            >
-              <label className="form-label" style={{ marginBottom: 0 }}>
-                {row.label}
-              </label>
-              <select
-                className="form-input"
-                value={taskModels[row.key]}
-                onChange={(e) => updateTaskModel(row.key, e.target.value as ModelTier)}
-              >
-                <option value="pro">Pro相当モデル</option>
-                <option value="flash">Flash相当モデル</option>
-              </select>
-            </div>
-          ))}
-        </div>
-
-        <div style={{ marginTop: 16 }}>
-          <button className="btn btn-secondary" onClick={resetTaskModels}>
-            標準値に戻す
-          </button>
-        </div>
-      </div>
-
       {/* ---- TMDb settings ---- */}
       <ServiceSettingsPanel />
       </>}
@@ -198,9 +92,6 @@ export default function SettingsPanel() {
 
       {/* ---- CLI tab ---- */}
       {activeTab === "cli" && <CliToolsSettingsPanel />}
-
-      {/* ---- SRT tab ---- */}
-      {activeTab === "srt" && <SrtSettingsTab />}
 
       {/* ---- Display tab ---- */}
       {activeTab === "display" && (
@@ -247,112 +138,6 @@ function FieldGrid({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
-    </div>
-  );
-}
-
-// ---- SRT settings tab ----
-
-const DEFAULT_SRT_EN_PATTERN = "_en\\.srt$";
-
-function SrtSettingsTab() {
-  const [pattern, setPattern] = useState(DEFAULT_SRT_EN_PATTERN);
-  const [message, setMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [loaded, setLoaded] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const settings = await getServiceSettings();
-        if (cancelled) return;
-        setPattern(settings.srt_en_pattern || DEFAULT_SRT_EN_PATTERN);
-        setLoaded(true);
-      } catch {
-        setLoaded(true);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, []);
-
-  const handleSave = async () => {
-    try {
-      const current = await getServiceSettings();
-      await saveServiceSettings({ ...current, srt_en_pattern: pattern });
-      setMessage({ type: "ok", "text": "保存しました。" });
-    } catch (e) {
-      setMessage({ type: "err", text: `保存に失敗しました: ${e}` });
-    }
-    setTimeout(() => setMessage(null), 4000);
-  };
-
-  const handleReset = () => {
-    setPattern(DEFAULT_SRT_EN_PATTERN);
-  };
-
-  return (
-    <div className="card">
-      <h2 className="card-title">字幕読み込み</h2>
-      <p
-        style={{
-          fontSize: 13,
-          color: "var(--text-secondary)",
-          marginBottom: 16,
-          lineHeight: 1.6,
-        }}
-      >
-        SRT読み込み画面でフォルダを選択したとき、どのファイルを英語字幕として検出するかを正規表現で設定します。
-      </p>
-
-      <FieldGrid>
-        <FieldLabel>検出パターン</FieldLabel>
-        <input
-          className="form-input"
-          value={pattern}
-          onChange={(e) => setPattern(e.target.value)}
-          placeholder={DEFAULT_SRT_EN_PATTERN}
-          style={{ fontFamily: "monospace", fontSize: 13 }}
-        />
-        <div style={{ display: "flex", gap: 8 }}>
-          <button className="btn btn-primary" onClick={handleSave}>
-            保存
-          </button>
-          <button className="btn btn-secondary" onClick={handleReset}>
-            デフォルト
-          </button>
-        </div>
-      </FieldGrid>
-
-      <p
-        style={{
-          fontSize: 12,
-          color: "var(--text-muted)",
-          lineHeight: 1.6,
-          marginTop: -4,
-          marginBottom: 12,
-        }}
-      >
-        ファイル名がこの正規表現に一致する <code>.srt</code> ファイルが英語字幕として検出されます。
-        <br />
-        例: <code>_en\.srt$</code> → ファイル名に <code>_en</code> を含み <code>.srt</code> で終わるファイル
-        <br />
-        例: <code>English\.srt$</code> → ファイル名に <code>English</code> を含むファイル
-      </p>
-
-      {message && (
-        <p
-          style={{
-            fontSize: 12,
-            color: message.type === "ok" ? "var(--success)" : "var(--error)",
-          }}
-        >
-          {message.text}
-        </p>
-      )}
-
-      {!loaded && (
-        <p style={{ fontSize: 12, color: "var(--text-muted)" }}>読み込み中...</p>
-      )}
     </div>
   );
 }

@@ -27,7 +27,7 @@ const MAX_HEIGHT = window.innerHeight - 200;
 const DEFAULT_HEIGHT = 200;
 
 export default function AppLogPanel() {
-  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(true);
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [levelFilter, setLevelFilter] = useState<string>("all");
   const [panelHeight, setPanelHeight] = useState(DEFAULT_HEIGHT);
@@ -189,6 +189,9 @@ export default function AppLogPanel() {
           className="btn btn-secondary"
           onClick={() => setIsCollapsed(!isCollapsed)}
           style={{ fontSize: 11, padding: "1px 6px" }}
+          aria-expanded={!isCollapsed}
+          aria-label={isCollapsed ? "ログを展開" : "ログを折りたたむ"}
+          title={isCollapsed ? "ログを展開" : "ログを折りたたむ"}
         >
           {isCollapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
         </button>

@@ -1,0 +1,135 @@
+import { create } from "zustand";
+
+export type TranscribeMode = "single" | "dual";
+export type CorrectionMode = "minimal" | "conservative" | "standard" | "moderate" | "aggressive";
+export type OutputFormat = "txt" | "json" | "md" | "srt" | "csv" | "vtt";
+
+export interface SharedTranscriptDocument {
+  version: number;
+  sourceAudioPath: string;
+  engine: string;
+  language: string;
+  text: string;
+  segments: Array<{
+    startSecs: number;
+    endSecs: number;
+    text: string;
+    speaker?: string;
+  }>;
+  secondaryEngine?: string;
+  secondaryText?: string;
+}
+
+export const OUTPUT_FORMAT_OPTIONS: Array<{ id: OutputFormat; label: string }> = [
+  { id: "txt", label: "テキスト" },
+  { id: "json", label: "JSON" },
+  { id: "md", label: "Markdown" },
+  { id: "srt", label: "SRT" },
+  { id: "csv", label: "CSV" },
+  { id: "vtt", label: "VTT" },
+];
+
+function fileStemFromPath(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const base = normalized.split("/").pop() ?? "";
+  return base.replace(/\.[^.]+$/, "");
+}
+
+function todayDateStamp(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function buildOutputBaseName(params: {
+  customName: string;
+  audioPath: string;
+  includeDate: boolean;
+  includeEngine: boolean;
+  includeMode: boolean;
+  mode: TranscribeMode;
+  engine1: string;
+  engine2: string;
+  correctionMode: CorrectionMode;
+}): string {
+  const parts: string[] = [];
+  if (params.includeDate) parts.push(todayDateStamp());
+  const stem = params.customName.trim() || fileStemFromPath(params.audioPath) || "transcript";
+  parts.push(stem);
+  if (params.includeEngine) {
+    parts.push(params.mode === "dual" ? `${params.engine1}+${params.engine2}` : params.engine1);
+  }
+  if (params.includeMode) parts.push(params.correctionMode);
+  return parts.join("_");
+}
+
+interface TranscribeInputState {
+  audioPath: string;
+  durationSecs: number | null;
+  mode: TranscribeMode;
+  engine1: string;
+  engine2: string;
+  correctionMode: CorrectionMode;
+  outputDir: string;
+  outputFileName: string;
+  includeDate: boolean;
+  includeEngine: boolean;
+  includeMode: boolean;
+  outputFormats: OutputFormat[];
+  pendingLoadedDoc: SharedTranscriptDocument | null;
+  setAudioPath: (path: string) => void;
+  setDurationSecs: (secs: number | null) => void;
+  setMode: (mode: TranscribeMode) => void;
+  setEngine1: (engine: string) => void;
+  setEngine2: (engine: string) => void;
+  setCorrectionMode: (mode: CorrectionMode) => void;
+  setOutputDir: (dir: string) => void;
+  setOutputFileName: (name: string) => void;
+  setIncludeDate: (v: boolean) => void;
+  setIncludeEngine: (v: boolean) => void;
+  setIncludeMode: (v: boolean) => void;
+  toggleOutputFormat: (fmt: OutputFormat) => void;
+  setPendingLoadedDoc: (doc: SharedTranscriptDocument | null) => void;
+  reset: () => void;
+}
+
+const INITIAL_STATE = {
+  audioPath: "",
+  durationSecs: null as number | null,
+  mode: "single" as TranscribeMode,
+  engine1: "reazonspeech",
+  engine2: "kotoba-whisper",
+  correctionMode: "standard" as CorrectionMode,
+  outputDir: "",
+  outputFileName: "",
+  includeDate: true,
+  includeEngine: true,
+  includeMode: true,
+  outputFormats: ["txt"] as OutputFormat[],
+  pendingLoadedDoc: null as SharedTranscriptDocument | null,
+};
+
+export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
+  ...INITIAL_STATE,
+  setAudioPath: (audioPath) => set({ audioPath }),
+  setDurationSecs: (durationSecs) => set({ durationSecs }),
+  setMode: (mode) => set({ mode }),
+  setEngine1: (engine1) => set({ engine1 }),
+  setEngine2: (engine2) => set({ engine2 }),
+  setCorrectionMode: (correctionMode) => set({ correctionMode }),
+  setOutputDir: (outputDir) => set({ outputDir }),
+  setOutputFileName: (outputFileName) => set({ outputFileName }),
+  setIncludeDate: (includeDate) => set({ includeDate }),
+  setIncludeEngine: (includeEngine) => set({ includeEngine }),
+  setIncludeMode: (includeMode) => set({ includeMode }),
+  toggleOutputFormat: (fmt) =>
+    set((state) => ({
+      outputFormats: state.outputFormats.includes(fmt)
+        ? state.outputFormats.filter((item) => item !== fmt)
+        : [...state.outputFormats, fmt],
+    })),
+  setPendingLoadedDoc: (pendingLoadedDoc) => set({ pendingLoadedDoc }),
+  reset: () => set({ ...INITIAL_STATE, outputFormats: ["txt"] }),
+}));

@@ -20,16 +20,6 @@ vi.mock("../../stores/useAppLogStore", () => ({
 
 vi.mock("../../lib/tauri", () => ({
   listProviderPresets: vi.fn().mockResolvedValue([]),
-  getLlmTaskModelSettings: vi.fn().mockResolvedValue({
-    synopsis_generation: "pro",
-    scene_detection: "pro",
-    scene_context_analysis: "pro",
-    proper_noun_confirmation: "pro",
-    subtitle_translation: "pro",
-    lightweight_cleanup: "flash",
-    kanji_correction: "pro",
-    zh_context_disambiguation: "flash",
-  }),
   checkEnvVarKeyExists: vi.fn().mockResolvedValue(false),
   getProviderSettings: vi.fn().mockResolvedValue({}),
   saveProviderSettings: vi.fn().mockResolvedValue(undefined),
@@ -41,7 +31,6 @@ vi.mock("../../lib/tauri", () => ({
     splash_duration_ms: 2000,
   }),
   saveServiceSettings: vi.fn().mockResolvedValue(undefined),
-  saveLlmTaskModelSettings: vi.fn().mockResolvedValue(undefined),
   setEnvVar: vi.fn().mockResolvedValue(undefined),
   setActiveEnvVar: vi.fn().mockResolvedValue(undefined),
   checkActiveConnection: vi.fn().mockResolvedValue({ ok: true }),
@@ -97,7 +86,6 @@ describe("SettingsPanel sidebar layout", () => {
       "ローカルASR",
       "Ollama",
       "CLI",
-      "SRT",
     ]);
     expect(screen.getByRole("button", { name: "全般" })).toHaveAttribute("aria-current", "page");
     expect(await screen.findByText("スプラッシュ画面")).toBeInTheDocument();
@@ -106,6 +94,7 @@ describe("SettingsPanel sidebar layout", () => {
     fireEvent.click(screen.getByRole("button", { name: "APIキー" }));
     expect(screen.getByRole("button", { name: "APIキー" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByText("このアプリについて")).not.toBeInTheDocument();
+    expect(screen.queryByText("作業別モデル")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "ASR用API" }));
     expect(screen.getByTestId("asr-api-panel-mock")).toBeInTheDocument();
@@ -119,10 +108,8 @@ describe("SettingsPanel sidebar layout", () => {
     fireEvent.click(screen.getByRole("button", { name: "CLI" }));
     expect(screen.getByRole("button", { name: "CLI" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByTestId("cli-tools-panel-mock")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "SRT" }));
-    expect(screen.getByRole("button", { name: "SRT" })).toHaveAttribute("aria-current", "page");
-    expect(await screen.findByText("字幕読み込み")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "SRT" })).not.toBeInTheDocument();
+    expect(screen.queryByText("字幕読み込み")).not.toBeInTheDocument();
   });
 
   it("navigates back to router state.from when provided", () => {

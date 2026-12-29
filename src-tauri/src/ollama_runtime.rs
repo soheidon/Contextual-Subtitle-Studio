@@ -862,16 +862,6 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         recommended_ram_label: "16 GB 以上",
         gpu_note: None,
     },
-    CuratedOllamaModelSpec {
-        id: "llm-jp-4.2-8b",
-        model_tag: "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M",
-        display_name: "LLM-jp-4.2 8B",
-        quantization: "4bit (Q4_K_M)",
-        description: "国立情報学研究所が開発した日本語重視のローカルモデル。Thinking モデルのため Ollama では思考出力を無効化できず、GPU環境でも処理に時間がかかります（CPU実行時はさらに長時間になる場合があります）。安定動作のため自動で小バッチ（5件）＋長めの上限時間（1800秒）で実行します（推奨システムメモリはアプリ側の目安で、文脈長などに応じて追加メモリを使用します）。",
-        approx_size_label: "約 5.5 GB",
-        recommended_ram_label: "16 GB 以上",
-        gpu_note: Some("必須ではありません"),
-    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2058,14 +2048,14 @@ mod tests {
         assert!(validate_curated_model_tag("qwen3.5:27b-q4_K_M").is_ok());
         assert!(validate_curated_model_tag("qwen3.5:27b").is_err());
         assert!(validate_curated_model_tag("qwen3.5:9b").is_ok());
-        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M").is_ok());
-        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-gguf:q4_k_m").is_ok());
+        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M").is_err());
+        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-gguf:q4_k_m").is_err());
         assert!(validate_curated_model_tag("llama3:8b").is_err());
         assert!(validate_curated_model_tag("gemma4:26b; rm -rf /").is_err());
     }
 
     #[test]
-    fn normalize_and_match_hf_llm_jp_4_2_tag() {
+    fn normalize_and_exclude_llm_jp_4_2_from_catalog() {
         let raw = "hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M";
         let norm = normalize_ollama_tag(raw);
         assert_eq!(norm, "hf.co/llm-jp/llm-jp-4.2-8b-thinking-gguf:q4_k_m");
@@ -2082,11 +2072,8 @@ mod tests {
         });
         let map = parse_ollama_tags_map(&json).unwrap();
         let catalog = build_catalog_from_tags(true, false, None, None, &map, None);
-        let llm_jp = catalog.models.iter().find(|m| m.id == "llm-jp-4.2-8b").unwrap();
-        assert!(llm_jp.installed);
-        assert_eq!(llm_jp.installed_size_bytes, Some(5499921408u64));
-        assert_eq!(llm_jp.quantization_level.as_deref(), Some("Q4_K_M"));
-        assert_eq!(llm_jp.gpu_note.as_deref(), Some("必須ではありません"));
+        assert!(catalog.models.iter().all(|m| m.id != "llm-jp-4.2-8b"));
+        assert_eq!(catalog.models.len(), 4);
         let qwen = catalog.models.iter().find(|m| m.id == "qwen3.5-9b").unwrap();
         assert!(qwen.gpu_note.is_none());
     }

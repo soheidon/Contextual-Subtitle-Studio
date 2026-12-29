@@ -3562,9 +3562,24 @@ export default function SrtPage() {
   const loadedCount = loadedFiles.length;
   const errorCount = files.filter((f) => f.status === "error").length;
 
+  const SRT_PAGE_DISABLED = true;
+
   return (
     <div className="card">
-      <h2 className="card-title">SRT読み込み</h2>
+      <fieldset
+        disabled={SRT_PAGE_DISABLED}
+        aria-disabled={SRT_PAGE_DISABLED}
+        style={{
+          border: "none",
+          padding: 0,
+          margin: 0,
+          minWidth: 0,
+          ...(SRT_PAGE_DISABLED
+            ? { opacity: 0.45, pointerEvents: "none", userSelect: "none" }
+            : {}),
+        }}
+      >
+      <h2 className="card-title">英語SRT読込</h2>
       <p style={{ color: "var(--text-secondary)", marginBottom: 16, fontSize: 13 }}>
         字幕ファイルが含まれるフォルダを選択してください。
         <br />
@@ -5155,6 +5170,7 @@ export default function SrtPage() {
           </div>
         </div>
       )}
+      </fieldset>
     </div>
   );
 }

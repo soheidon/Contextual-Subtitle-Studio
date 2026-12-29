@@ -22,7 +22,6 @@ import type {
   MdlExtractResult,
   MdlPageInfo,
   ServiceSettings,
-  LlmTaskModelSettings,
   ResolvedProviderSettings,
   SearchCandidate,
   DramaSearchQuery,
@@ -247,12 +246,6 @@ export const getServiceSettings = () =>
 
 export const saveServiceSettings = (settings: ServiceSettings) =>
   invoke<void>("save_service_settings", { settings });
-
-export const getLlmTaskModelSettings = () =>
-  invoke<LlmTaskModelSettings>("get_llm_task_model_settings");
-
-export const saveLlmTaskModelSettings = (settings: LlmTaskModelSettings) =>
-  invoke<void>("save_llm_task_model_settings", { settings });
 
 export const testTmdbConnection = (apiKey: string, baseUrl: string) =>
   invoke<boolean>("test_tmdb_connection", { apiKey, baseUrl });

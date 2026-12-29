@@ -1,59 +1,113 @@
 import { useEffect, useState } from "react";
+import { ChevronDown, ChevronRight, Eye, EyeOff, FolderOpen, LogIn, Mic, RefreshCw } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+
+export interface AsrProviderConfig {
+  providerId: string;
+  baseUrl: string;
+  model: string;
+  envVar: string;
+  enabled: boolean;
+}
 
 export interface AsrApiSettings {
   selectedProvider: string;
   selectedModel: string;
+  providers?: Record<string, AsrProviderConfig>;
   secretConfigured: Record<string, boolean>;
 }
 
-export interface GoogleAuthSnapshot {
+export interface GoogleAuthStatus {
   state: string;
+  email?: string | null;
   accountEmail?: string | null;
   projectId?: string | null;
+  confirmedProjectId?: string | null;
+  authSessionId?: string | null;
   region?: string | null;
   message?: string | null;
 }
 
-const ASR_PROVIDERS = [
-  { id: "google", label: "Google Cloud STT", env: "GOOGLE_API_KEY" },
-  { id: "openai", label: "OpenAI Whisper / Transcribe", env: "OPENAI_API_KEY" },
-  { id: "xiaomi", label: "Xiaomi MiMo ASR", env: "XIAOMI_API_KEY" },
-  { id: "groq", label: "Groq Whisper", env: "GROQ_API_KEY" },
-  { id: "deepgram", label: "Deepgram Nova", env: "DEEPGRAM_API_KEY" },
+export interface GoogleCloudProjectEntry {
+  projectId: string;
+  name?: string | null;
+}
+
+const DEFAULT_MIMO_BASE_URL = "https://api.xiaomimimo.com/v1";
+
+const GOOGLE_REGIONS = ["us-central1", "asia-northeast1", "europe-west4", "global"];
+const GOOGLE_LANGUAGES = [
+  { value: "ja-JP", label: "日本語 (ja-JP)" },
+  { value: "en-US", label: "English (en-US)" },
+  { value: "zh-CN", label: "中文 (zh-CN)" },
+  { value: "ko-KR", label: "한국어 (ko-KR)" },
 ];
+const GOOGLE_MODELS = ["chirp_2", "chirp_3", "long", "short"];
+
+const MIMO_LANGUAGES = [
+  { value: "en", label: "English (en)" },
+  { value: "ja", label: "日本語 (ja)" },
+  { value: "zh", label: "中文 (zh)" },
+  { value: "ko", label: "한국어 (ko)" },
+];
+const MIMO_MODELS = ["mimo-v2.5-asr", "mimo-v2.6-asr"];
+
+function AsrIcon() {
+  return <Mic size={16} aria-hidden="true" />;
+}
 
 export function AsrApiSettingsPanel() {
+  const [googleExpanded, setGoogleExpanded] = useState(true);
+  const [googleAdvancedExpanded, setGoogleAdvancedExpanded] = useState(false);
+  const [mimoExpanded, setMimoExpanded] = useState(false);
+
   const [settings, setSettings] = useState<AsrApiSettings>({
     selectedProvider: "",
     selectedModel: "",
+    providers: {},
     secretConfigured: {},
   });
-  const [googleAuth, setGoogleAuth] = useState<GoogleAuthSnapshot>({ state: "disconnected" });
-  const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
-  const [models, setModels] = useState<string[]>([]);
+  const [googleAuth, setGoogleAuth] = useState<GoogleAuthStatus>({ state: "disconnected" });
+  const [projects, setProjects] = useState<GoogleCloudProjectEntry[]>([]);
+  const [projectDraft, setProjectDraft] = useState("");
+  const [googleRegion, setGoogleRegion] = useState("us-central1");
+  const [googleLanguage, setGoogleLanguage] = useState("ja-JP");
+  const [googleModel, setGoogleModel] = useState("chirp_2");
+
+  const [mimoKeyDraft, setMimoKeyDraft] = useState("");
+  const [showMimoKey, setShowMimoKey] = useState(false);
+  const [mimoBaseUrl, setMimoBaseUrl] = useState(DEFAULT_MIMO_BASE_URL);
+  const [mimoLanguage, setMimoLanguage] = useState("en");
+  const [mimoModel, setMimoModel] = useState("mimo-v2.5-asr");
+
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [googleMessage, setGoogleMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [mimoMessage, setMimoMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const loadAll = async () => {
     setBusy(true);
     try {
       const [s, g] = await Promise.all([
-        invoke<AsrApiSettings>("load_api_settings").catch(() => ({
+        invoke<AsrApiSettings>("load_api_settings").catch((): AsrApiSettings => ({
           selectedProvider: "",
           selectedModel: "",
+          providers: {},
           secretConfigured: {},
         })),
-        invoke<GoogleAuthSnapshot>("google_auth_get_status").catch(() => ({
+        invoke<GoogleAuthStatus>("google_auth_get_status").catch((): GoogleAuthStatus => ({
           state: "disconnected",
         })),
       ]);
       setSettings(s);
       setGoogleAuth(g);
-      if (s.selectedProvider) {
-        const fetched = await invoke<string[]>("fetch_models", { providerId: s.selectedProvider }).catch(() => []);
-        setModels(fetched);
-      }
+      const mimoCfg = s.providers?.xiaomi;
+      if (mimoCfg?.baseUrl) setMimoBaseUrl(mimoCfg.baseUrl);
+      if (mimoCfg?.model) setMimoModel(mimoCfg.model);
+      const gCfg = s.providers?.google;
+      if (gCfg?.model) setGoogleModel(gCfg.model);
+      const knownProject = g.confirmedProjectId ?? g.projectId ?? "";
+      if (knownProject) setProjectDraft(knownProject);
     } finally {
       setBusy(false);
     }
@@ -63,178 +117,637 @@ export function AsrApiSettingsPanel() {
     void loadAll();
   }, []);
 
-  const handleSaveSelection = async (providerId: string, model: string) => {
-    setBusy(true);
-    setMessage(null);
-    try {
-      const next = await invoke<AsrApiSettings>("save_asr_selection", { providerId, model });
-      setSettings(next);
-      const fetched = await invoke<string[]>("fetch_models", { providerId }).catch(() => []);
-      setModels(fetched);
-      setMessage({ type: "ok", text: "ASR プロバイダ選択を保存しました。" });
-    } catch (e) {
-      setMessage({ type: "err", text: String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSaveSecret = async (providerId: string) => {
-    const raw = (secretDrafts[providerId] ?? "").trim();
-    if (!raw) return;
-    setBusy(true);
-    setMessage(null);
-    try {
-      const next = await invoke<AsrApiSettings>("save_provider_secret", { providerId, secret: raw });
-      setSettings(next);
-      setSecretDrafts((prev) => ({ ...prev, [providerId]: "" }));
-      setMessage({ type: "ok", text: `${providerId} の APIキーを保存しました。` });
-    } catch (e) {
-      setSecretDrafts((prev) => ({ ...prev, [providerId]: "" }));
-      setMessage({ type: "err", text: String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
+  const isGoogleConnected = googleAuth.state.toLowerCase() === "connected";
+  const isGooglePending = googleAuth.state.toLowerCase() === "pending" || googleAuth.state.toLowerCase() === "connecting";
+  const isMimoConfigured = Boolean(settings.secretConfigured?.xiaomi);
+  const selectedProjectId = googleAuth.confirmedProjectId ?? googleAuth.projectId ?? "";
+  const googleAccount = googleAuth.email ?? googleAuth.accountEmail ?? "";
 
   const handleGoogleAction = async (cmd: string, label: string) => {
     setBusy(true);
-    setMessage(null);
+    setGoogleMessage(null);
     try {
-      const snap = await invoke<GoogleAuthSnapshot>(cmd);
+      const snap = await invoke<GoogleAuthStatus>(cmd);
       setGoogleAuth(snap);
-      setMessage({ type: "ok", text: `${label}を実行しました。` });
+      setGoogleMessage({ type: "ok", text: `${label}を実行しました。` });
     } catch (e) {
-      setMessage({ type: "err", text: String(e) });
+      setGoogleMessage({ type: "err", text: String(e) });
     } finally {
       setBusy(false);
     }
   };
 
-  const handleTest = async (cmd: string) => {
+  const handleGoogleRevoke = async () => {
     setBusy(true);
-    setMessage(null);
+    setGoogleMessage(null);
     try {
-      const res = await invoke<{ ok: boolean; message: string }>(cmd);
-      setMessage({ type: res.ok ? "ok" : "err", text: res.message });
+      await invoke("google_auth_revoke");
+      const snap = await invoke<GoogleAuthStatus>("google_auth_get_status");
+      setGoogleAuth(snap);
+      setProjects([]);
+      setGoogleMessage({ type: "ok", text: "アクセス権を取り消しました。" });
     } catch (e) {
-      setMessage({ type: "err", text: String(e) });
+      setGoogleMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleListProjects = async () => {
+    setBusy(true);
+    setGoogleMessage(null);
+    try {
+      const res = await invoke<{ projects?: GoogleCloudProjectEntry[] }>("google_stt_list_projects");
+      const list = Array.isArray(res?.projects) ? res.projects : [];
+      setProjects(list);
+      setGoogleMessage({ type: "ok", text: `Project一覧を取得しました（${list.length}件）。` });
+    } catch (e) {
+      setGoogleMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmProject = async (targetPid?: string) => {
+    const pid = (targetPid ?? projectDraft).trim();
+    if (!pid) return;
+    setProjectDraft(pid);
+    setBusy(true);
+    setGoogleMessage(null);
+    try {
+      const snap = await invoke<GoogleAuthStatus>("google_auth_confirm_project", {
+        projectId: pid,
+        authSessionId: googleAuth.authSessionId ?? "",
+      });
+      setGoogleAuth(snap);
+      setGoogleMessage({ type: "ok", text: `Project ID を確定しました: ${pid}` });
+    } catch (e) {
+      setGoogleMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectAudioFileTest = async () => {
+    setGoogleMessage(null);
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [
+          {
+            name: "Audio",
+            extensions: ["wav", "mp3", "m4a", "flac", "ogg", "webm", "mp4"],
+          },
+        ],
+      });
+      if (typeof picked !== "string" || !picked) return;
+      setBusy(true);
+      const res = await invoke<{ ok: boolean; message: string }>("google_stt_recognize", {
+        audioPath: picked,
+        model: googleModel,
+        languageCode: googleLanguage,
+      });
+      setGoogleMessage({ type: res.ok ? "ok" : "err", text: res.message });
+    } catch (e) {
+      setGoogleMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleGoogleTest = async () => {
+    setBusy(true);
+    setGoogleMessage(null);
+    try {
+      const res = await invoke<{ ok: boolean; message: string }>("google_stt_run_builtin_test");
+      setGoogleMessage({ type: res.ok ? "ok" : "err", text: res.message });
+    } catch (e) {
+      setGoogleMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveGoogleModel = async (nextModel: string) => {
+    setGoogleModel(nextModel);
+    try {
+      const next = await invoke<AsrApiSettings>("save_provider_config", {
+        config: {
+          providerId: "google",
+          baseUrl: googleRegion,
+          model: nextModel,
+          envVar: "GOOGLE_API_KEY",
+          enabled: true,
+        },
+      });
+      setSettings(next);
+    } catch {
+      // Ignore silent auto-save errors; user can test explicitly
+    }
+  };
+
+  const handleSaveMimoSecret = async () => {
+    const raw = mimoKeyDraft.trim();
+    if (!raw) return;
+    setBusy(true);
+    setMimoMessage(null);
+    try {
+      const next = await invoke<AsrApiSettings>("save_provider_secret", {
+        providerId: "xiaomi",
+        secret: raw,
+      });
+      setSettings(next);
+      setMimoKeyDraft("");
+      setMimoMessage({ type: "ok", text: "XIAOMI_API_KEY を保存しました。" });
+    } catch (e) {
+      setMimoKeyDraft("");
+      setMimoMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveMimoConfig = async (overrides?: { baseUrl?: string; model?: string }) => {
+    setBusy(true);
+    setMimoMessage(null);
+    try {
+      const next = await invoke<AsrApiSettings>("save_provider_config", {
+        config: {
+          providerId: "xiaomi",
+          baseUrl: (overrides?.baseUrl ?? mimoBaseUrl).trim() || DEFAULT_MIMO_BASE_URL,
+          model: overrides?.model ?? mimoModel,
+          envVar: "XIAOMI_API_KEY",
+          enabled: true,
+        },
+      });
+      setSettings(next);
+      setMimoMessage({ type: "ok", text: "Xiaomi MiMo 設定を保存しました。" });
+    } catch (e) {
+      setMimoMessage({ type: "err", text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMimoTest = async () => {
+    setBusy(true);
+    setMimoMessage(null);
+    try {
+      const res = await invoke<{ ok: boolean; message: string }>(
+        "xiaomi_mimo_asr_run_builtin_test",
+        { baseUrl: mimoBaseUrl.trim() || undefined },
+      );
+      setMimoMessage({ type: res.ok ? "ok" : "err", text: res.message });
+    } catch (e) {
+      setMimoMessage({ type: "err", text: String(e) });
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div style={{ display: "grid", gap: 16 }}>
-      <div className="card">
-        <h2 className="card-title">ASR用API設定</h2>
-        <p style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 12 }}>
-          音声認識（STT）に利用するプロバイダ・モデル・APIキー・Google OAuth 接続を管理します。
-        </p>
-
-        <div style={{ display: "grid", gridTemplateColumns: "140px minmax(0, 1fr)", gap: 10, alignItems: "center", marginBottom: 10 }}>
-          <label className="form-label" htmlFor="asr-provider-select" style={{ marginBottom: 0 }}>
-            使用プロバイダ
-          </label>
-          <select
-            id="asr-provider-select"
-            className="form-input"
-            value={settings.selectedProvider}
-            disabled={busy}
-            onChange={(e) => void handleSaveSelection(e.target.value, "")}
-          >
-            <option value="">未選択</option>
-            {ASR_PROVIDERS.map((p) => (
-              <option key={p.id} value={p.id}>{p.label}</option>
-            ))}
-          </select>
-        </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "140px minmax(0, 1fr)", gap: 10, alignItems: "center" }}>
-          <label className="form-label" htmlFor="asr-model-select" style={{ marginBottom: 0 }}>
-            使用モデル
-          </label>
-          <select
-            id="asr-model-select"
-            className="form-input"
-            value={settings.selectedModel}
-            disabled={busy || !settings.selectedProvider}
-            onChange={(e) => void handleSaveSelection(settings.selectedProvider, e.target.value)}
-          >
-            <option value="">デフォルト</option>
-            {models.map((m) => (
-              <option key={m} value={m}>{m}</option>
-            ))}
-          </select>
-        </div>
-
-        {message && (
-          <p style={{ fontSize: 12, marginTop: 10, color: message.type === "ok" ? "var(--success, #15803d)" : "var(--error, #dc2626)" }}>
-            {message.text}
-          </p>
-        )}
+    <div className="asr-api-page">
+      <div className="asr-api-page-header">
+        <h2 className="asr-api-page-title">ASR用API連携</h2>
+        <p className="asr-api-page-desc">文字起こしエンジン（ASR）の認証情報を管理します。</p>
       </div>
 
-      <div className="card">
-        <h3 className="card-title">Google OAuth (Cloud Speech-to-Text)</h3>
-        <p style={{ fontSize: 12, color: "var(--text-secondary)", marginBottom: 8 }}>
-          状態: {googleAuth.state}
-          {googleAuth.accountEmail ? ` (${googleAuth.accountEmail})` : ""}
-        </p>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleGoogleAction("google_auth_login", "ログイン")}>
-            ログイン
+      <div className="asr-api-accordion-list">
+        {/* Google Cloud Speech-to-Text */}
+        <section className={`asr-api-accordion${googleExpanded ? " expanded" : ""}`}>
+          <button
+            type="button"
+            className="asr-api-accordion-header"
+            aria-expanded={googleExpanded}
+            onClick={() => setGoogleExpanded((prev) => !prev)}
+          >
+            <span className="asr-api-accordion-left">
+              {googleExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+              <span className="asr-api-provider-icon">
+                <AsrIcon />
+              </span>
+              <span className="asr-api-provider-title">
+                <strong>Google Cloud</strong> Speech-to-Text
+              </span>
+            </span>
+            <span className={`asr-api-status-pill${isGoogleConnected ? " configured" : ""}`}>
+              • {isGoogleConnected ? "設定済み" : "未設定"}
+            </span>
           </button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleGoogleAction("google_auth_switch_account", "アカウント切替")}>
-            アカウント切替
-          </button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleGoogleAction("google_auth_cancel_login", "ログインキャンセル")}>
-            キャンセル
-          </button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleGoogleAction("google_auth_logout", "ログアウト")}>
-            ログアウト
-          </button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleTest("google_stt_run_builtin_test")}>
-            接続テスト
-          </button>
-        </div>
-      </div>
 
-      <div className="card">
-        <h3 className="card-title">プロバイダ別 APIキー</h3>
-        <div style={{ display: "grid", gap: 10 }}>
-          {ASR_PROVIDERS.map((p) => {
-            const configured = !!settings.secretConfigured?.[p.id];
-            return (
-              <div key={p.id} className="settings-tile">
-                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
-                  {p.label} ({p.env})
-                  <span className={`mcp-api-key-badge${configured ? " configured" : ""}`}>
-                    {configured ? "設定済み" : "未設定"}
-                  </span>
+          {googleExpanded && (
+            <div className="asr-api-accordion-body">
+              <div className="asr-api-auth-box">
+                <div className="asr-api-auth-status">
+                  {isGoogleConnected ? (
+                    <>Googleに接続済み{googleAccount ? `（${googleAccount}）` : ""}</>
+                  ) : (
+                    <>Googleに未接続</>
+                  )}
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <input
-                    type="password"
-                    className="form-input"
-                    autoComplete="off"
-                    placeholder={configured ? "新しいキーを入力して上書き" : "APIキーを入力"}
-                    value={secretDrafts[p.id] ?? ""}
-                    onChange={(e) => setSecretDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
-                  />
-                  <button type="button" className="btn btn-primary btn-sm" disabled={busy || !(secretDrafts[p.id] ?? "").trim()} onClick={() => void handleSaveSecret(p.id)}>
-                    保存
-                  </button>
-                  {p.id === "xiaomi" && (
-                    <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void handleTest("xiaomi_mimo_asr_run_builtin_test")}>
-                      テスト
+
+                <div className="asr-api-auth-actions">
+                  {!isGoogleConnected ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={busy}
+                      onClick={() => void handleGoogleAction("google_auth_login", "ログイン")}
+                    >
+                      <LogIn size={15} aria-hidden="true" />
+                      Googleにログイン
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={busy}
+                        onClick={() => void handleGoogleAction("google_auth_switch_account", "アカウント切替")}
+                      >
+                        アカウント切替
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={busy}
+                        onClick={() => void handleGoogleAction("google_auth_logout", "ログアウト")}
+                      >
+                        ログアウト
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={busy}
+                        onClick={() => void handleGoogleRevoke()}
+                      >
+                        アクセス権を取り消す
+                      </button>
+                    </>
+                  )}
+                  {isGooglePending && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleGoogleAction("google_auth_cancel_login", "ログインキャンセル")}
+                    >
+                      キャンセル
                     </button>
                   )}
                 </div>
+
+                <p className="asr-api-note">
+                  ※ ログイン後、短い同梱音声（ja-JP）で接続確認を自動で行います（追加クリック不要）。
+                  <br />
+                  ※ アクセス権の取り消しは同じGoogle Cloud OAuthプロジェクトの他クライアントやトークンにも影響する可能性があります。
+                </p>
+                <p className="asr-api-note">
+                  Project一覧: {projects.length > 0 ? `${projects.length}件取得済み` : "未取得"}　選択Project ID:{" "}
+                  {selectedProjectId || "未接続"}
+                </p>
+                {!isGoogleConnected && (
+                  <p className="asr-api-note">
+                    「Googleにログイン」を押して Google アカウントを選択してください。
+                  </p>
+                )}
               </div>
-            );
-          })}
-        </div>
+
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="google-stt-region">
+                  リージョン <span style={{ color: "var(--error)" }}>*</span>
+                </label>
+                <select
+                  id="google-stt-region"
+                  className="form-input"
+                  value={googleRegion}
+                  disabled={busy}
+                  onChange={(e) => setGoogleRegion(e.target.value)}
+                >
+                  {GOOGLE_REGIONS.map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="google-stt-language">
+                  認識言語
+                </label>
+                <select
+                  id="google-stt-language"
+                  className="form-input"
+                  value={googleLanguage}
+                  disabled={busy}
+                  onChange={(e) => setGoogleLanguage(e.target.value)}
+                >
+                  {GOOGLE_LANGUAGES.map((l) => (
+                    <option key={l.value} value={l.value}>{l.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="google-stt-model">
+                  認識モデル
+                </label>
+                <select
+                  id="google-stt-model"
+                  className="form-input"
+                  value={googleModel}
+                  disabled={busy}
+                  onChange={(e) => void handleSaveGoogleModel(e.target.value)}
+                >
+                  {GOOGLE_MODELS.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="google-stt-advanced-toggle">
+                <button
+                  type="button"
+                  className="btn-google-stt-advanced"
+                  aria-expanded={googleAdvancedExpanded}
+                  onClick={() => {
+                    const next = !googleAdvancedExpanded;
+                    setGoogleAdvancedExpanded(next);
+                    if (next && isGoogleConnected && projects.length === 0) {
+                      void handleListProjects();
+                    }
+                  }}
+                >
+                  {googleAdvancedExpanded ? (
+                    <ChevronDown size={15} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={15} aria-hidden="true" />
+                  )}
+                  別のProjectを使う・詳細設定
+                </button>
+              </div>
+
+              {googleAdvancedExpanded && (
+                <div className="google-stt-advanced-content">
+                  <div className="asr-api-field">
+                    <label className="form-label" htmlFor="google-stt-project-select">
+                      Google Cloud プロジェクト <span style={{ color: "var(--error)" }}>*</span>
+                    </label>
+                    <div className="google-stt-project-row">
+                      <select
+                        id="google-stt-project-select"
+                        className="form-input google-stt-project-select"
+                        value={projectDraft}
+                        disabled={busy || projects.length === 0}
+                        onChange={(e) => void handleConfirmProject(e.target.value)}
+                      >
+                        {projects.length === 0 ? (
+                          <option value="">詳細設定を開くと取得します</option>
+                        ) : (
+                          <>
+                            <option value="">プロジェクトを選択</option>
+                            {projects.map((p) => (
+                              <option key={p.projectId} value={p.projectId}>
+                                {p.name ? `${p.name} (${p.projectId})` : p.projectId}
+                              </option>
+                            ))}
+                          </>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={busy}
+                        onClick={() => void handleListProjects()}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" />
+                        再取得
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="asr-api-field">
+                    <label className="form-label" htmlFor="google-stt-recognizer-id">
+                      Recognizer ID
+                    </label>
+                    <input
+                      id="google-stt-recognizer-id"
+                      type="text"
+                      className="form-input"
+                      value="_"
+                      readOnly
+                    />
+                    <p className="asr-api-note">
+                      現在のバックエンドは既定値 &quot;_&quot; 固定です。
+                    </p>
+                  </div>
+
+                  <div className="asr-api-field">
+                    <span className="form-label">詳細な確認</span>
+                    <p className="google-stt-test-description">
+                      同梱された短い日本語音声（ja-JP）で手動接続テストを行います
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-google-stt-builtin-test"
+                      disabled={busy}
+                      onClick={() => void handleGoogleTest()}
+                    >
+                      <Mic size={16} aria-hidden="true" />
+                      準備して接続テスト
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-google-stt-select-file"
+                      disabled={busy}
+                      onClick={() => void handleSelectAudioFileTest()}
+                    >
+                      <FolderOpen size={16} aria-hidden="true" />
+                      別の音声ファイルで試す
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="asr-api-result-bar">
+                {googleMessage && (
+                  <span className={googleMessage.type === "ok" ? "mcp-api-ok" : "mcp-api-error"}>
+                    {googleMessage.text}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Xiaomi MiMo Speech Recognition */}
+        <section className={`asr-api-accordion${mimoExpanded ? " expanded" : ""}`}>
+          <button
+            type="button"
+            className="asr-api-accordion-header"
+            aria-expanded={mimoExpanded}
+            onClick={() => setMimoExpanded((prev) => !prev)}
+          >
+            <span className="asr-api-accordion-left">
+              {mimoExpanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+              <span className="asr-api-provider-icon">
+                <AsrIcon />
+              </span>
+              <span className="asr-api-provider-title">
+                <strong>Xiaomi MiMo</strong> Speech Recognition
+              </span>
+            </span>
+            <span className={`asr-api-status-pill${isMimoConfigured ? " configured" : ""}`}>
+              • {isMimoConfigured ? "設定済み" : "未設定"}
+            </span>
+          </button>
+
+          {mimoExpanded && (
+            <div className="asr-api-accordion-body">
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="mimo-api-key">
+                  環境変数 / APIキー
+                </label>
+                <div className="asr-api-key-row">
+                  <input
+                    type="text"
+                    className="form-input asr-api-env-name"
+                    value="XIAOMI_API_KEY"
+                    readOnly
+                  />
+                  <div className="asr-api-secret-wrap">
+                    <input
+                      id="mimo-api-key"
+                      type={showMimoKey ? "text" : "password"}
+                      className="form-input"
+                      autoComplete="off"
+                      placeholder="APIキーを入力"
+                      value={mimoKeyDraft}
+                      disabled={busy}
+                      onChange={(e) => setMimoKeyDraft(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="asr-api-eye-btn"
+                      aria-label={showMimoKey ? "APIキーを隠す" : "APIキーを表示"}
+                      onClick={() => setShowMimoKey((prev) => !prev)}
+                    >
+                      {showMimoKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy || !mimoKeyDraft.trim()}
+                    onClick={() => void handleSaveMimoSecret()}
+                  >
+                    環境変数に保存
+                  </button>
+                </div>
+              </div>
+
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="mimo-base-url">
+                  Base URL
+                </label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    id="mimo-base-url"
+                    type="text"
+                    className="form-input"
+                    style={{ flex: 1 }}
+                    value={mimoBaseUrl}
+                    disabled={busy}
+                    onChange={(e) => setMimoBaseUrl(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      setMimoBaseUrl(DEFAULT_MIMO_BASE_URL);
+                      void handleSaveMimoConfig({ baseUrl: DEFAULT_MIMO_BASE_URL });
+                    }}
+                  >
+                    既定値に戻す
+                  </button>
+                </div>
+              </div>
+
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="mimo-language">
+                  認識言語
+                </label>
+                <select
+                  id="mimo-language"
+                  className="form-input"
+                  value={mimoLanguage}
+                  disabled={busy}
+                  onChange={(e) => setMimoLanguage(e.target.value)}
+                >
+                  {MIMO_LANGUAGES.map((l) => (
+                    <option key={l.value} value={l.value}>{l.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="asr-api-field">
+                <label className="form-label" htmlFor="mimo-model">
+                  認識モデル
+                </label>
+                <select
+                  id="mimo-model"
+                  className="form-input"
+                  value={mimoModel}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setMimoModel(e.target.value);
+                    void handleSaveMimoConfig({ model: e.target.value });
+                  }}
+                >
+                  {MIMO_MODELS.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </div>
+
+              <details className="asr-api-advanced">
+                <summary>詳細設定</summary>
+                <div className="asr-api-advanced-body">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleSaveMimoConfig()}
+                  >
+                    Base URL・モデル設定を保存
+                  </button>
+                </div>
+              </details>
+
+              <div className="asr-api-mimo-test-box">
+                <p className="asr-api-note" style={{ marginBottom: 10 }}>
+                  同梱された短い英語音声 (en) で確認します
+                </p>
+                <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy}
+                    onClick={() => void handleMimoTest()}
+                  >
+                    <Mic size={16} aria-hidden="true" />
+                    接続・認識テスト
+                  </button>
+                  {mimoMessage && (
+                    <span className={mimoMessage.type === "ok" ? "mcp-api-ok" : "mcp-api-error"}>
+                      {mimoMessage.text}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

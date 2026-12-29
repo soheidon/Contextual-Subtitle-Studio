@@ -103,19 +103,43 @@ pub fn classify_docker_winget_exit_code(exit_code: Option<i32>, timed_out: bool)
     }
 }
 
-fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str)> {
+fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
-        ("reazonspeech", "ReazonSpeech", "reazon-research/reazonspeech-espnet-v2"),
-        ("kotoba-whisper", "Kotoba Whisper v2.2", "kotoba-tech/kotoba-whisper-v2.2"),
-        ("qwen3-asr", "Qwen3-ASR", "Qwen/Qwen3-ASR"),
+        (
+            "reazonspeech",
+            "ReazonSpeech",
+            "reazon-research/reazonspeech-espnet-v2",
+            "2.1.0",
+        ),
+        (
+            "kotoba-whisper",
+            "Kotoba Whisper v2.2",
+            "kotoba-tech/kotoba-whisper-v2.2",
+            "1.1.0",
+        ),
+        (
+            "qwen3-asr",
+            "Qwen3 ASR",
+            "Qwen/Qwen3-ASR-1.7B",
+            "1.1.0",
+        ),
     ]
 }
 
-fn engine_image_name(engine: &str) -> Result<String, String> {
-    if !default_engine_defs().iter().any(|(e, _, _)| *e == engine) {
+pub fn resolve_asr_image_name(engine: &str, variant: &str) -> Result<String, String> {
+    if !default_engine_defs().iter().any(|(e, _, _, _)| *e == engine) {
         return Err(format!("未知のASRエンジンです: {engine}"));
     }
-    Ok(format!("ghcr.io/asr-composer/{engine}:latest"))
+    let tag = match variant {
+        "cpu" => "cpu",
+        _ => "cu126",
+    };
+    Ok(format!("asr-composer-{engine}:{tag}"))
+}
+
+#[cfg(test)]
+fn engine_image_name(engine: &str) -> Result<String, String> {
+    resolve_asr_image_name(engine, "cu126")
 }
 
 pub fn build_docker_pull_args(image: &str) -> Vec<String> {
@@ -568,15 +592,30 @@ pub fn hf_token_delete() -> Result<HfTokenStatus, String> {
 }
 
 #[tauri::command]
-pub async fn local_asr_get_status() -> Result<Vec<LocalAsrEngineStatus>, String> {
+pub async fn local_asr_get_status(
+    app: tauri::AppHandle,
+) -> Result<Vec<LocalAsrEngineStatus>, String> {
+    let mode = read_compute_mode(&app);
     let docker = check_docker_status_internal().await;
-    let mut results = build_engine_statuses(&docker);
+    let preferred_variant = if mode == "cpu" { "cpu" } else { "cu126" };
+    let mut results = build_engine_statuses(&docker, preferred_variant);
     if docker.cli_found && docker.daemon_running {
         for status in &mut results {
             if let Some(id) = inspect_docker_image_id(&status.image_name).await {
                 status.installed = true;
                 status.image_id = Some(id);
                 status.state = "ready".to_string();
+                status.environment_version = status.expected_environment_version.clone();
+            } else if mode == "auto" {
+                if let Ok(cpu_image) = resolve_asr_image_name(&status.engine, "cpu") {
+                    if let Some(id) = inspect_docker_image_id(&cpu_image).await {
+                        status.installed = true;
+                        status.image_name = cpu_image;
+                        status.image_id = Some(id);
+                        status.state = "ready".to_string();
+                        status.environment_version = status.expected_environment_version.clone();
+                    }
+                }
             }
         }
     }
@@ -584,21 +623,28 @@ pub async fn local_asr_get_status() -> Result<Vec<LocalAsrEngineStatus>, String>
 }
 
 #[tauri::command]
-pub async fn local_asr_get_status_fast() -> Result<Vec<LocalAsrEngineStatus>, String> {
+pub async fn local_asr_get_status_fast(
+    app: tauri::AppHandle,
+) -> Result<Vec<LocalAsrEngineStatus>, String> {
+    let mode = read_compute_mode(&app);
     let docker = check_docker_status_internal().await;
-    Ok(build_engine_statuses(&docker))
+    let preferred_variant = if mode == "cpu" { "cpu" } else { "cu126" };
+    Ok(build_engine_statuses(&docker, preferred_variant))
 }
 
 #[tauri::command]
-pub async fn local_asr_get_engine_status(engine: String) -> Result<LocalAsrEngineStatus, String> {
-    let statuses = local_asr_get_status().await?;
+pub async fn local_asr_get_engine_status(
+    app: tauri::AppHandle,
+    engine: String,
+) -> Result<LocalAsrEngineStatus, String> {
+    let statuses = local_asr_get_status(app).await?;
     statuses
         .into_iter()
         .find(|s| s.engine == engine)
         .ok_or_else(|| format!("未知のASRエンジンです: {engine}"))
 }
 
-fn build_engine_statuses(docker: &DockerStatus) -> Vec<LocalAsrEngineStatus> {
+fn build_engine_statuses(docker: &DockerStatus, variant: &str) -> Vec<LocalAsrEngineStatus> {
     let state = if !docker.cli_found {
         "cli_missing"
     } else if !docker.daemon_running {
@@ -608,15 +654,16 @@ fn build_engine_statuses(docker: &DockerStatus) -> Vec<LocalAsrEngineStatus> {
     };
     default_engine_defs()
         .into_iter()
-        .map(|(engine, display_name, model_name)| LocalAsrEngineStatus {
+        .map(|(engine, display_name, model_name, env_ver)| LocalAsrEngineStatus {
             engine: engine.to_string(),
             display_name: display_name.to_string(),
             installed: false,
             needs_update: false,
-            image_name: format!("ghcr.io/asr-composer/{engine}:latest"),
+            image_name: resolve_asr_image_name(engine, variant)
+                .unwrap_or_else(|_| format!("asr-composer-{engine}:cu126")),
             image_id: None,
             environment_version: None,
-            expected_environment_version: Some("2.1.0".to_string()),
+            expected_environment_version: Some(env_ver.to_string()),
             model_name: Some(model_name.to_string()),
             docker_available: docker.cli_found,
             docker_running: docker.daemon_running,
@@ -650,9 +697,14 @@ pub fn local_asr_set_compute_mode(app: tauri::AppHandle, mode: String) -> Result
 }
 
 #[tauri::command]
-pub async fn local_asr_install(engine: String) -> Result<LocalAsrEngineStatus, String> {
+pub async fn local_asr_install(
+    app: tauri::AppHandle,
+    engine: String,
+) -> Result<LocalAsrEngineStatus, String> {
     let _guard = crate::local_asr_operation_lock().lock().await;
-    let image = engine_image_name(&engine)?;
+    let mode = read_compute_mode(&app);
+    let variant = if mode == "cpu" { "cpu" } else { "cu126" };
+    let image = resolve_asr_image_name(&engine, variant)?;
     let docker = check_docker_status_internal().await;
     if !docker.cli_found {
         return Err("Docker CLI が見つかりません。".to_string());
@@ -662,13 +714,15 @@ pub async fn local_asr_install(engine: String) -> Result<LocalAsrEngineStatus, S
     }
     let args = build_docker_pull_args(&image);
     run_docker_command(&args).await?;
-    local_asr_get_engine_status(engine).await
+    local_asr_get_engine_status(app, engine).await
 }
 
 #[tauri::command]
-pub async fn local_asr_uninstall(engine: String) -> Result<LocalAsrEngineStatus, String> {
+pub async fn local_asr_uninstall(
+    app: tauri::AppHandle,
+    engine: String,
+) -> Result<LocalAsrEngineStatus, String> {
     let _guard = crate::local_asr_operation_lock().lock().await;
-    let image = engine_image_name(&engine)?;
     let docker = check_docker_status_internal().await;
     if !docker.cli_found {
         return Err("Docker CLI が見つかりません。".to_string());
@@ -676,9 +730,40 @@ pub async fn local_asr_uninstall(engine: String) -> Result<LocalAsrEngineStatus,
     if !docker.daemon_running {
         return Err("Docker Desktop が起動していません。".to_string());
     }
+    let status = local_asr_get_engine_status(app.clone(), engine.clone()).await?;
+    let image = if status.installed {
+        status.image_name
+    } else {
+        let mode = read_compute_mode(&app);
+        let variant = if mode == "cpu" { "cpu" } else { "cu126" };
+        resolve_asr_image_name(&engine, variant)?
+    };
     let args = build_docker_rmi_args(&image);
     run_docker_command(&args).await?;
-    local_asr_get_engine_status(engine).await
+    local_asr_get_engine_status(app, engine).await
+}
+
+/// Ported from ASR-Composer `validate_num_speakers`.
+pub fn validate_num_speakers(num: &str) -> Result<(), String> {
+    let trimmed = num.trim();
+    if trimmed == "auto" || trimmed.is_empty() {
+        return Ok(());
+    }
+    let n: u32 = trimmed
+        .parse()
+        .map_err(|_| format!("話者数が不正です: {trimmed}"))?;
+    if n == 0 || n > 8 {
+        return Err(format!("話者数は1〜8です: {n}"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DockerTranscribeOptions {
+    pub language: Option<String>,
+    pub enable_diarization: Option<bool>,
+    pub num_speakers: Option<String>,
+    pub output_formats: Option<Vec<String>>,
 }
 
 pub fn build_docker_transcribe_args(
@@ -686,6 +771,22 @@ pub fn build_docker_transcribe_args(
     audio_path: &Path,
     output_dir: &Path,
     hf_token_present: bool,
+) -> Result<Vec<String>, String> {
+    build_docker_transcribe_args_with_options(
+        image,
+        audio_path,
+        output_dir,
+        hf_token_present,
+        &DockerTranscribeOptions::default(),
+    )
+}
+
+pub fn build_docker_transcribe_args_with_options(
+    image: &str,
+    audio_path: &Path,
+    output_dir: &Path,
+    hf_token_present: bool,
+    options: &DockerTranscribeOptions,
 ) -> Result<Vec<String>, String> {
     let parent = audio_path
         .parent()
@@ -706,6 +807,35 @@ pub fn build_docker_transcribe_args(
         args.push("-e".to_string());
         args.push(HF_TOKEN_ENV_VAR.to_string());
     }
+    if let Some(diarize) = options.enable_diarization {
+        args.push("-e".to_string());
+        args.push(format!("ENABLE_DIARIZATION={}", if diarize { "1" } else { "0" }));
+        if diarize {
+            if let Some(num) = options.num_speakers.as_deref().map(str::trim) {
+                validate_num_speakers(num)?;
+                if !num.is_empty() && num != "auto" {
+                    args.push("-e".to_string());
+                    args.push(format!("NUM_SPEAKERS={num}"));
+                }
+            }
+        }
+    }
+    if let Some(lang) = options.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-e".to_string());
+        args.push(format!("ASR_LANGUAGE={lang}"));
+    }
+    if let Some(formats) = options.output_formats.as_ref().filter(|v| !v.is_empty()) {
+        let joined = formats
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            args.push("-e".to_string());
+            args.push(format!("OUTPUT_FORMATS={joined}"));
+        }
+    }
     args.push(image.to_string());
     args.push("--input".to_string());
     args.push(format!("/input/{file_name}"));
@@ -720,11 +850,15 @@ pub async fn local_asr_transcribe(
     engine: String,
     audio_path: String,
     prompt: Option<String>,
+    language: Option<String>,
+    enable_diarization: Option<bool>,
+    num_speakers: Option<String>,
+    output_formats: Option<Vec<String>>,
 ) -> Result<LocalAsrTranscribeResult, String> {
     TRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
-    let image = engine_image_name(&engine)?;
-    let status = local_asr_get_engine_status(engine.clone()).await?;
+    let status = local_asr_get_engine_status(app.clone(), engine.clone()).await?;
     crate::validate_engine_status_for_transcribe(&status)?;
+    let image = status.image_name.clone();
 
     let audio = Path::new(audio_path.trim());
     if !audio.exists() {
@@ -746,8 +880,20 @@ pub async fn local_asr_transcribe(
         });
     }
 
+    let options = DockerTranscribeOptions {
+        language,
+        enable_diarization,
+        num_speakers,
+        output_formats,
+    };
     let hf_token = resolve_hf_token();
-    let mut args = build_docker_transcribe_args(&image, audio, &output_dir, hf_token.is_some())?;
+    let mut args = build_docker_transcribe_args_with_options(
+        &image,
+        audio,
+        &output_dir,
+        hf_token.is_some(),
+        &options,
+    )?;
     if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--prompt".to_string());
         args.push(p.to_string());
@@ -817,7 +963,11 @@ mod tests {
     #[test]
     fn test_docker_command_builders_and_validation() {
         let image = engine_image_name("reazonspeech").unwrap();
-        assert_eq!(image, "ghcr.io/asr-composer/reazonspeech:latest");
+        assert_eq!(image, "asr-composer-reazonspeech:cu126");
+        assert_eq!(
+            resolve_asr_image_name("qwen3-asr", "cpu").unwrap(),
+            "asr-composer-qwen3-asr:cpu"
+        );
         assert!(engine_image_name("unknown-engine").is_err());
 
         assert_eq!(build_docker_pull_args(&image), vec!["pull", image.as_str()]);
@@ -838,5 +988,36 @@ mod tests {
         assert!(args.contains(&"--input".to_string()));
         assert!(args.contains(&"/input/sample.wav".to_string()));
         assert!(!args.join(" ").contains("hf_secret"));
+    }
+
+    #[test]
+    fn test_validate_num_speakers_and_diarization_env() {
+        assert!(validate_num_speakers("auto").is_ok());
+        assert!(validate_num_speakers("").is_ok());
+        assert!(validate_num_speakers("1").is_ok());
+        assert!(validate_num_speakers("8").is_ok());
+        assert!(validate_num_speakers("0").is_err());
+        assert!(validate_num_speakers("9").is_err());
+        assert!(validate_num_speakers("abc").is_err());
+
+        let args = build_docker_transcribe_args_with_options(
+            "ghcr.io/example/asr:latest",
+            Path::new("C:/audio/ep01.wav"),
+            Path::new("C:/out"),
+            true,
+            &DockerTranscribeOptions {
+                language: Some("ja".to_string()),
+                enable_diarization: Some(true),
+                num_speakers: Some("3".to_string()),
+                output_formats: Some(vec!["txt".to_string(), "srt".to_string()]),
+            },
+        )
+        .unwrap();
+        let img_idx = args.iter().position(|a| a == "ghcr.io/example/asr:latest").unwrap();
+        assert!(args[..img_idx].contains(&"ENABLE_DIARIZATION=1".to_string()));
+        assert!(args[..img_idx].contains(&"NUM_SPEAKERS=3".to_string()));
+        assert!(args[..img_idx].contains(&"ASR_LANGUAGE=ja".to_string()));
+        assert!(args[..img_idx].contains(&"OUTPUT_FORMATS=txt,srt".to_string()));
+        assert!(args[..img_idx].contains(&"HF_TOKEN".to_string()));
     }
 }

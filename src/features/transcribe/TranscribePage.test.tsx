@@ -1,8 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { MemoryRouter } from "react-router-dom";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { TranscribePage, buildSrtContent } from "./TranscribePage";
+import { TranscribePage, buildSrtContent, normalizeLocalLanguageCode } from "./TranscribePage";
+import { InputFileCard } from "./InputFileCard";
+import { OutputSettingsCard } from "./OutputSettingsCard";
+import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -19,17 +23,25 @@ vi.mock("../../stores/useAppLogStore", () => ({
     selector({ addLog: mockAddLog }),
 }));
 
-describe("TranscribePage", () => {
+describe("InputFileCard & TranscribePage", () => {
   beforeEach(() => {
     cleanup();
     vi.clearAllMocks();
+    useTranscribeInputStore.getState().reset();
   });
 
-  it("selects audio, runs single transcription, and saves TXT", async () => {
-    vi.mocked(open).mockResolvedValue("C:/audio/ep01.wav");
+  it("selects audio in InputFileCard and shares it with TranscribePage", async () => {
+    vi.mocked(open)
+      .mockResolvedValueOnce("C:/audio/ep01.wav")
+      .mockResolvedValueOnce("C:/ctx/glossary.csv")
+      .mockResolvedValueOnce("C:/ctx/background.txt");
     vi.mocked(save).mockResolvedValue("C:/out/ep01.txt");
-    vi.mocked(invoke).mockImplementation(async (cmd) => {
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
       if (cmd === "get_audio_duration_secs") return 125;
+      if (cmd === "read_context_text_file") {
+        const p = (args as { path: string }).path;
+        return p.endsWith("glossary.csv") ? "固有名詞A,固有名詞B" : "ドラマ背景説明";
+      }
       if (cmd === "local_asr_transcribe") {
         return { ok: true, message: "文字起こし結果テスト", transcriptPath: null };
       }
@@ -37,23 +49,75 @@ describe("TranscribePage", () => {
       return null;
     });
 
-    render(<TranscribePage />);
-
-    fireEvent.click(screen.getByRole("button", { name: "参照" }));
+    const inputCard = render(
+      <>
+        <InputFileCard />
+        <OutputSettingsCard />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "ファイルを選択" }));
     await waitFor(() =>
       expect(screen.getByDisplayValue("C:/audio/ep01.wav")).toBeInTheDocument(),
     );
     expect(await screen.findByText("長さ: 2:05")).toBeInTheDocument();
+    expect(screen.getByText("出力設定")).toBeInTheDocument();
+    inputCard.unmount();
 
-    fireEvent.change(screen.getByLabelText("補助プロンプト (任意)"), {
-      target: { value: "固有名詞A, 固有名詞B" },
-    });
+    render(
+      <MemoryRouter>
+        <TranscribePage />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText("ASR Composer")).not.toBeInTheDocument();
+    expect(screen.queryByText("選択中の入力ファイル")).not.toBeInTheDocument();
+    expect(screen.queryByText("出力設定")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("補助プロンプト")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("モデル (任意)")).not.toBeInTheDocument();
+    expect(screen.queryByText("実行ログ")).not.toBeInTheDocument();
+
+    const languageSelect = screen.getByLabelText("音声の言語") as HTMLSelectElement;
+    expect(languageSelect.value).toBe("zh-CN");
+    expect(
+      Array.from(languageSelect.options).map((o) => ({ value: o.value, label: o.textContent })),
+    ).toEqual([
+      { value: "zh-CN", label: "中国語標準語" },
+      { value: "yue-Hant-HK", label: "広東語" },
+      { value: "ko-KR", label: "韓国語" },
+    ]);
+    expect(normalizeLocalLanguageCode("zh-CN")).toBe("zh");
+    expect(normalizeLocalLanguageCode("yue-Hant-HK")).toBe("yue");
+    expect(normalizeLocalLanguageCode("ko-KR")).toBe("ko");
+    expect(screen.queryByLabelText("話者分離")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("話者数")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "控えめ" }));
+    expect(screen.getByRole("radio", { name: "控えめ" })).toHaveAttribute("aria-checked", "true");
+
+    const infoBtn = screen.getByRole("button", { name: "修正幅の説明" });
+    expect(infoBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(infoBtn);
+    expect(infoBtn).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("修正幅の補正方針")).toBeInTheDocument();
+    fireEvent.keyDown(infoBtn, { key: "Escape" });
+    expect(infoBtn).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(screen.getByRole("button", { name: "辞書ファイルを選択" }));
+    await waitFor(() => expect(screen.getByDisplayValue("C:/ctx/glossary.csv")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "背景情報ファイルを選択" }));
+    await waitFor(() => expect(screen.getByDisplayValue("C:/ctx/background.txt")).toBeInTheDocument());
+
     fireEvent.click(screen.getByRole("button", { name: "文字起こしを開始" }));
     expect(await screen.findByDisplayValue("文字起こし結果テスト")).toBeInTheDocument();
+    expect(invoke).toHaveBeenCalledWith("read_context_text_file", { path: "C:/ctx/glossary.csv" });
+    expect(invoke).toHaveBeenCalledWith("read_context_text_file", { path: "C:/ctx/background.txt" });
     expect(invoke).toHaveBeenCalledWith("local_asr_transcribe", {
       engine: "reazonspeech",
       audioPath: "C:/audio/ep01.wav",
-      prompt: "固有名詞A, 固有名詞B",
+      prompt: "[辞書]\n固有名詞A,固有名詞B\n\n[背景情報]\nドラマ背景説明",
+      language: "zh",
+      enableDiarization: false,
+      numSpeakers: "auto",
+      outputFormats: ["txt"],
     });
 
     fireEvent.click(screen.getByRole("button", { name: "TXT 保存" }));
@@ -81,10 +145,19 @@ describe("TranscribePage", () => {
     expect(fromDuration).toBe("1\n00:00:00,000 --> 00:02:05,000\n全文\n");
   });
 
-  it("switches to dual ASR mode and displays engine 2 selector", () => {
-    render(<TranscribePage />);
-    expect(screen.queryByLabelText("エンジン 2")).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("実行モード"), { target: { value: "dual" } });
-    expect(screen.getByLabelText("エンジン 2")).toBeInTheDocument();
+  it("switches to dual ASR mode, shows timestamp anchor, and filters engines by source type", () => {
+    render(
+      <MemoryRouter>
+        <TranscribePage />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByLabelText("ASRエンジン 2")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("タイムスタンプ基準")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("実行方式"), { target: { value: "dual" } });
+    expect(screen.getByLabelText("ASRエンジン 2")).toBeInTheDocument();
+    expect(screen.getByLabelText("タイムスタンプ基準")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("ASRエンジン1の実行先"), { target: { value: "api" } });
+    expect((screen.getByLabelText("ASRエンジン 1") as HTMLSelectElement).value).toBe("google-stt");
   });
 });
