@@ -1,0 +1,6 @@
+export * from "./types";
+export * from "./transcript";
+export * from "./diff";
+export * from "./client";
+export { CanonicalEditorView } from "./CanonicalEditorView";
+export type { CanonicalEditorViewProps, CompareSegmentRow } from "./CanonicalEditorView";
