@@ -1,9 +1,10 @@
 use crate::pipeline::{
-    build_asr_chunks, build_diarization_artifact, build_phase_output_names,
-    evaluate_diarization_and_splitting, parse_rttm, render_ass, render_srt,
-    split_into_subtitle_cues, AlignmentResult, AsrChunk, AudioSegment, ChunkingParams,
-    DiarizationArtifact, DiarizationBackend, DiarizationEvalReport, LanguageProfile,
-    OverlapRegion, PhaseOutputNames, SpeakerActivity, SubtitleCue, SubtitleSplitResult,
+    build_asr_chunks, build_diarization_artifact, build_phase_output_names, drama_engine_defs,
+    evaluate_diarization_and_splitting, parse_rttm, probe_phase1_prerequisites, render_ass,
+    render_srt, split_into_subtitle_cues, AlignmentResult, AsrChunk, AudioSegment, ChunkingParams,
+    DiarizationArtifact, DiarizationBackend, DiarizationEvalReport, DramaAsrEngineDef,
+    LanguageProfile, OverlapRegion, Phase1PrerequisitesReport, PhaseOutputNames, SpeakerActivity,
+    SubtitleCue, SubtitleSplitResult,
 };
 use crate::pipeline::types::default_language_profiles;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,16 @@ use std::path::PathBuf;
 #[tauri::command]
 pub fn pipeline_get_language_profiles() -> Vec<LanguageProfile> {
     default_language_profiles()
+}
+
+#[tauri::command]
+pub fn pipeline_get_drama_engines() -> Vec<DramaAsrEngineDef> {
+    drama_engine_defs()
+}
+
+#[tauri::command]
+pub fn pipeline_check_prerequisites() -> Phase1PrerequisitesReport {
+    probe_phase1_prerequisites()
 }
 
 #[tauri::command]

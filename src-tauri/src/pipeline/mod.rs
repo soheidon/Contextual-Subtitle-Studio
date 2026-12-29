@@ -10,6 +10,7 @@
 
 pub mod chunking;
 pub mod diarization;
+pub mod engines;
 pub mod media;
 pub mod metrics;
 pub mod runner;
@@ -23,6 +24,10 @@ pub use chunking::{
 pub use diarization::{
     build_diarization_artifact, derive_audio_segments_from_activities, parse_rttm,
     DiarizationArtifact,
+};
+pub use engines::{
+    drama_engine_defs, probe_phase1_prerequisites, resolve_drama_image_name, DramaAsrEngineDef,
+    Phase1PrerequisitesReport, ToolAvailability,
 };
 pub use media::{
     build_ffmpeg_extract_wav_args, build_nemo_diarize_args, create_job_work_dir, extract_pcm_wav,

@@ -362,6 +362,8 @@ pub fn run() {
             commands::transcribe::export_transcript_bundle,
             commands::transcribe::read_context_text_file,
             commands::pipeline::pipeline_get_language_profiles,
+            commands::pipeline::pipeline_get_drama_engines,
+            commands::pipeline::pipeline_check_prerequisites,
             commands::pipeline::pipeline_get_default_chunking_params,
             commands::pipeline::pipeline_parse_rttm,
             commands::pipeline::pipeline_build_asr_chunks,

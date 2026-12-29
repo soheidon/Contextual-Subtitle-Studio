@@ -7,9 +7,11 @@ import type {
   DiarizationArtifact,
   DiarizationBackend,
   DiarizationEvalReport,
+  DramaAsrEngineDef,
   ExportedSubtitlesResult,
   LanguageProfile,
   OverlapRegion,
+  Phase1PrerequisitesReport,
   SpeakerActivity,
   SubtitleCue,
   SubtitleSplitResult,
@@ -17,6 +19,14 @@ import type {
 
 export function pipelineGetLanguageProfiles(): Promise<LanguageProfile[]> {
   return invoke<LanguageProfile[]>("pipeline_get_language_profiles");
+}
+
+export function pipelineGetDramaEngines(): Promise<DramaAsrEngineDef[]> {
+  return invoke<DramaAsrEngineDef[]>("pipeline_get_drama_engines");
+}
+
+export function pipelineCheckPrerequisites(): Promise<Phase1PrerequisitesReport> {
+  return invoke<Phase1PrerequisitesReport>("pipeline_check_prerequisites");
 }
 
 export function pipelineGetDefaultChunkingParams(): Promise<ChunkingParams> {

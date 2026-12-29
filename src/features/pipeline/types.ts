@@ -136,3 +136,27 @@ export interface DiarizationEvalReport {
   underSplitRate: number | null;
   derApprox: number | null;
 }
+
+export interface DramaAsrEngineDef {
+  engineId: string;
+  displayName: string;
+  modelRepo: string;
+  phase: PipelinePhase;
+  languages: string[];
+  supportsWordTimestamps: boolean;
+  supportsConfidence: boolean;
+  licenseNote: string;
+}
+
+export interface ToolAvailability {
+  name: string;
+  found: boolean;
+  path: string | null;
+}
+
+export interface Phase1PrerequisitesReport {
+  ffmpeg: ToolAvailability;
+  ffprobe: ToolAvailability;
+  nemoSpeech: ToolAvailability;
+  docker: ToolAvailability;
+}
