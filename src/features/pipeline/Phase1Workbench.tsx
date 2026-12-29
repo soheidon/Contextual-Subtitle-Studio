@@ -41,11 +41,11 @@ export function Phase1Workbench() {
     setError(null);
     try {
       const [p, e] = await Promise.all([
-        pipelineCheckPrerequisites(),
-        pipelineGetDramaEngines(),
+        pipelineCheckPrerequisites().catch(() => null),
+        pipelineGetDramaEngines().catch(() => []),
       ]);
-      setPrereq(p);
-      setEngines(e);
+      setPrereq(p && typeof p === "object" && "ffmpeg" in p ? p : null);
+      setEngines(Array.isArray(e) ? e : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

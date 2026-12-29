@@ -13,6 +13,7 @@ import {
 } from "../../stores/useTranscribeInputStore";
 import {
   CanonicalEditorView,
+  Phase1Workbench,
   type CompareSegmentRow,
   type TranscriptDocument as CanonicalTranscriptDocument,
 } from "../pipeline";
@@ -830,6 +831,8 @@ export function TranscribePage() {
             </div>
           </section>
         )}
+
+        <Phase1Workbench />
     </div>
   );
 }
