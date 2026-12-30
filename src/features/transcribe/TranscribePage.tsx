@@ -217,7 +217,9 @@ export function TranscribePage() {
     const deprecated = new Set(["cohere-transcribe2-nano", "sensevoice"]);
     const fallbackFor = (lang: string, slot: 1 | 2) => {
       if (slot === 1) return "qwen3-asr";
-      return lang === "yue-Hant-HK" ? "glm-asr-nano" : "cohere-transcribe2";
+      if (lang === "yue-Hant-HK") return "glm-asr-nano";
+      if (lang === "ko-KR") return "cohere-transcribe2";
+      return "firered-asr2-aed";
     };
     if (deprecated.has(engine1)) {
       const next = fallbackFor(language, 1);
