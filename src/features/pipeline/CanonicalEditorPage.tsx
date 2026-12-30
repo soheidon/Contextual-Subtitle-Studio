@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Copy, ArrowLeft, Subtitles, FolderOpen, Save, Clock } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -550,52 +550,60 @@ export function CanonicalEditorPage() {
   const reviewCount = canonicalDoc.segments.filter((s) => compareRows[s.id]?.needsReview).length;
   const totalCount = canonicalDoc.segments.length;
 
+  const autoPipelineRunningRef = useRef(false);
+
   useEffect(() => {
     if (!autoCorrectPending || !hasContent || batchCorrecting || aligning || scenes.length === 0) return;
+    if (autoPipelineRunningRef.current) return;
+    autoPipelineRunningRef.current = true;
     setAutoCorrectPending(false);
 
     const runAutoPipeline = async () => {
-      let targetScenes = scenes;
-      if (audioPath && alignedSegments.length === 0) {
-        setAligning(true);
-        setNotice({ type: "ok", text: "話者分離＋実測時刻合わせ（Forced Aligner）を実行中..." });
-        try {
-          const res = await pipelineAlignAndDiarize({
-            audioPath,
-            text: canonicalDoc.segments.map((s) => s.text).join(""),
-            language: lastLanguage || "zh-CN",
-          });
-          setAlignedSegments(res.segments);
-          const freshSegs: TranscriptSegment[] = res.segments.map((a, idx) => ({
-            id: a.id,
-            start: a.startMs / 1000,
-            end: Math.max(a.startMs / 1000 + 0.2, a.endMs / 1000),
-            speaker: a.speakerId,
-            originalSpeaker: a.speakerId,
-            text: a.text,
-            originalText: a.text,
-            sourceEngine: engine1,
-            sourceSegmentId: String(idx + 1),
-            sourceRunId: null,
-            status: "raw",
-          }));
-          if (freshSegs.length > 0) {
-            targetScenes = groupSegmentsIntoScenes(freshSegs);
+      try {
+        let targetScenes = scenes;
+        if (audioPath && alignedSegments.length === 0) {
+          setAligning(true);
+          setNotice({ type: "ok", text: "話者分離＋実測時刻合わせ（Forced Aligner）を実行中..." });
+          try {
+            const res = await pipelineAlignAndDiarize({
+              audioPath,
+              text: canonicalDoc.segments.map((s) => s.text).join(""),
+              language: lastLanguage || "zh-CN",
+            });
+            setAlignedSegments(res.segments);
+            const freshSegs: TranscriptSegment[] = res.segments.map((a, idx) => ({
+              id: a.id,
+              start: a.startMs / 1000,
+              end: Math.max(a.startMs / 1000 + 0.2, a.endMs / 1000),
+              speaker: a.speakerId,
+              originalSpeaker: a.speakerId,
+              text: a.text,
+              originalText: a.text,
+              sourceEngine: engine1,
+              sourceSegmentId: String(idx + 1),
+              sourceRunId: null,
+              status: "raw",
+            }));
+            if (freshSegs.length > 0) {
+              targetScenes = groupSegmentsIntoScenes(freshSegs);
+            }
+            setNotice({
+              type: "ok",
+              text: `実測時刻を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。続いて自動LLM補正を開始します...`,
+            });
+          } catch (e) {
+            setNotice({
+              type: "err",
+              text: `自動時刻合わせに失敗したため、暫定時刻で補正を続行します: ${String(e)}`,
+            });
+          } finally {
+            setAligning(false);
           }
-          setNotice({
-            type: "ok",
-            text: `実測時刻を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。続いて自動LLM補正を開始します...`,
-          });
-        } catch (e) {
-          setNotice({
-            type: "err",
-            text: `自動時刻合わせに失敗したため、暫定時刻で補正を続行します: ${String(e)}`,
-          });
-        } finally {
-          setAligning(false);
         }
+        await runSceneBatchCorrection(targetScenes, "自動LLM補正", true);
+      } finally {
+        autoPipelineRunningRef.current = false;
       }
-      await runSceneBatchCorrection(targetScenes, "自動LLM補正", true);
     };
 
     void runAutoPipeline();

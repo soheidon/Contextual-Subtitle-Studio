@@ -6,6 +6,7 @@ pub mod dictionary;
 pub mod envstore;
 pub mod google_cloud;
 pub mod google_oauth;
+pub mod gpu_lock;
 pub mod llm;
 #[cfg(target_os = "macos")]
 pub mod local_asr_macos;
@@ -332,6 +333,7 @@ pub fn run() {
             commands::local_asr::local_asr_install,
             commands::local_asr::local_asr_uninstall,
             commands::local_asr::local_asr_transcribe,
+            commands::local_asr::cleanup_work_job,
             commands::local_asr::cancel_transcription,
             // ASR API settings (20 commands)
             commands::asr_api_settings::load_api_settings,

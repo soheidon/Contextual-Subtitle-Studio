@@ -1171,6 +1171,114 @@ select.form-input {
   cursor: pointer;
 }
 
+/* Modern custom select */
+.modern-select {
+  position: relative;
+  display: inline-block;
+}
+
+.modern-select-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  min-height: 36px;
+  background-color: var(--surface-container-lowest);
+  border: 1px solid var(--outline-variant);
+  border-radius: 8px;
+  color: var(--on-surface);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.modern-select-trigger:hover:not(:disabled) {
+  border-color: var(--outline);
+  background-color: var(--surface-container-low);
+}
+
+.modern-select-trigger:focus-visible,
+.modern-select.is-open .modern-select-trigger {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px rgba(var(--accent-shadow-rgb), 0.14);
+}
+
+.modern-select-trigger:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.modern-select-value {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.modern-select-chevron {
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+  transition: transform 0.18s ease, color 0.15s ease;
+}
+
+.modern-select.is-open .modern-select-chevron {
+  transform: rotate(180deg);
+  color: var(--primary);
+}
+
+.modern-select-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background-color: var(--surface-container-lowest);
+  border: 1px solid var(--outline-variant);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.modern-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--on-surface);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.modern-select-option.is-active {
+  background-color: var(--accent-surface);
+}
+
+.modern-select-option.is-selected {
+  background-color: var(--accent-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.modern-select-option-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.modern-select-check {
+  flex-shrink: 0;
+  color: var(--primary);
+}
+
 /* Tables */
 .table-container {
   overflow-x: auto;

@@ -4,6 +4,9 @@ import { Download } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
+import { useProjectStore } from "../../stores/useProjectStore";
+import { getServiceSettings } from "../../lib/tauri";
+import { isUncPath, joinDirPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
 import { Phase2Panel } from "./Phase2Panel";
 
 interface PreviewCue {
@@ -184,6 +187,7 @@ function groupCuesIntoScenes(
  */
 export function SubtitleCreatorPage() {
   const navigate = useNavigate();
+  const workDir = useProjectStore((s) => s.baseDir);
   const audioPath = useTranscribeInputStore((s) => s.audioPath);
   const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
   const lastLanguage = useTranscribeInputStore((s) => s.lastLanguage);
@@ -267,15 +271,60 @@ export function SubtitleCreatorPage() {
           : wrapSubtitleText(c.sourceText || c.text || "", Math.max(8, srcMaxChars), Math.max(1, srcMaxLines)),
     }));
     const content = fmt === "srt" ? buildSrtFromCues(exportCues) : buildAssFromCues(exportCues);
+    const label = targetLang === "jp" ? "日本語" : "原語";
     try {
-      const target = await save({
-        defaultPath: defaultName,
-        filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
-      });
-      if (!target) return;
-      await invoke("save_text_file", { path: target, content });
-      const label = targetLang === "jp" ? "日本語" : "原語";
-      setNotice({ type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${target}` });
+      let finalOutputDest: "both" | "work_dir" | "source_dir" = "both";
+      let tempFileCleanup: "keep" | "after_transcribe" | "after_export" = "keep";
+      try {
+        const settings = await getServiceSettings();
+        finalOutputDest = settings.final_output_dest ?? "both";
+        tempFileCleanup = settings.temp_file_cleanup ?? "keep";
+      } catch {
+        // Fallback to defaults if settings cannot be read
+      }
+
+      const trimmedWorkDir = (workDir ?? "").trim();
+      const targetDirs = resolveFinalOutputDirs(finalOutputDest, audioPath, trimmedWorkDir);
+      if (targetDirs.length > 0) {
+        const savedPaths: string[] = [];
+        const errors: string[] = [];
+        for (const dir of targetDirs) {
+          const targetPath = joinDirPath(dir, defaultName);
+          try {
+            await invoke("save_text_file", { path: targetPath, content });
+            savedPaths.push(targetPath);
+          } catch (err) {
+            errors.push(`${targetPath}: ${String(err)}`);
+          }
+        }
+        if (savedPaths.length > 0 && errors.length === 0) {
+          setNotice({ type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${savedPaths.join(" / ")}` });
+        } else if (savedPaths.length > 0) {
+          setNotice({
+            type: "err",
+            text: `一部保存しました (${savedPaths.join(" / ")})。失敗: ${errors.join(" / ")}`,
+          });
+        } else {
+          setNotice({ type: "err", text: `保存に失敗しました: ${errors.join(" / ")}` });
+          return;
+        }
+      } else {
+        const target = await save({
+          defaultPath: defaultName,
+          filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
+        });
+        if (!target) return;
+        await invoke("save_text_file", { path: target, content });
+        setNotice({ type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${target}` });
+      }
+
+      if (tempFileCleanup === "after_export" && isUncPath(audioPath) && trimmedWorkDir) {
+        try {
+          await invoke("cleanup_work_job", { workDir: trimmedWorkDir, audioPath });
+        } catch {
+          // Best-effort cleanup; keep export success notice
+        }
+      }
     } catch (e) {
       setNotice({ type: "err", text: `保存に失敗しました: ${String(e)}` });
     }

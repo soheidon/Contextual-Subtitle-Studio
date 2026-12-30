@@ -10,9 +10,12 @@ use crate::cli_tools::{
     WINGET_EXIT_UPDATE_NOT_APPLICABLE,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HF_TOKEN_ENV_VAR: &str = "HF_TOKEN";
 const LOCAL_ASR_SETTINGS_FILENAME: &str = "local_asr_settings.json";
@@ -124,6 +127,30 @@ fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str, &'sta
             "whisper-medium-komixv2",
             "Whisper-medium-komixv2",
             "seastar105/whisper-medium-komixv2",
+            "1.0.0",
+        ),
+        (
+            "cohere-transcribe2",
+            "Cohere Transcribe 2 (2B)",
+            "CohereLabs/cohere-transcribe-2.0",
+            "1.0.0",
+        ),
+        (
+            "glm-asr-nano",
+            "GLM-ASR-Nano-2512 (1.5B)",
+            "zai-org/GLM-ASR-Nano-2512",
+            "1.0.0",
+        ),
+        (
+            "cohere-transcribe2-nano",
+            "Cohere Transcribe 2 Nano (0.45B)",
+            "CohereLabs/cohere-transcribe-2.0-nano",
+            "1.0.0",
+        ),
+        (
+            "sensevoice",
+            "SenseVoiceSmall (0.23B)",
+            "iic/SenseVoiceSmall",
             "1.0.0",
         ),
     ]
@@ -280,6 +307,124 @@ async fn inspect_docker_image_id(image: &str) -> Option<String> {
 
 async fn run_docker_command(args: &[String]) -> Result<String, String> {
     run_docker_command_with_env(args, &[]).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAsrProgressEvent {
+    pub engine: String,
+    pub chunk: usize,
+    pub total: usize,
+    pub audio_done_secs: f64,
+    pub audio_total_secs: f64,
+    pub elapsed_secs: f64,
+    pub eta_secs: f64,
+    pub batch_size: usize,
+    pub resumed_count: usize,
+}
+
+pub fn parse_asr_progress_line(line: &str, fallback_engine: &str) -> Option<LocalAsrProgressEvent> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("[PROGRESS]") {
+        return None;
+    }
+    let mut engine = fallback_engine.to_string();
+    let mut chunk: Option<usize> = None;
+    let mut total: Option<usize> = None;
+    let mut audio_done_secs: f64 = 0.0;
+    let mut audio_total_secs: f64 = 0.0;
+    let mut elapsed_secs: f64 = 0.0;
+    let mut eta_secs: f64 = 0.0;
+    let mut batch_size: usize = 1;
+    let mut resumed_count: usize = 0;
+
+    for token in trimmed.split_whitespace().skip(1) {
+        if let Some(val) = token.strip_prefix("engine=") {
+            if !val.is_empty() {
+                engine = val.to_string();
+            }
+        } else if let Some(val) = token.strip_prefix("chunk=") {
+            let mut parts = val.split('/');
+            if let (Some(c), Some(t)) = (parts.next(), parts.next()) {
+                chunk = c.parse::<usize>().ok();
+                total = t.parse::<usize>().ok();
+            }
+        } else if let Some(val) = token.strip_prefix("audio_done=") {
+            audio_done_secs = val.parse::<f64>().unwrap_or(0.0);
+        } else if let Some(val) = token.strip_prefix("audio_total=") {
+            audio_total_secs = val.parse::<f64>().unwrap_or(0.0);
+        } else if let Some(val) = token.strip_prefix("elapsed=") {
+            elapsed_secs = val.parse::<f64>().unwrap_or(0.0);
+        } else if let Some(val) = token.strip_prefix("eta=") {
+            eta_secs = val.parse::<f64>().unwrap_or(0.0);
+        } else if let Some(val) = token.strip_prefix("batch=") {
+            batch_size = val.parse::<usize>().unwrap_or(1).max(1);
+        } else if let Some(val) = token.strip_prefix("resumed=") {
+            resumed_count = val.parse::<usize>().unwrap_or(0);
+        }
+    }
+
+    match (chunk, total) {
+        (Some(c), Some(t)) if t > 0 => Some(LocalAsrProgressEvent {
+            engine,
+            chunk: c,
+            total: t,
+            audio_done_secs,
+            audio_total_secs,
+            elapsed_secs,
+            eta_secs,
+            batch_size,
+            resumed_count,
+        }),
+        _ => None,
+    }
+}
+
+async fn run_docker_command_with_progress(
+    app: &tauri::AppHandle,
+    engine: &str,
+    args: &[String],
+    extra_env: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut cmd = new_hidden_tokio_command("docker");
+    cmd.args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Docker コマンド起動失敗: {e}"))?;
+
+    let mut recent_stderr: VecDeque<String> = VecDeque::with_capacity(20);
+    if let Some(stderr) = child.stderr.take() {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(evt) = parse_asr_progress_line(&line, engine) {
+                let _ = app.emit("local-asr-progress", evt);
+            }
+            if recent_stderr.len() >= 20 {
+                recent_stderr.pop_front();
+            }
+            recent_stderr.push_back(line);
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Docker プロセス待機失敗: {e}"))?;
+    if !status.success() {
+        let joined = recent_stderr.into_iter().collect::<Vec<_>>().join("\n");
+        let snippet = tail_stderr(&joined, 15);
+        return Err(if snippet.is_empty() {
+            format!("Docker コマンド失敗 (exit {:?})", status.code())
+        } else {
+            format!("Docker コマンド失敗: {snippet}")
+        });
+    }
+    Ok(())
 }
 
 async fn run_docker_command_with_env(
@@ -861,6 +1006,147 @@ pub fn build_docker_transcribe_args_with_options(
     Ok(args)
 }
 
+pub fn is_unc_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with("//?/unc/") {
+        return true;
+    }
+    (trimmed.starts_with(r"\\") && !trimmed.starts_with(r"\\?\"))
+        || (trimmed.starts_with("//") && !trimmed.starts_with("//?/"))
+}
+
+pub fn sanitize_job_name(stem: &str) -> String {
+    let cleaned: String = stem
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "job".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn validate_local_work_dir_for_unc(
+    audio_path: &str,
+    work_dir: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    if !is_unc_path(audio_path) {
+        return Ok(None);
+    }
+    let trimmed = work_dir.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(
+            "UNCパス（ネットワーク共有）のファイルを処理するには、ローカルドライブ上の作業ディレクトリ（例: D:\\CCS）を指定してください。"
+                .to_string(),
+        );
+    }
+    if is_unc_path(trimmed) {
+        return Err(
+            "作業ディレクトリにもネットワーク共有（UNCパス）が指定されています。ローカルドライブ上のフォルダ（例: D:\\CCS）を指定してください。"
+                .to_string(),
+        );
+    }
+    Ok(Some(PathBuf::from(trimmed)))
+}
+
+async fn stage_unc_audio_to_work_dir(
+    audio: &Path,
+    work_dir: &Path,
+    job_stem: &str,
+) -> Result<PathBuf, String> {
+    let job_dir = work_dir.join("_work").join(sanitize_job_name(job_stem));
+    std::fs::create_dir_all(&job_dir)
+        .map_err(|e| format!("一時作業フォルダの作成に失敗しました ({}): {e}", job_dir.display()))?;
+    let wav_path = job_dir.join("audio_16k.wav");
+    if wav_path.exists() {
+        if let Ok(meta) = std::fs::metadata(&wav_path) {
+            if meta.len() > 44 {
+                return Ok(wav_path);
+            }
+        }
+    }
+    let prereq = crate::pipeline::probe_phase1_prerequisites();
+    let ffmpeg = prereq.ffmpeg.path.ok_or_else(|| {
+        "NAS/UNC パスの音声抽出に必要な ffmpeg が見つかりません。設定画面の外部ツールから ffmpeg を導入してください。"
+            .to_string()
+    })?;
+    let audio_owned = audio.to_path_buf();
+    let wav_owned = wav_path.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.args([
+            "-y",
+            "-i",
+            &audio_owned.to_string_lossy(),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            &wav_owned.to_string_lossy(),
+        ])
+        .output()
+    })
+    .await
+    .map_err(|e| format!("ffmpeg タスク実行エラー: {e}"))?
+    .map_err(|e| format!("ffmpeg 起動失敗: {e}"))?;
+
+    if !out.status.success() {
+        let snippet = tail_stderr(&String::from_utf8_lossy(&out.stderr), 10);
+        return Err(if snippet.is_empty() {
+            format!("NAS 音声抽出に失敗しました (ffmpeg exit {:?})", out.status.code())
+        } else {
+            format!("NAS 音声抽出に失敗しました: {snippet}")
+        });
+    }
+    Ok(wav_path)
+}
+
+#[tauri::command]
+pub fn cleanup_work_job(work_dir: String, audio_path: String) -> Result<bool, String> {
+    let wd = work_dir.trim();
+    if wd.is_empty() || is_unc_path(wd) {
+        return Ok(false);
+    }
+    let stem = Path::new(audio_path.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if stem.is_empty() {
+        return Ok(false);
+    }
+    let work_root = Path::new(wd).join("_work");
+    let job_dir = work_root.join(sanitize_job_name(stem));
+    if !job_dir.exists() {
+        return Ok(false);
+    }
+    // Safety guard: ensure target is strictly inside `<work_dir>\_work`.
+    if job_dir.parent() != Some(work_root.as_path()) {
+        return Err("不正な一時作業パスが指定されました。".to_string());
+    }
+    std::fs::remove_dir_all(&job_dir)
+        .map_err(|e| format!("一時ファイルの削除に失敗しました ({}): {e}", job_dir.display()))?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn local_asr_transcribe(
     app: tauri::AppHandle,
@@ -871,8 +1157,13 @@ pub async fn local_asr_transcribe(
     enable_diarization: Option<bool>,
     num_speakers: Option<String>,
     output_formats: Option<Vec<String>>,
+    work_dir: Option<String>,
+    batch_size: Option<usize>,
+    resume: Option<bool>,
 ) -> Result<LocalAsrTranscribeResult, String> {
     TRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    let local_work_dir = validate_local_work_dir_for_unc(&audio_path, work_dir.as_deref())?;
+
     let status = local_asr_get_engine_status(app.clone(), engine.clone()).await?;
     crate::validate_engine_status_for_transcribe(&status)?;
     let image = status.image_name.clone();
@@ -881,6 +1172,99 @@ pub async fn local_asr_transcribe(
     if !audio.exists() {
         return Err("指定された音声ファイルが見つかりません。".to_string());
     }
+    let original_stem = audio
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("transcript")
+        .to_string();
+
+    // Acquire centralized GPU lock so ASR, diarization, Forced Aligner, and Ollama never collide.
+    let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(Some(&app), "local_asr", &engine).await;
+
+    let effective_audio_path = if let Some(ref wd) = local_work_dir {
+        stage_unc_audio_to_work_dir(audio, wd, &original_stem).await?
+    } else {
+        audio.to_path_buf()
+    };
+
+    // Determine persistent job directory for shared `chunks.json` and per-chunk resume persistence.
+    let job_base_dir = if let Some(ref wd) = local_work_dir {
+        wd.clone()
+    } else if let Some(wd) = work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_unc_path(s))
+    {
+        PathBuf::from(wd)
+    } else {
+        app.path()
+            .app_local_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("local_asr_jobs")
+    };
+    let (job_id, job_dir) = crate::pipeline::job::ensure_job_dir(&job_base_dir, audio)?;
+    let engine_safe = sanitize_job_name(&engine);
+    let engine_asr_dir = job_dir.join("asr").join(&engine_safe);
+    let chunk_dir = engine_asr_dir.join("chunks");
+    std::fs::create_dir_all(&chunk_dir)
+        .map_err(|e| format!("チャンク保存フォルダ作成失敗: {e}"))?;
+
+    let mut shared_chunks_ok = false;
+    let mut chunks_hash = String::new();
+    if effective_audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false)
+    {
+        let rttm_candidate = job_dir.join("speakers.rttm");
+        if let Ok((_cp, _chunks, _dur)) = crate::pipeline::job::build_or_load_shared_chunks(
+            &job_id,
+            audio,
+            &effective_audio_path,
+            &job_dir,
+            if rttm_candidate.exists() {
+                Some(rttm_candidate.as_path())
+            } else {
+                None
+            },
+        ) {
+            shared_chunks_ok = true;
+            chunks_hash = crate::pipeline::job::compute_chunks_hash(
+                &crate::pipeline::job::default_asr_chunking_params(),
+                if rttm_candidate.exists() { "rttm" } else { "rms_vad" },
+            );
+        }
+    }
+
+    let req_lang = language.clone().unwrap_or_else(|| "zh".to_string());
+    let prompt_hash = crate::pipeline::job::compute_short_hash(prompt.as_deref().unwrap_or(""));
+    let model_repo = default_engine_defs()
+        .into_iter()
+        .find(|(id, _, _, _)| *id == engine)
+        .map(|(_, _, repo, _)| repo.to_string())
+        .unwrap_or_else(|| engine.clone());
+    let default_batch = if engine == "qwen3-asr" || engine == "qwen3-asr-ko" {
+        8
+    } else if engine == "cohere-transcribe2-nano" || engine == "sensevoice" {
+        4
+    } else {
+        1
+    };
+    let eff_batch = batch_size.unwrap_or(default_batch).clamp(1, 16);
+    let current_meta = crate::pipeline::job::AsrEngineMeta {
+        engine: engine.clone(),
+        model_repo,
+        model_revision: "default".to_string(),
+        language: req_lang.clone(),
+        prompt_hash,
+        chunks_hash,
+        batch_size: eff_batch,
+    };
+    let meta_matches = crate::pipeline::job::check_engine_meta_matches(&engine_asr_dir, &current_meta);
+    let allow_resume = resume.unwrap_or(true) && meta_matches;
+    let _ = crate::pipeline::job::write_engine_meta(&engine_asr_dir, &current_meta);
+
     let output_dir = app
         .path()
         .app_local_data_dir()
@@ -904,13 +1288,35 @@ pub async fn local_asr_transcribe(
         output_formats,
     };
     let hf_token = resolve_hf_token();
+    let per_engine_stem = format!("{}_{}", sanitize_job_name(&original_stem), &engine_safe);
     let mut args = build_docker_transcribe_args_with_options(
         &image,
-        audio,
+        &effective_audio_path,
         &output_dir,
         hf_token.is_some(),
         &options,
     )?;
+    // Mount persistent job dir at `/job` for shared chunks.json, chunk persistence, and resume.
+    if let Some(img_idx) = args.iter().position(|a| a == &image) {
+        let mount_arg = format!("{}:/job", job_dir.display());
+        args.splice(img_idx..img_idx, ["-v".to_string(), mount_arg]);
+    }
+    if let Some(idx) = args.iter().position(|a| a == "--output") {
+        if let Some(slot) = args.get_mut(idx + 1) {
+            *slot = format!("/output/{per_engine_stem}.json");
+        }
+    }
+    if shared_chunks_ok {
+        args.push("--chunks".to_string());
+        args.push("/job/chunks.json".to_string());
+    }
+    args.push("--chunk-dir".to_string());
+    args.push(format!("/job/asr/{engine_safe}/chunks"));
+    if allow_resume {
+        args.push("--resume".to_string());
+    }
+    args.push("--batch-size".to_string());
+    args.push(eff_batch.to_string());
     if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--prompt".to_string());
         args.push(p.to_string());
@@ -919,7 +1325,13 @@ pub async fn local_asr_transcribe(
         .as_deref()
         .map(|t| vec![(HF_TOKEN_ENV_VAR, t)])
         .unwrap_or_default();
-    run_docker_command_with_env(&args, &extra_env).await?;
+    run_docker_command_with_progress(&app, &engine, &args, &extra_env).await?;
+
+    // Copy merged result into job directory for audit/inspection
+    let merged_src = output_dir.join(format!("{per_engine_stem}.json"));
+    if merged_src.exists() {
+        let _ = std::fs::copy(&merged_src, engine_asr_dir.join("merged.json"));
+    }
 
     if TRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
         return Ok(LocalAsrTranscribeResult {
@@ -930,10 +1342,7 @@ pub async fn local_asr_transcribe(
         });
     }
 
-    let transcript_path = audio
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|stem| output_dir.join(format!("{stem}.json")).to_string_lossy().to_string());
+    let transcript_path = Some(merged_src.to_string_lossy().to_string());
 
     Ok(LocalAsrTranscribeResult {
         ok: true,
@@ -974,12 +1383,16 @@ mod tests {
     #[test]
     fn test_default_engine_defs_contains_three_engines() {
         let defs = default_engine_defs();
-        assert_eq!(defs.len(), 5);
+        assert_eq!(defs.len(), 9);
         assert!(defs.iter().any(|(id, _, _, _)| *id == "qwen3-asr"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "firered-asr2-aed"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "forced-aligner"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "qwen3-asr-ko"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "whisper-medium-komixv2"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "cohere-transcribe2"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "glm-asr-nano"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "cohere-transcribe2-nano"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "sensevoice"));
     }
 
     #[test]
@@ -1046,5 +1459,56 @@ mod tests {
         assert!(args[..img_idx].contains(&"ASR_LANGUAGE=ja".to_string()));
         assert!(args[..img_idx].contains(&"OUTPUT_FORMATS=txt,srt".to_string()));
         assert!(args[..img_idx].contains(&"HF_TOKEN".to_string()));
+    }
+
+    #[test]
+    fn test_unc_path_detection_and_work_dir_validation() {
+        assert!(is_unc_path(r"\\diskstation\Drama2\ep2.mp4"));
+        assert!(is_unc_path("//diskstation/Drama2/ep2.mp4"));
+        assert!(is_unc_path(r"\\?\UNC\diskstation\Drama2\ep2.mp4"));
+        assert!(!is_unc_path(r"C:\Drama\ep2.mp4"));
+        assert!(!is_unc_path(r"D:\CCS"));
+        assert!(!is_unc_path(""));
+
+        assert_eq!(
+            validate_local_work_dir_for_unc(r"C:\Drama\ep2.mp4", None).unwrap(),
+            None
+        );
+        assert!(validate_local_work_dir_for_unc(r"\\diskstation\Drama2\ep2.mp4", None).is_err());
+        assert!(validate_local_work_dir_for_unc(r"\\diskstation\Drama2\ep2.mp4", Some("")).is_err());
+        assert!(
+            validate_local_work_dir_for_unc(
+                r"\\diskstation\Drama2\ep2.mp4",
+                Some(r"\\diskstation\CCS")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_local_work_dir_for_unc(
+                r"\\diskstation\Drama2\ep2.mp4",
+                Some(r"D:\CCS")
+            )
+            .unwrap(),
+            Some(PathBuf::from(r"D:\CCS"))
+        );
+
+        assert_eq!(sanitize_job_name("ep:02*?"), "ep_02__");
+        assert_eq!(sanitize_job_name("..."), "job");
+
+        let parsed = parse_asr_progress_line(
+            "[PROGRESS] engine=qwen3-asr chunk=12/96 audio_done=312.5 audio_total=2677.0 elapsed=75.4 eta=527.8 batch=4 resumed=2",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(parsed.engine, "qwen3-asr");
+        assert_eq!(parsed.chunk, 12);
+        assert_eq!(parsed.total, 96);
+        assert!((parsed.audio_done_secs - 312.5).abs() < 0.01);
+        assert!((parsed.audio_total_secs - 2677.0).abs() < 0.01);
+        assert!((parsed.elapsed_secs - 75.4).abs() < 0.01);
+        assert!((parsed.eta_secs - 527.8).abs() < 0.01);
+        assert_eq!(parsed.batch_size, 4);
+        assert_eq!(parsed.resumed_count, 2);
+        assert!(parse_asr_progress_line("[INFO] loading model", "qwen3-asr").is_none());
     }
 }

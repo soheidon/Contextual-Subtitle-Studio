@@ -875,10 +875,17 @@ pub fn strip_thinking_markers(raw: &str) -> String {
 
 #[tauri::command]
 pub async fn pipeline_align_and_diarize(
+    app: tauri::AppHandle,
     audio_path: String,
     text: String,
     language: String,
 ) -> Result<AlignedPipelineResult, String> {
+    let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(
+        Some(&app),
+        "align_and_diarize",
+        "forced-aligner",
+    )
+    .await;
     let trimmed_text = text.trim().to_string();
     if trimmed_text.is_empty() {
         return Err("アライメント対象のテキストが空です。".to_string());
@@ -1042,6 +1049,7 @@ pub async fn pipeline_align_and_diarize(
 
 #[tauri::command]
 pub async fn pipeline_ollama_chat(
+    app: tauri::AppHandle,
     model: String,
     system_prompt: String,
     user_prompt: String,
@@ -1049,6 +1057,12 @@ pub async fn pipeline_ollama_chat(
     num_ctx: Option<u32>,
     temperature: Option<f32>,
 ) -> Result<String, String> {
+    let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(
+        Some(&app),
+        "ollama_chat",
+        model.trim(),
+    )
+    .await;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
         .build()

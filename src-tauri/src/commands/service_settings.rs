@@ -89,6 +89,8 @@ impl Default for LlmTaskModelSettings {
 
 const DEFAULT_SPLASH_ENABLED: bool = true;
 const DEFAULT_SPLASH_DURATION_MS: u64 = 2000;
+const DEFAULT_FINAL_OUTPUT_DEST: &str = "both";
+const DEFAULT_TEMP_FILE_CLEANUP: &str = "keep";
 
 /// TMDb-only settings (kept separate from LLM provider settings).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +103,10 @@ pub struct ServiceSettings {
     pub splash_enabled: bool,
     #[serde(default = "default_splash_duration_ms")]
     pub splash_duration_ms: u64,
+    #[serde(default = "default_final_output_dest")]
+    pub final_output_dest: String,
+    #[serde(default = "default_temp_file_cleanup")]
+    pub temp_file_cleanup: String,
 }
 
 fn default_srt_en_pattern() -> String {
@@ -115,6 +121,14 @@ fn default_splash_duration_ms() -> u64 {
     DEFAULT_SPLASH_DURATION_MS
 }
 
+fn default_final_output_dest() -> String {
+    DEFAULT_FINAL_OUTPUT_DEST.to_string()
+}
+
+fn default_temp_file_cleanup() -> String {
+    DEFAULT_TEMP_FILE_CLEANUP.to_string()
+}
+
 impl Default for ServiceSettings {
     fn default() -> Self {
         Self {
@@ -123,6 +137,8 @@ impl Default for ServiceSettings {
             srt_en_pattern: DEFAULT_SRT_EN_PATTERN.to_string(),
             splash_enabled: DEFAULT_SPLASH_ENABLED,
             splash_duration_ms: DEFAULT_SPLASH_DURATION_MS,
+            final_output_dest: DEFAULT_FINAL_OUTPUT_DEST.to_string(),
+            temp_file_cleanup: DEFAULT_TEMP_FILE_CLEANUP.to_string(),
         }
     }
 }
@@ -462,6 +478,16 @@ pub fn get_service_settings(app: tauri::AppHandle) -> ServiceSettings {
         splash_duration_ms: settings["splash_duration_ms"]
             .as_u64()
             .unwrap_or(DEFAULT_SPLASH_DURATION_MS),
+        final_output_dest: settings["final_output_dest"]
+            .as_str()
+            .filter(|s| matches!(*s, "both" | "work_dir" | "source_dir"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| DEFAULT_FINAL_OUTPUT_DEST.to_string()),
+        temp_file_cleanup: settings["temp_file_cleanup"]
+            .as_str()
+            .filter(|s| matches!(*s, "keep" | "after_transcribe" | "after_export"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| DEFAULT_TEMP_FILE_CLEANUP.to_string()),
     }
 }
 
@@ -476,6 +502,8 @@ pub fn save_service_settings(
     current["srt_en_pattern"] = serde_json::Value::String(settings.srt_en_pattern);
     current["splash_enabled"] = serde_json::Value::Bool(settings.splash_enabled);
     current["splash_duration_ms"] = serde_json::json!(settings.splash_duration_ms);
+    current["final_output_dest"] = serde_json::Value::String(settings.final_output_dest);
+    current["temp_file_cleanup"] = serde_json::Value::String(settings.temp_file_cleanup);
     write_settings(&app, &current)
 }
 

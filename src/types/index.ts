@@ -435,6 +435,8 @@ export interface ServiceSettings {
   srt_en_pattern: string;
   splash_enabled: boolean;
   splash_duration_ms: number;
+  final_output_dest?: "both" | "work_dir" | "source_dir";
+  temp_file_cleanup?: "keep" | "after_transcribe" | "after_export";
 }
 
 export interface SrtFileEntry {

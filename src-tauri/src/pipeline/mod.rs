@@ -12,6 +12,7 @@ pub mod chunking;
 pub mod correction;
 pub mod diarization;
 pub mod engines;
+pub mod job;
 pub mod media;
 pub mod metrics;
 pub mod runner;

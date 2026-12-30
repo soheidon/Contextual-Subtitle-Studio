@@ -2,8 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { FolderOpen, Info, PlayCircle } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useAppLogStore } from "../../stores/useAppLogStore";
+import { useProjectStore } from "../../stores/useProjectStore";
+import { getServiceSettings } from "../../lib/tauri";
+import { isUncPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
 import { InputFileCard } from "./InputFileCard";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import {
@@ -22,14 +26,19 @@ export interface AsrEngineOption {
   id: string;
   label: string;
   kind: "local" | "google" | "xiaomi";
+  languages?: string[];
   defaultModel?: string;
 }
 
 const ASR_ENGINE_OPTIONS: AsrEngineOption[] = [
-  { id: "qwen3-asr", label: "Qwen3-ASR-1.7B", kind: "local" },
-  { id: "firered-asr2-aed", label: "FireRedASR2-AED", kind: "local" },
-  { id: "qwen3-asr-ko", label: "TeamUNIVA Qwen3-ASR-1.7B-Ko", kind: "local" },
-  { id: "whisper-medium-komixv2", label: "Whisper-medium-komixv2", kind: "local" },
+  { id: "qwen3-asr", label: "Qwen3-ASR-1.7B", kind: "local", languages: ["zh-CN", "yue-Hant-HK", "ko-KR"] },
+  { id: "firered-asr2-aed", label: "FireRedASR2-AED", kind: "local", languages: ["zh-CN", "yue-Hant-HK"] },
+  { id: "cohere-transcribe2", label: "Cohere Transcribe 2 (2B)", kind: "local", languages: ["zh-CN", "ko-KR"] },
+  { id: "glm-asr-nano", label: "GLM-ASR-Nano-2512 (1.5B)", kind: "local", languages: ["zh-CN", "yue-Hant-HK"] },
+  { id: "cohere-transcribe2-nano", label: "Cohere Transcribe 2 Nano (0.45B)", kind: "local", languages: ["zh-CN", "ko-KR"] },
+  { id: "sensevoice", label: "SenseVoiceSmall (0.23B)", kind: "local", languages: ["zh-CN", "yue-Hant-HK", "ko-KR"] },
+  { id: "qwen3-asr-ko", label: "TeamUNIVA Qwen3-ASR-1.7B-Ko", kind: "local", languages: ["ko-KR"] },
+  { id: "whisper-medium-komixv2", label: "Whisper-medium-komixv2", kind: "local", languages: ["ko-KR"] },
   { id: "google-stt", label: "Google Cloud STT", kind: "google", defaultModel: "chirp_2" },
   { id: "xiaomi-mimo", label: "Xiaomi MiMo ASR", kind: "xiaomi", defaultModel: "mimo-v2.6-asr" },
 ];
@@ -83,6 +92,7 @@ interface EngineRunOptions {
   language: string;
   prompt: string;
   outputFormats: OutputFormat[];
+  workDir?: string;
 }
 
 interface EngineRunResult {
@@ -107,6 +117,7 @@ async function runSingleEngine(
         enableDiarization: false,
         numSpeakers: "auto",
         outputFormats: opts.outputFormats,
+        workDir: opts.workDir,
       },
     );
     if (!res.ok) throw new Error(res.message || "ローカルASRに失敗しました");
@@ -152,6 +163,7 @@ async function runSingleEngine(
 
 export function TranscribePage() {
   const addLog = useAppLogStore((s) => s.addLog);
+  const workDir = useProjectStore((s) => s.baseDir);
 
   const audioPath = useTranscribeInputStore((s) => s.audioPath);
   const mode = useTranscribeInputStore((s) => s.mode);
@@ -198,6 +210,71 @@ export function TranscribePage() {
   const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
   const setResult2 = useTranscribeInputStore((s) => s.setLastResult2);
   const [, setSegments] = useState<TranscriptDocument["segments"]>([]);
+  const [chunkProgress, setChunkProgress] = useState<{
+    engine: string;
+    chunk: number;
+    total: number;
+    audioDoneSecs: number;
+    audioTotalSecs: number;
+    elapsedSecs: number;
+    etaSecs: number;
+    batchSize: number;
+    resumedCount: number;
+  } | null>(null);
+
+  useEffect(() => {
+    let unlistenProgress: (() => void) | null = null;
+    let unlistenGpu: (() => void) | null = null;
+    const fmt = (sec: number) => {
+      const s = Math.max(0, Math.round(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    };
+    void listen<{
+      engine: string;
+      chunk: number;
+      total: number;
+      audioDoneSecs: number;
+      audioTotalSecs: number;
+      elapsedSecs: number;
+      etaSecs: number;
+      batchSize: number;
+      resumedCount: number;
+    }>("local-asr-progress", (event) => {
+      const p = event.payload;
+      setChunkProgress(p);
+      const audioPart = p.audioTotalSecs > 0
+        ? ` / 音声 ${fmt(p.audioDoneSecs)}/${fmt(p.audioTotalSecs)}`
+        : "";
+      const resumedPart = p.resumedCount > 0 ? `（再開スキップ ${p.resumedCount} 件）` : "";
+      setStatusMessage(
+        `${p.engine} (batch=${p.batchSize}): チャンク ${p.chunk}/${p.total}${audioPart} — 経過 ${fmt(p.elapsedSecs)} / 残り約 ${fmt(p.etaSecs)}${resumedPart}`,
+      );
+    }).then((fn) => {
+      unlistenProgress = fn;
+    }).catch(() => {
+      // Ignore in non-Tauri unit test environments
+    });
+    void listen<{
+      waiting: boolean;
+      holderEngine: string | null;
+      holderTask: string | null;
+    }>("gpu-lock-status", (event) => {
+      const g = event.payload;
+      if (g.waiting && g.holderEngine) {
+        setStatusMessage(`別の GPU 処理（${g.holderEngine}）の完了を待機中...`);
+      }
+    }).then((fn) => {
+      unlistenGpu = fn;
+    }).catch(() => {
+      // Ignore in non-Tauri unit test environments
+    });
+    return () => {
+      if (unlistenProgress) unlistenProgress();
+      if (unlistenGpu) unlistenGpu();
+    };
+  }, [setStatusMessage]);
 
   useEffect(() => {
     if (!pendingLoadedDoc) return;
@@ -273,11 +350,29 @@ export function TranscribePage() {
       setError("先に音声または動画ファイルを選択してください。");
       return;
     }
+    const trimmedWorkDir = (workDir ?? "").trim();
+    if (isUncPath(audioPath)) {
+      if (!trimmedWorkDir) {
+        const msg =
+          "UNCパス（ネットワーク共有）のファイルを処理するには、ローカルドライブ上の作業ディレクトリ（例: D:\\CCS）を指定してください。";
+        setError(msg);
+        addLog("error", "文字起こし", msg);
+        return;
+      }
+      if (isUncPath(trimmedWorkDir)) {
+        const msg =
+          "作業ディレクトリにもネットワーク共有（UNCパス）が指定されています。ローカルドライブ上のフォルダ（例: D:\\CCS）を指定してください。";
+        setError(msg);
+        addLog("error", "文字起こし", msg);
+        return;
+      }
+    }
     const opt1 = ASR_ENGINE_OPTIONS.find((e) => e.id === engine1) ?? ASR_ENGINE_OPTIONS[0];
     const opt2 = ASR_ENGINE_OPTIONS.find((e) => e.id === engine2) ?? ASR_ENGINE_OPTIONS[1];
 
     setRunning(true);
     setError(null);
+    setChunkProgress(null);
     setResult1("");
     setResult2("");
     setSegments([]);
@@ -294,7 +389,14 @@ export function TranscribePage() {
         language,
         prompt: effectivePrompt,
         outputFormats,
+        workDir: trimmedWorkDir || undefined,
       };
+      let serviceSettings: Awaited<ReturnType<typeof getServiceSettings>> | null = null;
+      try {
+        serviceSettings = await getServiceSettings();
+      } catch {
+        // Use defaults if service settings are unavailable (e.g. unit tests)
+      }
       let text1 = "";
       let text2 = "";
       let segs1: TranscriptDocument["segments"] = [];
@@ -321,7 +423,13 @@ export function TranscribePage() {
         setSegments(anchorEngine === "2" ? segs2 : segs1);
       }
 
-      if (outputDir.trim() && outputFormats.length > 0) {
+      const finalOutputDest = serviceSettings?.final_output_dest ?? "both";
+      const tempFileCleanup = serviceSettings?.temp_file_cleanup ?? "keep";
+      const bundleDirs = outputDir.trim()
+        ? [outputDir.trim()]
+        : resolveFinalOutputDirs(finalOutputDest, audioPath, trimmedWorkDir);
+
+      if (bundleDirs.length > 0 && outputFormats.length > 0) {
         const useSecond = mode === "dual" && anchorEngine === "2";
         const primaryEngine = useSecond ? opt2.id : opt1.id;
         const primaryText = useSecond ? text2 : text1;
@@ -340,17 +448,43 @@ export function TranscribePage() {
               }
             : {}),
         };
-        const saved = await invoke<string[]>("export_transcript_bundle", {
-          outputDir: outputDir.trim(),
-          baseName: previewBaseName,
-          formats: outputFormats,
-          document: doc,
-        });
-        setStatusMessage(`文字起こし完了（${saved.length}件保存）`);
-        addLog("success", "文字起こし", `一括保存完了: ${saved.join(", ")}`);
+        const allSaved: string[] = [];
+        const saveErrors: string[] = [];
+        for (const dir of bundleDirs) {
+          try {
+            const saved = await invoke<string[]>("export_transcript_bundle", {
+              outputDir: dir,
+              baseName: previewBaseName,
+              formats: outputFormats,
+              document: doc,
+            });
+            allSaved.push(...saved);
+          } catch (e) {
+            saveErrors.push(`${dir}: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
+        if (allSaved.length > 0) {
+          setStatusMessage(`文字起こし完了（${allSaved.length}件保存）`);
+          addLog("success", "文字起こし", `一括保存完了: ${allSaved.join(", ")}`);
+        } else {
+          setStatusMessage("文字起こしが完了しました。");
+          addLog("success", "文字起こし", "完了しました");
+        }
+        if (saveErrors.length > 0) {
+          addLog("warning", "文字起こし", `一部保存失敗: ${saveErrors.join(" / ")}`);
+        }
       } else {
         setStatusMessage("文字起こしが完了しました。");
         addLog("success", "文字起こし", "完了しました");
+      }
+
+      if (tempFileCleanup === "after_transcribe" && isUncPath(audioPath) && trimmedWorkDir) {
+        try {
+          await invoke("cleanup_work_job", { workDir: trimmedWorkDir, audioPath });
+          addLog("info", "文字起こし", "一時作業ファイルを削除しました。");
+        } catch (e) {
+          addLog("warning", "文字起こし", `一時ファイル削除失敗: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
 
       // Reset stale downstream results, trigger background scene-by-scene LLM correction,
@@ -366,6 +500,7 @@ export function TranscribePage() {
       setStatusMessage(null);
       addLog("error", "文字起こし", `エラー: ${msg}`);
     } finally {
+      setChunkProgress(null);
       setRunning(false);
     }
   };
@@ -380,15 +515,38 @@ export function TranscribePage() {
     }
   };
 
+  const [elapsedTickSecs, setElapsedTickSecs] = useState(0);
+
+  useEffect(() => {
+    if (!running) {
+      setElapsedTickSecs(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedTickSecs(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  const formatMmSs = (sec: number) => {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  };
+
   const engine1Option = ASR_ENGINE_OPTIONS.find((opt) => opt.id === engine1) ?? ASR_ENGINE_OPTIONS[0];
   const engine2Option = ASR_ENGINE_OPTIONS.find((opt) => opt.id === engine2) ?? ASR_ENGINE_OPTIONS[1];
   const source1: "local" | "api" = engine1Option.kind === "local" ? "local" : "api";
   const source2: "local" | "api" = engine2Option.kind === "local" ? "local" : "api";
+  const matchesLanguage = (opt: AsrEngineOption) =>
+    !opt.languages || !language || opt.languages.includes(language);
   const engine1Choices = ASR_ENGINE_OPTIONS.filter((opt) =>
-    source1 === "local" ? opt.kind === "local" : opt.kind !== "local",
+    (source1 === "local" ? opt.kind === "local" : opt.kind !== "local") && matchesLanguage(opt),
   );
   const engine2Choices = ASR_ENGINE_OPTIONS.filter((opt) =>
-    source2 === "local" ? opt.kind === "local" : opt.kind !== "local",
+    (source2 === "local" ? opt.kind === "local" : opt.kind !== "local") && matchesLanguage(opt),
   );
   const currentCorrectionInfo =
     CORRECTION_MODE_OPTIONS.find((o) => o.id === correctionMode) ?? CORRECTION_MODE_OPTIONS[2];
@@ -694,21 +852,58 @@ export function TranscribePage() {
             className="transcribe-status-msg"
             style={{
               display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
+              flexDirection: "column",
+              gap: 8,
             }}
           >
-            <span>{statusMessage}</span>
-            {!running && (result1 || result2) && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => navigate("/editor")}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <span>
+                {statusMessage}
+                {running ? `（経過 ${formatMmSs(elapsedTickSecs)}）` : ""}
+              </span>
+              {!running && (result1 || result2) && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => navigate("/editor")}
+                >
+                  正本編集で開く
+                </button>
+              )}
+            </div>
+            {running && (
+              <div
+                style={{
+                  width: "100%",
+                  height: 6,
+                  borderRadius: 999,
+                  backgroundColor: "var(--accent-soft)",
+                  overflow: "hidden",
+                }}
+                aria-label="文字起こし進捗"
               >
-                正本編集で開く
-              </button>
+                <div
+                  style={{
+                    width:
+                      chunkProgress && chunkProgress.total > 0
+                        ? `${Math.min(100, Math.round((chunkProgress.chunk / chunkProgress.total) * 100))}%`
+                        : "35%",
+                    height: "100%",
+                    borderRadius: 999,
+                    backgroundColor: "var(--primary)",
+                    opacity: chunkProgress && chunkProgress.total > 0 ? 1 : 0.7,
+                    transition: "width 0.25s ease",
+                  }}
+                />
+              </div>
             )}
           </div>
         )}

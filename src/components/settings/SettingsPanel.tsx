@@ -15,6 +15,7 @@ import { McpApiSettingsPanel } from "../../features/mcp-api-settings";
 import { AsrApiSettingsPanel } from "../../features/asr-api-settings";
 import { LocalAsrSettingsPanel } from "../../features/local-asr";
 import { OllamaSettingsPanel } from "../../features/ollama-settings";
+import { ModernSelect } from "../common/ModernSelect";
 
 // ---- Component ----
 
@@ -82,6 +83,7 @@ export default function SettingsPanel() {
         <>
           <ThemeSettingsCard />
           <DisplaySettingsTab />
+          <FileStorageSettingsCard />
           {/* ---- About ---- */}
           <div className="card">
             <h2 className="card-title">このアプリについて</h2>
@@ -246,6 +248,111 @@ function DisplaySettingsTab() {
           >
             <RotateCcw size={16} aria-hidden="true" />
           </button>
+        </div>
+      </div>
+
+      {message && (
+        <p
+          style={{
+            fontSize: 12,
+            marginTop: 8,
+            color: message.type === "ok" ? "var(--success)" : "var(--error)",
+          }}
+        >
+          {message.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// ---- File storage & temp cleanup settings card ----
+
+const DEFAULT_FINAL_OUTPUT_DEST = "both" as const;
+const DEFAULT_TEMP_FILE_CLEANUP = "keep" as const;
+
+const FINAL_OUTPUT_DEST_OPTIONS = [
+  { value: "both" as const, label: "作業ディレクトリと元の動画フォルダの両方" },
+  { value: "work_dir" as const, label: "作業ディレクトリのみ（output フォルダ）" },
+  { value: "source_dir" as const, label: "元の動画フォルダのみ" },
+];
+
+const TEMP_FILE_CLEANUP_OPTIONS = [
+  { value: "keep" as const, label: "保持する（自動削除しない）" },
+  { value: "after_transcribe" as const, label: "文字起こし完了後に削除" },
+  { value: "after_export" as const, label: "字幕保存後に削除" },
+];
+
+function FileStorageSettingsCard() {
+  const [finalOutputDest, setFinalOutputDest] = useState<"both" | "work_dir" | "source_dir">(
+    DEFAULT_FINAL_OUTPUT_DEST,
+  );
+  const [tempFileCleanup, setTempFileCleanup] = useState<"keep" | "after_transcribe" | "after_export">(
+    DEFAULT_TEMP_FILE_CLEANUP,
+  );
+  const [message, setMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const settings = await getServiceSettings();
+        if (cancelled) return;
+        setFinalOutputDest(settings.final_output_dest ?? DEFAULT_FINAL_OUTPUT_DEST);
+        setTempFileCleanup(settings.temp_file_cleanup ?? DEFAULT_TEMP_FILE_CLEANUP);
+      } catch {
+        // Keep defaults if settings fail to load
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  const persist = async (
+    nextDest: "both" | "work_dir" | "source_dir",
+    nextCleanup: "keep" | "after_transcribe" | "after_export",
+  ) => {
+    try {
+      const current = await getServiceSettings();
+      await saveServiceSettings({
+        ...current,
+        final_output_dest: nextDest,
+        temp_file_cleanup: nextCleanup,
+      });
+      setMessage(null);
+    } catch (e) {
+      setMessage({ type: "err", text: `保存に失敗しました: ${e}` });
+    }
+  };
+
+  return (
+    <div className="card">
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <span className="theme-picker-label">最終 SRT / ASS / JSON の保存先</span>
+          <ModernSelect
+            ariaLabel="最終 SRT / ASS / JSON の保存先"
+            value={finalOutputDest}
+            options={FINAL_OUTPUT_DEST_OPTIONS}
+            minWidth={310}
+            onChange={(next) => {
+              setFinalOutputDest(next);
+              void persist(next, tempFileCleanup);
+            }}
+          />
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <span className="theme-picker-label">一時ファイルの削除タイミング</span>
+          <ModernSelect
+            ariaLabel="一時ファイルの削除タイミング"
+            value={tempFileCleanup}
+            options={TEMP_FILE_CLEANUP_OPTIONS}
+            minWidth={310}
+            onChange={(next) => {
+              setTempFileCleanup(next);
+              void persist(finalOutputDest, next);
+            }}
+          />
         </div>
       </div>
 
