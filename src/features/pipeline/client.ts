@@ -153,6 +153,28 @@ export function pipelineEvaluateComplementarity(args: {
   return invoke<ComplementaryErrorReport>("pipeline_evaluate_complementarity", args);
 }
 
+export function pipelineApiChat(args: {
+  providerId: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  formatJson?: boolean;
+  temperature?: number;
+}): Promise<string> {
+  return invoke<string>("pipeline_api_chat", args);
+}
+
+export function pipelineCliChat(args: {
+  provider: string;
+  model: string;
+  effort?: string;
+  reasoning?: string;
+  systemPrompt: string;
+  userPrompt: string;
+}): Promise<string> {
+  return invoke<string>("pipeline_cli_chat", args);
+}
+
 export function pipelineAlignAndDiarize(args: {
   audioPath: string;
   text: string;

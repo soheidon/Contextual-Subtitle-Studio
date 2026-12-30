@@ -12,6 +12,15 @@ export interface CorrectionHistoryEntry {
   model?: string;
 }
 
+export interface TranslatedCueItem {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speakerId: string | null;
+  text: string;
+  sourceText?: string;
+}
+
 export interface SharedTranscriptDocument {
   version: number;
   sourceAudioPath: string;
@@ -91,8 +100,12 @@ interface TranscribeInputState {
   lastResult1: string;
   lastResult2: string;
   alignedSegments: AlignedUtterance[];
-  translatedCues: Array<{ id: string; startMs: number; endMs: number; speakerId: string | null; text: string }>;
+  translatedCues: TranslatedCueItem[];
   correctionHistory: Record<string, CorrectionHistoryEntry>;
+  autoCorrectPending: boolean;
+  isTranscribing: boolean;
+  transcribeStatusMessage: string | null;
+  transcribeError: string | null;
   setAudioPath: (path: string) => void;
   setDurationSecs: (secs: number | null) => void;
   setMode: (mode: TranscribeMode) => void;
@@ -110,17 +123,21 @@ interface TranscribeInputState {
   setLastResult1: (text: string) => void;
   setLastResult2: (text: string) => void;
   setAlignedSegments: (segs: AlignedUtterance[]) => void;
-  setTranslatedCues: (cues: Array<{ id: string; startMs: number; endMs: number; speakerId: string | null; text: string }>) => void;
+  setTranslatedCues: (cues: TranslatedCueItem[]) => void;
   upsertCorrectionHistory: (segmentId: string, entry: CorrectionHistoryEntry) => void;
   clearCorrectionHistoryEntry: (segmentId: string) => void;
   clearAllCorrectionHistory: () => void;
+  setAutoCorrectPending: (pending: boolean) => void;
+  setIsTranscribing: (running: boolean) => void;
+  setTranscribeStatusMessage: (msg: string | null) => void;
+  setTranscribeError: (err: string | null) => void;
   reset: () => void;
 }
 
 const INITIAL_STATE = {
   audioPath: "",
   durationSecs: null as number | null,
-  mode: "single" as TranscribeMode,
+  mode: "dual" as TranscribeMode,
   engine1: "qwen3-asr",
   engine2: "firered-asr2-aed",
   correctionMode: "standard" as CorrectionMode,
@@ -135,8 +152,12 @@ const INITIAL_STATE = {
   lastResult1: "",
   lastResult2: "",
   alignedSegments: [] as AlignedUtterance[],
-  translatedCues: [] as Array<{ id: string; startMs: number; endMs: number; speakerId: string | null; text: string }>,
+  translatedCues: [] as TranslatedCueItem[],
   correctionHistory: {} as Record<string, CorrectionHistoryEntry>,
+  autoCorrectPending: false,
+  isTranscribing: false,
+  transcribeStatusMessage: null as string | null,
+  transcribeError: null as string | null,
 };
 
 export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
@@ -176,6 +197,10 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
       return { correctionHistory: next };
     }),
   clearAllCorrectionHistory: () => set({ correctionHistory: {} }),
+  setAutoCorrectPending: (autoCorrectPending) => set({ autoCorrectPending }),
+  setIsTranscribing: (isTranscribing) => set({ isTranscribing }),
+  setTranscribeStatusMessage: (transcribeStatusMessage) => set({ transcribeStatusMessage }),
+  setTranscribeError: (transcribeError) => set({ transcribeError }),
   reset: () =>
     set({
       ...INITIAL_STATE,
@@ -183,5 +208,9 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
       alignedSegments: [],
       translatedCues: [],
       correctionHistory: {},
+      autoCorrectPending: false,
+      isTranscribing: false,
+      transcribeStatusMessage: null,
+      transcribeError: null,
     }),
 }));

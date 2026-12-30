@@ -143,6 +143,9 @@ describe("InputFileCard & TranscribePage", () => {
         <TranscribePage />
       </MemoryRouter>,
     );
+    expect(screen.getByLabelText("ASRエンジン 2")).toBeInTheDocument();
+    expect(screen.getByLabelText("タイムスタンプ基準")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("実行方式"), { target: { value: "single" } });
     expect(screen.queryByLabelText("ASRエンジン 2")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("タイムスタンプ基準")).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("実行方式"), { target: { value: "dual" } });

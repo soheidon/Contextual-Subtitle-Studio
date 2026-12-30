@@ -35,7 +35,7 @@ export function WorkDirCard({ disabled = false, onWorkDirSelected }: WorkDirCard
   };
 
   return (
-    <div className="card" style={{ marginBottom: 16 }}>
+    <div className="card" style={{ marginBottom: 0 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>作業ディレクトリ</span>
         <input

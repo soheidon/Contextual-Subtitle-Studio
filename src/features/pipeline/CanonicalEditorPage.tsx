@@ -1,15 +1,16 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Copy, ArrowLeft, Subtitles, FolderOpen, Save, Clock } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../stores/useTranscribeInputStore";
-import { pipelineAlignAndDiarize, pipelineOllamaChat } from "./client";
+import { pipelineAlignAndDiarize, pipelineApiChat, pipelineCliChat, pipelineOllamaChat } from "./client";
 import { computeCharacterDiff } from "./diff";
+import { EngineSelector, type EngineOption, type EngineSelection } from "./EngineSelector";
 import { CanonicalEditorView, type CompareSegmentRow } from "./CanonicalEditorView";
 import type { TranscriptDocument as CanonicalTranscriptDocument, TranscriptSegment } from "./transcript";
 
-const CANONICAL_CORRECTION_LLM_OPTIONS = [
+const CANONICAL_CORRECTION_LLM_OPTIONS: EngineOption[] = [
   { id: "gemma4:26b", label: "Gemma 4 26B（多言語比較基準）" },
   { id: "qwen3.5:9b-q8_0", label: "Qwen3.5 9B Q8_0（普通話・広東語）" },
   { id: "hf.co/Mungert/A.X-4.0-Light-GGUF:Q8_0", label: "A.X 4.0 Light 7B Q8（韓国語補正）" },
@@ -197,6 +198,7 @@ export function CanonicalEditorPage() {
   const lastResult2 = useTranscribeInputStore((s) => s.lastResult2);
   const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
   const correctionHistory = useTranscribeInputStore((s) => s.correctionHistory);
+  const autoCorrectPending = useTranscribeInputStore((s) => s.autoCorrectPending);
   const setAudioPath = useTranscribeInputStore((s) => s.setAudioPath);
   const setDurationSecs = useTranscribeInputStore((s) => s.setDurationSecs);
   const setMode = useTranscribeInputStore((s) => s.setMode);
@@ -209,12 +211,21 @@ export function CanonicalEditorPage() {
   const upsertCorrectionHistory = useTranscribeInputStore((s) => s.upsertCorrectionHistory);
   const clearCorrectionHistoryEntry = useTranscribeInputStore((s) => s.clearCorrectionHistoryEntry);
   const clearAllCorrectionHistory = useTranscribeInputStore((s) => s.clearAllCorrectionHistory);
+  const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
 
   const [editedMap, setEditedMap] = useState<Record<string, string>>({});
   const [aligning, setAligning] = useState(false);
-  const [correctionModel, setCorrectionModel] = useState(CANONICAL_CORRECTION_LLM_OPTIONS[0].id);
+  const [correctionSel, setCorrectionSel] = useState<EngineSelection>({
+    backend: "cli",
+    provider: "agy",
+    model: "gemini-helium",
+    effort: "medium",
+    reasoning: "on",
+  });
   const [correctingSegmentId, setCorrectingSegmentId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const correctionBackend = correctionSel.backend;
+  const correctionModel = correctionSel.model;
 
   const hasContent = Boolean(lastResult1 || lastResult2);
 
@@ -341,6 +352,37 @@ export function CanonicalEditorPage() {
       ? `重要: ASR2 (${engine2}) は仕様上、句読点（。，？！等）を出力しない場合があります。ASR2に句読点がないことだけを理由に ？・！・。 を削除しないでください。疑問・感嘆は会話全体の流れで判断してください。`
       : "";
 
+  const callCorrectionChat = async (systemPrompt: string, userPrompt: string): Promise<string> => {
+    if (correctionBackend === "ollama") {
+      return pipelineOllamaChat({
+        model: correctionModel,
+        systemPrompt,
+        userPrompt,
+        formatJson: true,
+        numCtx: 4096,
+        temperature: 0.1,
+      });
+    }
+    if (correctionBackend === "api") {
+      return pipelineApiChat({
+        providerId: correctionSel.provider,
+        model: correctionModel,
+        systemPrompt,
+        userPrompt,
+        formatJson: true,
+        temperature: 0.1,
+      });
+    }
+    return pipelineCliChat({
+      provider: correctionSel.provider,
+      model: correctionModel,
+      effort: correctionSel.effort,
+      reasoning: correctionSel.reasoning,
+      systemPrompt,
+      userPrompt,
+    });
+  };
+
   const handleCorrectSegment = async (seg: TranscriptSegment, strength: "strong" | "gentle") => {
     setCorrectingSegmentId(seg.id);
     setNotice(null);
@@ -378,14 +420,7 @@ export function CanonicalEditorPage() {
       .join("\n");
 
     try {
-      const raw = await pipelineOllamaChat({
-        model: correctionModel,
-        systemPrompt,
-        userPrompt,
-        formatJson: true,
-        numCtx: 4096,
-        temperature: 0.1,
-      });
+      const raw = await callCorrectionChat(systemPrompt, userPrompt);
       const { correctedText, reason } = parseCorrectionJsonResponse(raw, seg.text);
       setEditedMap((prev) => ({ ...prev, [seg.id]: correctedText }));
       upsertCorrectionHistory(seg.id, {
@@ -404,7 +439,11 @@ export function CanonicalEditorPage() {
 
   const [batchCorrecting, setBatchCorrecting] = useState(false);
 
-  const runSceneBatchCorrection = async (targetScenes: TranscriptSegment[][], label: string) => {
+  const runSceneBatchCorrection = async (
+    targetScenes: TranscriptSegment[][],
+    label: string,
+    autoNavigateOnComplete = false,
+  ) => {
     if (targetScenes.length === 0) return;
     setBatchCorrecting(true);
     setNotice(null);
@@ -438,14 +477,10 @@ export function CanonicalEditorPage() {
             current: seg.text,
           };
         });
-        const raw = await pipelineOllamaChat({
-          model: correctionModel,
+        const raw = await callCorrectionChat(
           systemPrompt,
-          userPrompt: JSON.stringify({ scene_index: sIdx + 1, items: scenePayload }, null, 2),
-          formatJson: true,
-          numCtx: 4096,
-          temperature: 0.1,
-        });
+          JSON.stringify({ scene_index: sIdx + 1, items: scenePayload }, null, 2),
+        );
         const mapped = parseSceneCorrectionResponse(raw);
         for (const seg of scene) {
           const res = mapped[seg.id];
@@ -464,6 +499,9 @@ export function CanonicalEditorPage() {
         type: "ok",
         text: `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`,
       });
+      if (autoNavigateOnComplete) {
+        navigate("/subtitles");
+      }
     } catch (e) {
       setNotice({ type: "err", text: `${label} に失敗しました: ${String(e)}` });
     } finally {
@@ -484,6 +522,12 @@ export function CanonicalEditorPage() {
 
   const reviewCount = canonicalDoc.segments.filter((s) => compareRows[s.id]?.needsReview).length;
   const totalCount = canonicalDoc.segments.length;
+
+  useEffect(() => {
+    if (!autoCorrectPending || !hasContent || batchCorrecting || scenes.length === 0) return;
+    setAutoCorrectPending(false);
+    void runSceneBatchCorrection(scenes, "自動LLM補正", true);
+  }, [autoCorrectPending, batchCorrecting, hasContent, scenes, setAutoCorrectPending]);
   const handleLoadJson = async () => {
     setNotice(null);
     try {
@@ -603,9 +647,14 @@ export function CanonicalEditorPage() {
                   <Copy size={14} aria-hidden="true" />
                   正本コピー
                 </button>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => navigate("/subtitles")}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={batchCorrecting}
+                  onClick={() => navigate("/subtitles")}
+                >
                   <Subtitles size={14} aria-hidden="true" />
-                  字幕作成へ進む
+                  {batchCorrecting ? "LLM補正完了待ち..." : "字幕作成へ進む"}
                 </button>
               </>
             )}
@@ -613,30 +662,25 @@ export function CanonicalEditorPage() {
         </div>
         {hasContent && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-            <label
+            <div
               style={{
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 6,
                 fontSize: 12,
                 color: "var(--on-surface-variant)",
+                flexWrap: "wrap",
               }}
             >
               <span style={{ fontWeight: 600 }}>補正モデル</span>
-              <select
-                className="form-input"
-                value={correctionModel}
+              <EngineSelector
+                labelPrefix="補正"
+                value={correctionSel}
+                onChange={setCorrectionSel}
+                ollamaOptions={CANONICAL_CORRECTION_LLM_OPTIONS}
                 disabled={correctingSegmentId !== null || batchCorrecting}
-                onChange={(e) => setCorrectionModel(e.target.value)}
-                style={{ width: "auto", minWidth: 240 }}
-              >
-                {CANONICAL_CORRECTION_LLM_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+              />
+            </div>
             {reviewCount > 0 && (
               <button
                 type="button"

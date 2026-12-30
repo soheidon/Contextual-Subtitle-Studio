@@ -1,22 +1,32 @@
 import { useEffect, useState } from "react";
-import { Languages, Sparkles } from "lucide-react";
-import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
+import { Languages } from "lucide-react";
+import { useDictionaryStore, type Character, type GlossaryEntry } from "../../stores/useDictionaryStore";
+import { useProjectStore } from "../../stores/useProjectStore";
+import { useTranscribeInputStore, type TranslatedCueItem } from "../../stores/useTranscribeInputStore";
 import {
+  pipelineApiChat,
   pipelineBuildTranslationPrompt,
+  pipelineCliChat,
   pipelineGetTranslationPresets,
   pipelineOllamaChat,
 } from "./client";
+import { EngineSelector, type EngineOption, type EngineSelection } from "./EngineSelector";
 import type { TranslationModelPreset } from "./types";
 
-const CORRECTION_LLM_OPTIONS = [
+const OLLAMA_COMPACT_OPTIONS: EngineOption[] = [
   { id: "gemma4:26b", label: "Gemma 4 26B（多言語比較基準）" },
   { id: "qwen3.5:9b-q8_0", label: "Qwen3.5 9B Q8_0（普通話・広東語）" },
-  { id: "hf.co/Mungert/A.X-4.0-Light-GGUF:Q8_0", label: "A.X 4.0 Light 7B Q8（韓国語補正）" },
+  { id: "hf.co/Mungert/A.X-4.0-Light-GGUF:Q8_0", label: "A.X 4.0 Light 7B Q8（韓国語）" },
   {
     id: "hf.co/mradermacher/Gemma4-26B-A4B-Korean-Opus-4.6-Distilled-GGUF:Q4_K_M",
-    label: "KoGemopus 4 26B（韓国語補正・翻訳）",
+    label: "KoGemopus 4 26B（韓国語）",
   },
 ];
+
+export interface Phase2PanelProps {
+  maxCps?: number;
+  onMaxCpsChange?: (next: number) => void;
+}
 
 function splitLinesForTranslation(text: string): string[] {
   return text
@@ -26,24 +36,147 @@ function splitLinesForTranslation(text: string): string[] {
     .filter(Boolean);
 }
 
+function buildCharactersHint(characters: Character[]): string {
+  if (characters.length === 0) return "";
+  return characters
+    .map((c) => {
+      const names = [c.japanese_name, c.chinese_name, c.english_name].filter(Boolean).join(" / ");
+      const details = [
+        c.role ? `役割:${c.role}` : "",
+        c.default_register ? `口調:${c.default_register}` : "",
+        c.speech_style ? `話し方:${c.speech_style}` : "",
+        c.notes ? `備考:${c.notes}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      return details ? `- ${names}（${details}）` : `- ${names}`;
+    })
+    .join("\n");
+}
+
+function buildGlossaryHint(glossary: GlossaryEntry[]): string {
+  if (glossary.length === 0) return "";
+  return glossary
+    .map((g) => (g.notes ? `- ${g.source} → ${g.target}（${g.notes}）` : `- ${g.source} → ${g.target}`))
+    .join("\n");
+}
+
+interface SourceCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speakerId: string | null;
+  text: string;
+}
+
+function groupSourceCuesIntoScenes(
+  cues: SourceCue[],
+  gapThresholdMs = 2000,
+  maxItems = 12,
+  maxChars = 600,
+): SourceCue[][] {
+  if (cues.length === 0) return [];
+  const scenes: SourceCue[][] = [];
+  let current: SourceCue[] = [];
+  let chars = 0;
+
+  for (const cue of cues) {
+    const prev = current[current.length - 1];
+    const gap = prev ? cue.startMs - prev.endMs : 0;
+    const shouldSplit =
+      prev && (gap >= gapThresholdMs || current.length >= maxItems || chars + cue.text.length > maxChars);
+    if (shouldSplit) {
+      scenes.push(current);
+      current = [cue];
+      chars = cue.text.length;
+    } else {
+      current.push(cue);
+      chars += cue.text.length;
+    }
+  }
+  if (current.length > 0) scenes.push(current);
+  return scenes;
+}
+
+function countSubtitleChars(text: string): number {
+  let count = 0;
+  for (const ch of Array.from(text.replace(/\r?\n/g, ""))) {
+    const code = ch.codePointAt(0) ?? 0;
+    // Half-width ASCII, spaces, and common Japanese/Latin punctuation count as 0.5.
+    if (
+      code <= 0x7f ||
+      "、。！？「」『』・…—―（）().,!?;: ".includes(ch)
+    ) {
+      count += 0.5;
+    } else {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function parseTranslatedItemsJson(raw: string): Record<string, string> {
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const out: Record<string, string> = {};
+  try {
+    const parsed = JSON.parse(cleaned) as { items?: Array<{ id?: unknown; ja?: unknown; text?: unknown }> };
+    const items = Array.isArray(parsed.items) ? parsed.items : [];
+    for (const item of items) {
+      if (typeof item.id !== "string" || !item.id.trim()) continue;
+      const ja = typeof item.ja === "string" ? item.ja : typeof item.text === "string" ? item.text : "";
+      if (ja.trim()) out[item.id.trim()] = ja.trim();
+    }
+  } catch {
+    // Caller falls back to numbered lines parser.
+  }
+  return out;
+}
+
 /**
- * Phase 2 panel keeping source-language LLM correction decoupled from Japanese translation,
- * wired directly to local Ollama `/api/chat` (with thinking-marker stripping in Rust).
+ * Step 1 card inside SubtitleCreatorPage: contextual scene-grouped Japanese translation
+ * using corrected canonical text, speaker IDs, and dictionary/character context.
  */
-export function Phase2Panel() {
-  const mode = useTranscribeInputStore((s) => s.mode);
+export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) {
   const lastLanguage = useTranscribeInputStore((s) => s.lastLanguage);
   const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
-  const lastResult2 = useTranscribeInputStore((s) => s.lastResult2);
   const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
-  const setLastResult1 = useTranscribeInputStore((s) => s.setLastResult1);
+  const correctionHistory = useTranscribeInputStore((s) => s.correctionHistory);
   const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
 
-  const [correctionLlm, setCorrectionLlm] = useState(CORRECTION_LLM_OPTIONS[0].id);
+  const characters = useDictionaryStore((s) => s.characters);
+  const glossary = useDictionaryStore((s) => s.glossary);
+  const projectName = useProjectStore((s) => s.projectName);
+
   const [translationPresets, setTranslationPresets] = useState<TranslationModelPreset[]>([]);
-  const [translationPresetId, setTranslationPresetId] = useState("gemma4-26b");
-  const [busyAction, setBusyAction] = useState<"correct" | "translate" | null>(null);
+  const [translationSel, setTranslationSel] = useState<EngineSelection>({
+    backend: "cli",
+    provider: "agy",
+    model: "gemini-helium",
+    effort: "medium",
+    reasoning: "on",
+  });
+  const [compactSel, setCompactSel] = useState<EngineSelection>({
+    backend: "cli",
+    provider: "agy",
+    model: "gemini-helium",
+    effort: "medium",
+    reasoning: "on",
+  });
+  const [localMaxCps, setLocalMaxCps] = useState(maxCps);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  const translationBackend = translationSel.backend;
+  const translationPresetId = translationSel.model;
+  const compactBackend = compactSel.backend;
+  const compactModel = compactSel.model;
+
+  const effectiveMaxCps = onMaxCpsChange ? maxCps : localMaxCps;
+  const updateMaxCps = (val: number) => {
+    const clamped = Math.min(10, Math.max(2, Number.isFinite(val) ? val : 4.0));
+    if (onMaxCpsChange) onMaxCpsChange(clamped);
+    else setLocalMaxCps(clamped);
+  };
 
   useEffect(() => {
     let active = true;
@@ -51,8 +184,8 @@ export function Phase2Panel() {
       .then((list) => {
         if (active && Array.isArray(list)) {
           setTranslationPresets(list);
-          if (list.length > 0 && !list.some((p) => p.id === translationPresetId)) {
-            setTranslationPresetId(list[0].id);
+          if (list.length > 0 && !list.some((p) => p.id === translationPresetId) && translationBackend === "ollama") {
+            setTranslationSel((prev) => ({ ...prev, model: list[0].id }));
           }
         }
       })
@@ -62,100 +195,245 @@ export function Phase2Panel() {
     return () => {
       active = false;
     };
-  }, [translationPresetId]);
+  }, [translationBackend, translationPresetId]);
+
+  const ollamaTranslationOptions: EngineOption[] =
+    translationPresets.length > 0
+      ? translationPresets.map((p) => ({ id: p.id, label: p.displayName }))
+      : [{ id: "gemma4-26b", label: "Gemma 4 26B (多言語補正・翻訳)" }];
 
   const selectedPreset =
     translationPresets.find((p) => p.id === translationPresetId) ?? translationPresets[0];
 
-  const handleCorrectSource = async () => {
-    if (!lastResult1.trim()) return;
-    setBusyAction("correct");
-    setNotice(null);
-    try {
-      const systemPrompt =
-        "あなたはドラマ字幕の文字起こし校正者です。原語のまま誤認識・同音異義語・重複ループを修正し、句読点を整えてください。要約・翻訳・推測による内容追加は禁止します。修正後の原語テキスト本文のみ出力してください。";
-      const userPrompt =
-        mode === "dual" && lastResult2.trim()
-          ? `【ASR1】\n${lastResult1}\n\n【ASR2】\n${lastResult2}\n\n2つのASR結果を比較統合し、より正確な原語テキストのみ出力してください。`
-          : lastResult1;
-      const corrected = await pipelineOllamaChat({
-        model: correctionLlm,
-        systemPrompt,
-        userPrompt,
-        numCtx: 4096,
-        temperature: 0.1,
-      });
-      if (!corrected.trim()) {
-        throw new Error("モデルから空の応答が返りました。");
-      }
-      setLastResult1(corrected.trim());
-      setNotice({ type: "ok", text: `原語補正が完了しました（${correctionLlm}）。` });
-    } catch (e) {
-      setNotice({ type: "err", text: `原語補正に失敗しました: ${String(e)}` });
-    } finally {
-      setBusyAction(null);
+  const correctedCount = Object.keys(correctionHistory).length;
+
+  const buildCanonicalSourceCues = (): SourceCue[] => {
+    if (alignedSegments.length > 0) {
+      return alignedSegments.map((seg) => ({
+        id: seg.id,
+        startMs: seg.startMs,
+        endMs: seg.endMs,
+        speakerId: seg.speakerId,
+        text: correctionHistory[seg.id]?.afterText ?? seg.text,
+      }));
     }
+    const lines = splitLinesForTranslation(lastResult1);
+    return lines.map((line, i) => {
+      const id = `seg-${String(i + 1).padStart(6, "0")}`;
+      return {
+        id,
+        startMs: i * 3000,
+        endMs: (i + 1) * 3000,
+        speakerId: null,
+        text: correctionHistory[id]?.afterText ?? line,
+      };
+    });
   };
 
   const handleTranslateJa = async () => {
-    const sourceLines =
-      alignedSegments.length > 0
-        ? alignedSegments.map((s) => s.text)
-        : splitLinesForTranslation(lastResult1);
-    if (sourceLines.length === 0 || !selectedPreset) return;
+    const sourceCues = buildCanonicalSourceCues();
+    if (sourceCues.length === 0 || (translationBackend === "ollama" && !selectedPreset)) return;
 
-    setBusyAction("translate");
+    const scenes = groupSourceCuesIntoScenes(sourceCues);
+    const dictionaryHint = buildGlossaryHint(glossary);
+    const charactersHint = buildCharactersHint(characters);
+
+    setBusy(true);
     setNotice(null);
     try {
-      const systemPrompt = await pipelineBuildTranslationPrompt({
+      const basePrompt = await pipelineBuildTranslationPrompt({
         sourceLang: lastLanguage || "zh-CN",
-        dictionaryHint: "",
-        charactersHint: "",
+        dictionaryHint,
+        charactersHint,
         avoidGenderedSpeech: true,
       });
-      const numberedInput = sourceLines.map((l, i) => `${i + 1}. ${l}`).join("\n");
-      const raw = await pipelineOllamaChat({
-        model: selectedPreset.modelRef,
-        systemPrompt: `${systemPrompt}\n出力は入力と同じ件数の「番号. 日本語訳」の行のみにしてください。解説は不要です。`,
-        userPrompt: numberedInput,
-        numCtx: 4096,
-        temperature: 0.1,
-      });
-      const parsedLines = raw
-        .split(/\r?\n/)
-        .map((line) => line.replace(/^\s*\d+[\.\):：、]\s*/, "").trim())
-        .filter(Boolean);
+      const systemPrompt = [
+        basePrompt,
+        projectName ? `作品名: ${projectName}` : "",
+        "同じ場面・会話の流れに属するセリフをまとめて渡します。話者ID（speaker）が同じ人物は、場面を通じて一人称・口調（常体/敬体）を統一してください。",
+        "不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は避け、自然なドラマ字幕の日本語に訳してください。",
+        '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "ja": "日本語字幕訳"}]}',
+      ]
+        .filter(Boolean)
+        .join("\n");
 
-      if (parsedLines.length === 0) {
+      const translatedMap: Record<string, string> = {};
+      for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
+        const scene = scenes[sIdx];
+        setNotice({
+          type: "ok",
+          text: `日本語翻訳中: 場面 ${sIdx + 1}/${scenes.length}（${scene.length}件）...`,
+        });
+        const payload = {
+          scene_index: sIdx + 1,
+          items: scene.map((c) => ({
+            id: c.id,
+            speaker: c.speakerId ?? "unknown",
+            text: c.text,
+          })),
+        };
+        const raw =
+          translationBackend === "api"
+            ? await pipelineApiChat({
+                providerId: translationSel.provider,
+                model: translationSel.model,
+                systemPrompt,
+                userPrompt: JSON.stringify(payload, null, 2),
+                formatJson: true,
+                temperature: 0.1,
+              })
+            : translationBackend === "cli"
+              ? await pipelineCliChat({
+                  provider: translationSel.provider,
+                  model: translationSel.model,
+                  effort: translationSel.effort,
+                  reasoning: translationSel.reasoning,
+                  systemPrompt,
+                  userPrompt: JSON.stringify(payload, null, 2),
+                })
+              : await pipelineOllamaChat({
+                  model: selectedPreset!.modelRef,
+                  systemPrompt,
+                  userPrompt: JSON.stringify(payload, null, 2),
+                  formatJson: true,
+                  numCtx: 4096,
+                  temperature: 0.1,
+                });
+        const parsedJson = parseTranslatedItemsJson(raw);
+        if (Object.keys(parsedJson).length > 0) {
+          Object.assign(translatedMap, parsedJson);
+        } else {
+          const lines = raw
+            .split(/\r?\n/)
+            .map((line) => line.replace(/^\s*\d+[\.\):：、]\s*/, "").trim())
+            .filter(Boolean);
+          scene.forEach((c, idx) => {
+            if (lines[idx]) translatedMap[c.id] = lines[idx];
+          });
+        }
+      }
+
+      const translatedCount = sourceCues.filter((c) => Boolean(translatedMap[c.id])).length;
+      if (translatedCount === 0) {
         throw new Error("翻訳結果が空でした。別モデルを試すか再度実行してください。");
       }
 
-      const cues = sourceLines.map((srcText, i) => {
-        const base = alignedSegments[i];
-        return {
-          id: base?.id ?? `cue-${String(i + 1).padStart(5, "0")}`,
-          startMs: base?.startMs ?? i * 3000,
-          endMs: base?.endMs ?? (i + 1) * 3000,
-          speakerId: base?.speakerId ?? null,
-          text: parsedLines[i] || srcText,
-        };
-      });
+      // Mandatory scene-aware CPS compaction pass: tighten lines that exceed effectiveMaxCps
+      // using the full surrounding scene dialogue so tone, pronouns, and flow stay coherent.
+      let compactedCount = 0;
+      const totalOverLimit = sourceCues.filter((c) => {
+        const ja = translatedMap[c.id];
+        if (!ja) return false;
+        const dur = Math.max(0.5, (c.endMs - c.startMs) / 1000);
+        return countSubtitleChars(ja) > dur * effectiveMaxCps;
+      }).length;
+
+      if (totalOverLimit > 0) {
+        const compactSystemPrompt = [
+          "あなたはプロの日本語映像字幕ライターです。",
+          "同じ場面（full_scene）の全セリフと会話の流れ・話者関係を総合的に踏まえて、targets に挙げたセリフのみを自然な日本語字幕へ整え直してください。",
+          "意味・重要情報・話者の口調（常体/敬体・一人称）・固有名詞の統一を維持し、指定の max_chars 以内に収めてください。",
+          "前後のセリフと重複する主語や説明を自然に省くなど、ドラマ字幕として読みやすい日本語にしてください。",
+          "不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は使わないでください。",
+          '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "ja": "コンパクト化した日本語"}]}',
+        ].join("\n");
+
+        for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
+          const scene = scenes[sIdx];
+          const targets = scene
+            .map((c) => {
+              const ja = translatedMap[c.id];
+              if (!ja) return null;
+              const dur = Math.max(0.5, (c.endMs - c.startMs) / 1000);
+              const chars = countSubtitleChars(ja);
+              const maxChars = Math.max(4, Math.floor(dur * effectiveMaxCps));
+              if (chars <= dur * effectiveMaxCps) return null;
+              return { id: c.id, speaker: c.speakerId ?? "unknown", max_chars: maxChars, current_ja: ja, source: c.text };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+          if (targets.length === 0) continue;
+
+          setNotice({
+            type: "ok",
+            text: `場面 ${sIdx + 1}/${scenes.length} の流れを踏まえて超過 ${targets.length} 件をコンパクト化中...`,
+          });
+          const fullScene = scene.map((c) => ({
+            id: c.id,
+            speaker: c.speakerId ?? "unknown",
+            source: c.text,
+            current_ja: translatedMap[c.id] ?? "",
+          }));
+          const compactUserPrompt = JSON.stringify(
+            { scene_index: sIdx + 1, full_scene: fullScene, targets },
+            null,
+            2,
+          );
+          const rawCompact =
+            compactBackend === "api"
+              ? await pipelineApiChat({
+                  providerId: compactSel.provider,
+                  model: compactModel,
+                  systemPrompt: compactSystemPrompt,
+                  userPrompt: compactUserPrompt,
+                  formatJson: true,
+                  temperature: 0.1,
+                })
+              : compactBackend === "cli"
+                ? await pipelineCliChat({
+                    provider: compactSel.provider,
+                    model: compactModel,
+                    effort: compactSel.effort,
+                    reasoning: compactSel.reasoning,
+                    systemPrompt: compactSystemPrompt,
+                    userPrompt: compactUserPrompt,
+                  })
+                : await pipelineOllamaChat({
+                    model: compactModel,
+                    systemPrompt: compactSystemPrompt,
+                    userPrompt: compactUserPrompt,
+                    formatJson: true,
+                    numCtx: 4096,
+                    temperature: 0.1,
+                  });
+          const compactMap = parseTranslatedItemsJson(rawCompact);
+          for (const item of targets) {
+            const nextJa = compactMap[item.id];
+            if (nextJa && countSubtitleChars(nextJa) < countSubtitleChars(item.current_ja)) {
+              translatedMap[item.id] = nextJa;
+              compactedCount++;
+            }
+          }
+        }
+      }
+
+      const cues: TranslatedCueItem[] = sourceCues.map((c) => ({
+        id: c.id,
+        startMs: c.startMs,
+        endMs: c.endMs,
+        speakerId: c.speakerId,
+        text: translatedMap[c.id] || c.text,
+        sourceText: c.text,
+      }));
       setTranslatedCues(cues);
-      if (parsedLines.length < sourceLines.length) {
+
+      if (translatedCount < sourceCues.length) {
         setNotice({
           type: "err",
-          text: `一部のみ翻訳されました（${parsedLines.length}/${sourceLines.length} 件）。残りは原文のままです。`,
+          text: `一部のみ翻訳されました（${translatedCount}/${sourceCues.length} 件）。残りは原文のままです。`,
         });
       } else {
         setNotice({
           type: "ok",
-          text: `日本語翻訳が完了しました（${selectedPreset.displayName} / ${cues.length} 件）。上の「日本語 SRT 保存」からファイル保存できます。`,
+          text:
+            compactedCount > 0
+              ? `日本語翻訳・文字数調整が完了しました（${scenes.length} 場面 / ${cues.length} 件 / 圧縮 ${compactedCount} 件）。下の「日本語 SRT 保存」から保存できます。`
+              : `日本語翻訳が完了しました（${scenes.length} 場面 / ${cues.length} 件）。下の「日本語 SRT 保存」から保存できます。`,
         });
       }
     } catch (e) {
       setNotice({ type: "err", text: `日本語翻訳に失敗しました: ${String(e)}` });
     } finally {
-      setBusyAction(null);
+      setBusy(false);
     }
   };
 
@@ -163,78 +441,69 @@ export function Phase2Panel() {
     <section
       className="section-card"
       style={{ display: "flex", flexDirection: "column", gap: 10 }}
-      aria-label="Phase 2 LLM補正・翻訳モデル設定"
+      aria-label="日本語翻訳"
     >
-      <div className="section-header">
-        <h3 className="section-title">Phase 2: 原語LLM補正・日本語翻訳モデル（分離設定）</h3>
+      <div className="section-header" style={{ flexWrap: "wrap", gap: 8 }}>
+        <h3 className="section-title">1. 日本語に翻訳</h3>
+        <span style={{ fontSize: 11, color: "var(--on-surface-variant)" }}>
+          参照: 登場人物 {characters.length}名 / 用語辞書 {glossary.length}件 / 正本補正済み {correctedCount}件
+        </span>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>
-            原語統合・補正 LLM
-          </span>
-          <select
-            className="form-input"
-            value={correctionLlm}
-            disabled={busyAction !== null}
-            onChange={(e) => setCorrectionLlm(e.target.value)}
-          >
-            {CORRECTION_LLM_OPTIONS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>翻訳モデル</span>
+          <EngineSelector
+            labelPrefix="翻訳"
+            value={translationSel}
+            onChange={setTranslationSel}
+            ollamaOptions={ollamaTranslationOptions}
+            disabled={busy}
+          />
+        </div>
 
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>
-            日本語翻訳 LLM（補正とは独立）
-          </span>
-          <select
-            className="form-input"
-            value={translationPresetId}
-            disabled={busyAction !== null}
-            onChange={(e) => setTranslationPresetId(e.target.value)}
-          >
-            {translationPresets.length > 0 ? (
-              translationPresets.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.displayName}
-                </option>
-              ))
-            ) : (
-              <option value="gemma4-26b">Gemma 4 26B (多言語補正・翻訳)</option>
-            )}
-          </select>
-        </label>
-      </div>
-
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <button
           type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={busyAction !== null || !lastResult1.trim()}
-          onClick={() => void handleCorrectSource()}
-        >
-          <Sparkles size={14} aria-hidden="true" />
-          {busyAction === "correct" ? "原語補正中..." : "原語を統合・補正"}
-        </button>
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          disabled={busyAction !== null || !lastResult1.trim() || !selectedPreset}
+          className="btn btn-primary"
+          disabled={busy || !lastResult1.trim() || (translationBackend === "ollama" && !selectedPreset)}
           onClick={() => void handleTranslateJa()}
         >
-          <Languages size={14} aria-hidden="true" />
-          {busyAction === "translate" ? "日本語翻訳中..." : "日本語に翻訳"}
+          <Languages size={15} aria-hidden="true" />
+          {busy ? "日本語翻訳中..." : "日本語に翻訳"}
         </button>
-        {selectedPreset && (
-          <span style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
-            参照: <code>{selectedPreset.modelRef}</code>
+      </div>
+
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>
+            コンパクト化エンジン（必須・意味と口調を維持）
           </span>
-        )}
+          <EngineSelector
+            labelPrefix="コンパクト化"
+            value={compactSel}
+            onChange={setCompactSel}
+            ollamaOptions={OLLAMA_COMPACT_OPTIONS}
+            disabled={busy}
+          />
+        </div>
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>
+            1秒あたりの上限文字数
+          </span>
+          <input
+            type="number"
+            className="form-input"
+            aria-label="1秒あたりの上限文字数"
+            min={2}
+            max={10}
+            step={0.5}
+            value={effectiveMaxCps}
+            disabled={busy}
+            onChange={(e) => updateMaxCps(Number(e.target.value))}
+            style={{ width: 110 }}
+          />
+        </label>
       </div>
 
       {notice && (

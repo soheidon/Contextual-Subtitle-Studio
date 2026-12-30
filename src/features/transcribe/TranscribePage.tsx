@@ -182,13 +182,20 @@ export function TranscribePage() {
   const [bgEnabled, setBgEnabled] = useState(false);
   const [bgPath, setBgPath] = useState("");
 
-  const [running, setRunning] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const running = useTranscribeInputStore((s) => s.isTranscribing);
+  const statusMessage = useTranscribeInputStore((s) => s.transcribeStatusMessage);
+  const error = useTranscribeInputStore((s) => s.transcribeError);
+  const setRunning = useTranscribeInputStore((s) => s.setIsTranscribing);
+  const setStatusMessage = useTranscribeInputStore((s) => s.setTranscribeStatusMessage);
+  const setError = useTranscribeInputStore((s) => s.setTranscribeError);
   const navigate = useNavigate();
   const result1 = useTranscribeInputStore((s) => s.lastResult1);
   const result2 = useTranscribeInputStore((s) => s.lastResult2);
   const setResult1 = useTranscribeInputStore((s) => s.setLastResult1);
+  const setAlignedSegments = useTranscribeInputStore((s) => s.setAlignedSegments);
+  const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
+  const clearAllCorrectionHistory = useTranscribeInputStore((s) => s.clearAllCorrectionHistory);
+  const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
   const setResult2 = useTranscribeInputStore((s) => s.setLastResult2);
   const [, setSegments] = useState<TranscriptDocument["segments"]>([]);
 
@@ -345,6 +352,14 @@ export function TranscribePage() {
         setStatusMessage("文字起こしが完了しました。");
         addLog("success", "文字起こし", "完了しました");
       }
+
+      // Reset stale downstream results, trigger background scene-by-scene LLM correction,
+      // and open Canonical Editor immediately so the user can review while correction runs.
+      setAlignedSegments([]);
+      setTranslatedCues([]);
+      clearAllCorrectionHistory();
+      setAutoCorrectPending(true);
+      navigate("/editor");
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);

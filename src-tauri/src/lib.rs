@@ -369,6 +369,8 @@ pub fn run() {
             commands::pipeline::pipeline_update_prerequisite,
             commands::pipeline::pipeline_align_and_diarize,
             commands::pipeline::pipeline_ollama_chat,
+            commands::pipeline::pipeline_api_chat,
+            commands::pipeline::pipeline_cli_chat,
             commands::pipeline::pipeline_get_default_chunking_params,
             commands::pipeline::pipeline_parse_rttm,
             commands::pipeline::pipeline_build_asr_chunks,

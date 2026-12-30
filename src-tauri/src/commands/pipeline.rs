@@ -1044,19 +1044,30 @@ pub async fn pipeline_ollama_chat(
         }
     }
 
-    let resp = client
-        .post("http://localhost:11434/api/chat")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Ollama 接続エラー: {e}"))?;
-    let status = resp.status();
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| format!("Ollama 応答読込エラー: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Ollama 推論エラー ({status}): {raw}"));
+    let mut last_status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+    let mut raw = String::new();
+    for attempt in 0..2 {
+        let resp = client
+            .post("http://localhost:11434/api/chat")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Ollama 接続エラー: {e}"))?;
+        last_status = resp.status();
+        raw = resp
+            .text()
+            .await
+            .map_err(|e| format!("Ollama 応答読込エラー: {e}"))?;
+        let transient_cuda_crash = last_status == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            && (raw.contains("shared object initialization failed")
+                || raw.contains("llama-server process has terminated"));
+        if last_status.is_success() || !transient_cuda_crash || attempt == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    }
+    if !last_status.is_success() {
+        return Err(format!("Ollama 推論エラー ({last_status}): {raw}"));
     }
     let json: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Ollama JSON 解析エラー: {e}"))?;
@@ -1068,6 +1079,299 @@ pub async fn pipeline_ollama_chat(
     let cleaned = strip_thinking_markers(content);
     if cleaned.is_empty() {
         return Err("Ollama から空の応答が返りました（思考トークン超過または出力中断の可能性があります）。".to_string());
+    }
+    Ok(cleaned)
+}
+
+#[tauri::command]
+pub async fn pipeline_api_chat(
+    provider_id: String,
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+    format_json: Option<bool>,
+    temperature: Option<f32>,
+) -> Result<String, String> {
+    let pid = provider_id.trim().to_ascii_lowercase();
+    let (base_url, env_var, is_anthropic) = match pid.as_str() {
+        "deepseek" => ("https://api.deepseek.com/chat/completions", "DEEPSEEK_API_KEY", false),
+        "mimo" => ("https://api.xiaomimimo.com/v1/chat/completions", "XIAOMI_API_KEY", false),
+        "zai" => ("https://api.z.ai/api/paas/v4/chat/completions", "ZAI_API_KEY", false),
+        "minimax" => ("https://api.minimax.chat/v1/chat/completions", "MINIMAX_API_KEY", false),
+        "kimi" => ("https://api.moonshot.cn/v1/chat/completions", "MOONSHOT_API_KEY", false),
+        "openrouter" => ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY", false),
+        "anthropic" => ("https://api.anthropic.com/v1/messages", "ANTHROPIC_API_KEY", true),
+        other => return Err(format!("未対応のAPIプロバイダです: {other}")),
+    };
+
+    let api_key = std::env::var(env_var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("APIキー（{env_var}）が設定されていません。設定画面 → APIキー設定から保存してください。")
+        })?;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| format!("HTTP クライアント初期化失敗: {e}"))?;
+
+    let raw_content = if is_anthropic {
+        let body = serde_json::json!({
+            "model": model.trim(),
+            "max_tokens": 4096,
+            "system": system_prompt,
+            "messages": [{ "role": "user", "content": user_prompt }],
+        });
+        let resp = client
+            .post(base_url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Anthropic API 接続エラー: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Anthropic API 応答読込エラー: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("Anthropic API エラー ({status}): {text}"));
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("Anthropic JSON 解析エラー: {e}"))?;
+        json.get("content")
+            .and_then(|arr| arr.as_array())
+            .and_then(|arr| arr.iter().find_map(|item| item.get("text").and_then(|t| t.as_str())))
+            .unwrap_or("")
+            .to_string()
+    } else {
+        let mut body = serde_json::json!({
+            "model": model.trim(),
+            "temperature": temperature.unwrap_or(0.1),
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt },
+            ],
+        });
+        if format_json.unwrap_or(false) && pid != "minimax" {
+            body["response_format"] = serde_json::json!({ "type": "json_object" });
+        }
+        let resp = client
+            .post(base_url)
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("{pid} API 接続エラー: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("{pid} API 応答読込エラー: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("{pid} API エラー ({status}): {text}"));
+        }
+        let json: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{pid} JSON 解析エラー: {e}"))?;
+        json.get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.get("message"))
+            .and_then(|msg| msg.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let cleaned = strip_thinking_markers(&raw_content);
+    if cleaned.is_empty() {
+        return Err(format!("{pid} API から空の応答が返りました。"));
+    }
+    Ok(cleaned)
+}
+
+fn build_combined_cli_prompt(system_prompt: &str, user_prompt: &str) -> String {
+    format!(
+        "{}\n\n---\n\n{}\n",
+        system_prompt.trim(),
+        user_prompt.trim()
+    )
+}
+
+fn resolve_agy_model_id(model: &str, effort: &str) -> String {
+    let m = model.trim();
+    if m.is_empty() || m == "default" {
+        return String::new();
+    }
+    if m.contains("orchestrator")
+        || m.ends_with("-low")
+        || m.ends_with("-medium")
+        || m.ends_with("-high")
+        || m.ends_with("-xhigh")
+    {
+        return m.to_string();
+    }
+    let e = match effort.trim().to_ascii_lowercase().as_str() {
+        "low" | "medium" | "high" | "xhigh" => effort.trim().to_ascii_lowercase(),
+        _ => "medium".to_string(),
+    };
+    format!("{m}-{e}")
+}
+
+#[tauri::command]
+pub async fn pipeline_cli_chat(
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    reasoning: Option<String>,
+    system_prompt: String,
+    user_prompt: String,
+) -> Result<String, String> {
+    let prov = provider.trim().to_ascii_lowercase();
+    let eff = effort
+        .unwrap_or_else(|| "medium".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    let reasoning_on = reasoning
+        .unwrap_or_else(|| "off".to_string())
+        .trim()
+        .eq_ignore_ascii_case("on");
+    let combined_prompt = build_combined_cli_prompt(&system_prompt, &user_prompt);
+
+    let provider_for_err = provider.clone();
+    let out_text = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        if prov.contains("codex") {
+            let tmp_dir = tempfile::tempdir().map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
+            let out_path = tmp_dir.path().join("codex_last.txt");
+            let mut args = vec![
+                "exec".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "--ephemeral".to_string(),
+                "-s".to_string(),
+                "read-only".to_string(),
+                "-o".to_string(),
+                out_path.to_string_lossy().to_string(),
+            ];
+            let m = model.trim();
+            if !m.is_empty() && m != "default" {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            if !eff.is_empty() {
+                args.push("-c".to_string());
+                args.push(format!("model_reasoning_effort=\"{eff}\""));
+            }
+            args.push("-".to_string());
+
+            let mut child = if cfg!(windows) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.arg("/C").arg("codex").args(&args);
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            } else {
+                Command::new("codex")
+                    .args(&args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            }
+            .map_err(|e| format!("Codex CLI 起動失敗: {e}"))?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(combined_prompt.as_bytes())
+                    .map_err(|e| format!("Codex CLI stdin 書込失敗: {e}"))?;
+            }
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("Codex CLI 実行エラー: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("Codex CLI 失敗: {}", stderr.trim()));
+            }
+            let file_text = std::fs::read_to_string(&out_path).unwrap_or_default();
+            if !file_text.trim().is_empty() {
+                Ok(file_text)
+            } else {
+                Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            }
+        } else if prov.contains("dsh") || prov.contains("deepseek") {
+            let mut child = if cfg!(windows) {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/C", "dsh", "--profile", "headless", "-"]);
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            } else {
+                Command::new("dsh")
+                    .args(["--profile", "headless", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+            }
+            .map_err(|e| format!("DeepSeek Harness 起動失敗: {e}"))?;
+
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(combined_prompt.as_bytes())
+                    .map_err(|e| format!("DeepSeek Harness stdin 書込失敗: {e}"))?;
+            }
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("DeepSeek Harness 実行エラー: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("DeepSeek Harness 失敗: {}", stderr.trim()));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else if prov.contains("agy") || prov.contains("antigravity") {
+            let resolved_model = resolve_agy_model_id(&model, &eff);
+            let resolved_effort = if reasoning_on { eff.as_str() } else { "none" };
+            let mut args = vec![
+                "--output-format".to_string(),
+                "text".to_string(),
+                "--disable-slash-commands".to_string(),
+                "--effort".to_string(),
+                resolved_effort.to_string(),
+            ];
+            if !resolved_model.is_empty() {
+                args.push("--model".to_string());
+                args.push(resolved_model);
+            }
+            args.push(format!("--print={combined_prompt}"));
+
+            let output = Command::new("agy")
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("Antigravity CLI 起動失敗: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("Antigravity CLI 失敗: {}", stderr.trim()));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            Err(format!("未対応の CLI プロバイダです: {provider}"))
+        }
+    })
+    .await
+    .map_err(|e| format!("CLI タスクエラー: {e}"))??;
+
+    let cleaned = strip_thinking_markers(&out_text);
+    if cleaned.is_empty() {
+        return Err(format!("{provider_for_err} CLI から空の応答が返りました。"));
     }
     Ok(cleaned)
 }

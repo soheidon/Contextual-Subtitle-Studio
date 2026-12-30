@@ -54,7 +54,7 @@ export function CanonicalEditorView({
   onCorrectSegment,
   onSegmentChange,
 }: CanonicalEditorViewProps) {
-  const rowMap = useMemo(() => {
+  const { rowMap, indexMap } = useMemo(() => {
     const map = new Map<
       string,
       {
@@ -66,15 +66,17 @@ export function CanonicalEditorView({
         status: ReturnType<typeof deriveSegmentStatus>;
       }
     >();
-    for (const seg of document.segments) {
+    const idxMap = new Map<string, number>();
+    document.segments.forEach((seg, idx) => {
       const cmp = compareRows[seg.id];
       const e1 = cmp?.engine1Text ?? seg.originalText;
       const e2 = cmp?.engine2Text ?? "";
       const editDiff = renderSideBySideDiff(seg.originalText, seg.text);
       const status = deriveSegmentStatus(seg);
       map.set(seg.id, { seg, cmp, e1, e2, editDiff, status });
-    }
-    return map;
+      idxMap.set(seg.id, idx + 1);
+    });
+    return { rowMap: map, indexMap: idxMap };
   }, [document.segments, compareRows]);
 
   const groupedScenes = useMemo(() => {
@@ -111,6 +113,16 @@ export function CanonicalEditorView({
             {/* Card meta header: timestamp, id, speaker, status */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color: "var(--on-surface-variant)",
+                    minWidth: 28,
+                  }}
+                >
+                  #{indexMap.get(seg.id) ?? "?"}
+                </span>
                 <span
                   style={{
                     display: "inline-flex",

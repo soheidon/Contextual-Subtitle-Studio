@@ -1,6 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useLocation, useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
+import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
 import pkg from "../../../package.json";
 
 function runWindowAction(action: (win: ReturnType<typeof getCurrentWindow>) => Promise<void>) {
@@ -23,6 +24,14 @@ export default function TopBar() {
   const isEditorActive = location.pathname.startsWith("/editor");
   const isSubtitlesActive = location.pathname.startsWith("/subtitles");
   const isSettingsActive = location.pathname.startsWith("/settings");
+  const isTranscribing = useTranscribeInputStore((s) => s.isTranscribing);
+  const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
+  const lastResult2 = useTranscribeInputStore((s) => s.lastResult2);
+  const hasTranscript = Boolean(lastResult1.trim() || lastResult2.trim());
+  const disableEditorAndSubtitles = isTranscribing || !hasTranscript;
+  const disableReason = isTranscribing
+    ? "文字起こし完了後に移動できます"
+    : "文字起こしを実行すると移動できます";
 
   return (
     <header
@@ -59,6 +68,9 @@ export default function TopBar() {
             type="button"
             className={`titlebar-mode-tab${isEditorActive ? " active" : ""}`}
             aria-current={isEditorActive ? "page" : undefined}
+            disabled={disableEditorAndSubtitles}
+            title={disableEditorAndSubtitles ? disableReason : undefined}
+            style={disableEditorAndSubtitles ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
             onClick={() => navigate("/editor")}
           >
             正本編集
@@ -67,6 +79,9 @@ export default function TopBar() {
             type="button"
             className={`titlebar-mode-tab${isSubtitlesActive ? " active" : ""}`}
             aria-current={isSubtitlesActive ? "page" : undefined}
+            disabled={disableEditorAndSubtitles}
+            title={disableEditorAndSubtitles ? disableReason : undefined}
+            style={disableEditorAndSubtitles ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
             onClick={() => navigate("/subtitles")}
           >
             字幕作成

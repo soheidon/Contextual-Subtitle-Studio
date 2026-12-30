@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Download, Languages } from "lucide-react";
+import { Download } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
@@ -10,7 +10,57 @@ interface PreviewCue {
   index: number;
   startSecs: number;
   endSecs: number;
+  speakerId?: string | null;
   text: string;
+  sourceText?: string;
+}
+
+function countSubtitleChars(text: string): number {
+  let count = 0;
+  for (const ch of Array.from(text.replace(/\r?\n/g, ""))) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x7f || "、。！？「」『』・…—―（）().,!?;: ".includes(ch)) {
+      count += 0.5;
+    } else {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function calcCueCps(cue: PreviewCue): number | null {
+  if (!cue.text) return null;
+  const dur = Math.max(0.1, cue.endSecs - cue.startSecs);
+  return countSubtitleChars(cue.text) / dur;
+}
+
+/**
+ * Wrap Japanese subtitle text into readable lines honoring `maxChars` without dropping content.
+ */
+function wrapSubtitleText(text: string, maxChars: number, maxLines: number): string {
+  const limit = Math.max(8, maxChars);
+  const cleaned = text.replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return "";
+  if (cleaned.includes("\n") || cleaned.length <= limit) return cleaned;
+
+  const lines: string[] = [];
+  let rest = cleaned;
+  while (rest.length > limit && lines.length < Math.max(1, maxLines) - 1) {
+    // Prefer breaking at natural punctuation inside [limit * 0.5, limit].
+    let splitAt = -1;
+    const minPos = Math.max(4, Math.floor(limit * 0.5));
+    for (let i = limit; i >= minPos; i--) {
+      if ("、。！？!?；; ,".includes(rest[i - 1])) {
+        splitAt = i;
+        break;
+      }
+    }
+    if (splitAt === -1) splitAt = limit;
+    lines.push(rest.slice(0, splitAt).trim());
+    rest = rest.slice(splitAt).trim();
+  }
+  if (rest) lines.push(rest);
+  return lines.join("\n");
 }
 
 function formatSrtTime(secs: number): string {
@@ -98,6 +148,36 @@ function buildAssFromCues(cues: PreviewCue[]): string {
   return `${header}\n${lines.join("\n")}\n`;
 }
 
+function groupCuesIntoScenes(
+  cues: PreviewCue[],
+  gapThresholdSecs = 2.0,
+  maxItems = 12,
+  maxChars = 600,
+): PreviewCue[][] {
+  if (cues.length === 0) return [];
+  const scenes: PreviewCue[][] = [];
+  let current: PreviewCue[] = [];
+  let chars = 0;
+
+  for (const cue of cues) {
+    const prev = current[current.length - 1];
+    const gap = prev ? cue.startSecs - prev.endSecs : 0;
+    const len = (cue.sourceText ?? cue.text).length;
+    const shouldSplit =
+      prev && (gap >= gapThresholdSecs || current.length >= maxItems || chars + len > maxChars);
+    if (shouldSplit) {
+      scenes.push(current);
+      current = [cue];
+      chars = len;
+    } else {
+      current.push(cue);
+      chars += len;
+    }
+  }
+  if (current.length > 0) scenes.push(current);
+  return scenes;
+}
+
 /**
  * Full-page subtitle creation & export screen (`字幕作成`, `/subtitles`).
  * Placed as a top-level tab right after `正本編集`.
@@ -113,15 +193,20 @@ export function SubtitleCreatorPage() {
 
   const [maxChars, setMaxChars] = useState(24);
   const [maxConcurrentLines, setMaxConcurrentLines] = useState(3);
+  const [maxCps, setMaxCps] = useState(4.0);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const cues = useMemo<PreviewCue[]>(() => {
+    const safeMaxChars = Math.max(8, maxChars);
+    const safeMaxLines = Math.max(1, maxConcurrentLines);
     if (translatedCues.length > 0) {
       return translatedCues.map((c, idx) => ({
         index: idx + 1,
         startSecs: c.startMs / 1000,
         endSecs: c.endMs / 1000,
-        text: c.text,
+        speakerId: c.speakerId,
+        text: wrapSubtitleText(c.text, safeMaxChars, safeMaxLines),
+        sourceText: c.sourceText,
       }));
     }
     if (alignedSegments.length > 0) {
@@ -129,19 +214,46 @@ export function SubtitleCreatorPage() {
         index: idx + 1,
         startSecs: s.startMs / 1000,
         endSecs: s.endMs / 1000,
-        text: s.text,
+        speakerId: s.speakerId,
+        text: "",
+        sourceText: s.text,
       }));
     }
-    return splitIntoCues(lastResult1, Math.max(8, maxChars), durationSecs ?? 0);
-  }, [alignedSegments, durationSecs, lastResult1, maxChars, translatedCues]);
+    return splitIntoCues(lastResult1, safeMaxChars, durationSecs ?? 0).map((c) => ({
+      ...c,
+      sourceText: c.text,
+      text: "",
+    }));
+  }, [alignedSegments, durationSecs, lastResult1, maxChars, maxConcurrentLines, translatedCues]);
+
+  const cueScenes = useMemo(() => groupCuesIntoScenes(cues), [cues]);
+  const overCpsCount = useMemo(
+    () => cues.filter((c) => {
+      const cps = calcCueCps(c);
+      return cps !== null && cps > maxCps;
+    }).length,
+    [cues, maxCps],
+  );
 
   const handleExport = async (fmt: "srt" | "ass") => {
     if (cues.length === 0) return;
     setNotice(null);
     const stem = (audioPath.split(/[/\\]/).pop() || "subtitles").replace(/\.[^.]+$/, "");
-    const suffix = translatedCues.length > 0 ? ".ja" : "";
+    const rawLang = (lastLanguage || "zh").trim().toLowerCase();
+    const srcLangTag = rawLang.startsWith("yue")
+      ? "yue"
+      : rawLang.startsWith("ko")
+        ? "ko"
+        : rawLang.startsWith("ja")
+          ? "jp"
+          : rawLang.startsWith("en")
+            ? "en"
+            : "zh";
+    const suffix = translatedCues.length > 0 ? "_jp" : `_${srcLangTag}`;
     const defaultName = `${stem}${suffix}.${fmt}`;
-    const content = fmt === "srt" ? buildSrtFromCues(cues) : buildAssFromCues(cues);
+    const content = fmt === "srt"
+      ? buildSrtFromCues(cues.map((c) => ({ ...c, text: c.text || c.sourceText || "" })))
+      : buildAssFromCues(cues.map((c) => ({ ...c, text: c.text || c.sourceText || "" })));
     try {
       const target = await save({
         defaultPath: defaultName,
@@ -157,34 +269,14 @@ export function SubtitleCreatorPage() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Phase2Panel maxCps={maxCps} onMaxCpsChange={setMaxCps} />
+
       <section className="section-card">
-        <div
-          className="section-header"
-          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
-        >
-          <div>
-            <h2 className="section-title" style={{ marginBottom: 4 }}>
-              字幕作成（SRT / ASS）
-            </h2>
-            <p style={{ fontSize: 12, color: "var(--on-surface-variant)", margin: 0 }}>
-              {audioPath
-                ? `対象: ${audioPath.split(/[/\\]/).pop()} / 言語: ${lastLanguage || "zh"} / キュー数: ${cues.length}`
-                : "正本テキストから SRT / ASS 字幕を生成・プレビュー・保存します。"}
-            </p>
-          </div>
-          <div className="transcribe-result-toolbar">
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigate("/editor")}>
-              <ArrowLeft size={14} aria-hidden="true" />
-              正本編集へ戻る
-            </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigate("/translate")}>
-              <Languages size={14} aria-hidden="true" />
-              翻訳へ進む
-            </button>
-          </div>
+        <div className="section-header">
+          <h3 className="section-title">2. 整形・保存</h3>
         </div>
 
-        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end", marginTop: 12 }}>
+        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
             1キューの最大文字数
             <input
@@ -242,14 +334,12 @@ export function SubtitleCreatorPage() {
         )}
       </section>
 
-      <Phase2Panel />
-
       <section className="section-card">
         <div className="section-header">
           <h3 className="section-title">字幕キュープレビュー</h3>
           <span style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
             {translatedCues.length > 0
-              ? "日本語翻訳済みキュー（SRT / ASS 保存対象）"
+              ? `日本語翻訳済みキュー${overCpsCount > 0 ? `（${maxCps}文字/秒超過: ${overCpsCount}件）` : `（すべて${maxCps}文字/秒以内）`}`
               : alignedSegments.length > 0
                 ? "実測タイムスタンプ（Nemotron-3-Diarization + Qwen3-ForcedAligner-0.6B）"
                 : "※ 暫定均等配分プレビュー（正本編集で「話者分離＋時刻合わせ」を実行すると実測時刻になります）"}
@@ -275,29 +365,128 @@ export function SubtitleCreatorPage() {
             </button>
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {cues.map((cue) => (
-              <div
-                key={cue.index}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "48px 200px 1fr",
-                  gap: 10,
-                  padding: "6px 10px",
-                  borderRadius: 6,
-                  border: "1px solid var(--outline-variant)",
-                  background: "var(--surface)",
-                  fontSize: 13,
-                  alignItems: "center",
-                }}
-              >
-                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)" }}>#{cue.index}</span>
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--on-surface-variant)" }}>
-                  {formatSrtTime(cue.startSecs)} → {formatSrtTime(cue.endSecs)}
-                </span>
-                <span style={{ lineHeight: 1.5, wordBreak: "break-word" }}>{cue.text}</span>
-              </div>
-            ))}
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "48px 190px 1fr 1.1fr",
+                gap: 10,
+                padding: "6px 12px",
+                fontSize: 12,
+                fontWeight: 700,
+                color: "var(--on-surface-variant)",
+                background: "var(--surface)",
+                borderRadius: 6,
+                border: "1px solid var(--outline-variant)",
+              }}
+            >
+              <span>#</span>
+              <span>時刻 / 話者</span>
+              <span>原語</span>
+              <span style={{ color: "var(--primary)" }}>日本語</span>
+            </div>
+            {cueScenes.map((sceneCues, sceneIdx) => {
+              const isAlt = sceneIdx % 2 === 1;
+              const first = sceneCues[0];
+              const last = sceneCues[sceneCues.length - 1];
+              return (
+                <div
+                  key={`cue-scene-${sceneIdx}-${first?.index ?? 0}`}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: 10,
+                    borderRadius: 10,
+                    border: `1.5px solid rgba(var(--accent-shadow-rgb), ${isAlt ? 0.34 : 0.2})`,
+                    background: `rgba(var(--accent-shadow-rgb), ${isAlt ? 0.06 : 0.025})`,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "0 2px" }}>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        padding: "2px 9px",
+                        borderRadius: 999,
+                        background: isAlt ? "var(--primary)" : "var(--accent-soft)",
+                        color: isAlt ? "var(--on-primary)" : "var(--primary)",
+                      }}
+                    >
+                      場面 {sceneIdx + 1}
+                    </span>
+                    {first && last && (
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--on-surface-variant)" }}>
+                        {formatSrtTime(first.startSecs)} → {formatSrtTime(last.endSecs)}
+                      </span>
+                    )}
+                    <span style={{ fontSize: 11, color: "var(--on-surface-variant)" }}>
+                      {sceneCues.length}件
+                    </span>
+                  </div>
+                  {sceneCues.map((cue) => {
+                    const cps = calcCueCps(cue);
+                    const isFast = cps !== null && cps > maxCps;
+                    return (
+                    <div
+                      key={cue.index}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "48px 190px 1fr 1.1fr",
+                        gap: 10,
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        border: "1px solid var(--outline-variant)",
+                        background: "var(--surface)",
+                        fontSize: 13,
+                        alignItems: "center",
+                      }}
+                    >
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)" }}>#{cue.index}</span>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--on-surface-variant)" }}>
+                          {formatSrtTime(cue.startSecs)} → {formatSrtTime(cue.endSecs)}
+                        </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {cue.speakerId && (
+                            <span style={{ fontSize: 10, color: "var(--on-surface-variant)" }}>{cue.speakerId}</span>
+                          )}
+                          {cps !== null && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: isFast ? 700 : 500,
+                                padding: "1px 5px",
+                                borderRadius: 4,
+                                background: isFast ? "rgba(180, 83, 9, 0.12)" : "var(--surface-container-low)",
+                                color: isFast ? "#b45309" : "var(--on-surface-variant)",
+                              }}
+                            >
+                              {cps.toFixed(1)}文字/秒{isFast ? " 超過" : ""}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <span style={{ lineHeight: 1.45, fontSize: 12, color: "var(--on-surface)", wordBreak: "break-word" }}>
+                        {cue.sourceText ?? ""}
+                      </span>
+                      <span
+                        style={{
+                          lineHeight: 1.5,
+                          wordBreak: "break-word",
+                          whiteSpace: "pre-line",
+                          color: cue.text ? "var(--on-surface)" : "var(--on-surface-variant)",
+                          fontSize: cue.text ? 13 : 12,
+                        }}
+                      >
+                        {cue.text || "（未翻訳）"}
+                      </span>
+                    </div>
+                    );
+                  })}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
