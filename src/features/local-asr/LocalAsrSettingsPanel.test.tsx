@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { LocalAsrSettingsPanel } from "./LocalAsrSettingsPanel";
 
@@ -31,15 +31,15 @@ describe("LocalAsrSettingsPanel", () => {
       if (cmd === "local_asr_get_status") {
         return [
           {
-            engine: "reazonspeech",
-            displayName: "ReazonSpeech",
+            engine: "qwen3-asr",
+            displayName: "Qwen3-ASR-1.7B",
             installed: true,
             needsUpdate: false,
-            imageName: "asr-composer-reazonspeech:cu126",
+            imageName: "css-asr-qwen3-asr:cu126",
             imageId: "sha256:abc",
-            environmentVersion: "2.1.0",
-            expectedEnvironmentVersion: "2.1.0",
-            modelName: "reazon-research/reazonspeech-espnet-v2",
+            environmentVersion: "1.0.0",
+            expectedEnvironmentVersion: "1.0.0",
+            modelName: "Qwen/Qwen3-ASR-1.7B",
             dockerAvailable: true,
             dockerRunning: true,
             errorKind: null,
@@ -67,14 +67,13 @@ describe("LocalAsrSettingsPanel", () => {
     expect(await screen.findByText("Docker Desktopは利用可能です")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Docker Desktop を起動" })).toBeNull();
     expect(screen.getByText("HF_TOKENは設定済みです")).toBeInTheDocument();
-    expect(screen.getByText("ReazonSpeech")).toBeInTheDocument();
+    expect(screen.getByText("Qwen3-ASR-1.7B")).toBeInTheDocument();
+    expect(screen.getByText("標準中国語・広東語・韓国語 音声認識")).toBeInTheDocument();
     expect(screen.getByText("インストール済み（GPU / CUDA）")).toBeInTheDocument();
-    expect(screen.getByText("環境バージョン: 2.1.0")).toBeInTheDocument();
+    expect(screen.getByText("環境バージョン: 1.0.0")).toBeInTheDocument();
+    expect(screen.getByText("CUDA 版イメージ（css-asr-*:cu126）を使用します。")).toBeInTheDocument();
+    expect(screen.queryByLabelText("モード切替")).toBeNull();
+    expect(screen.queryByRole("option", { name: "CPU" })).toBeNull();
     expect(invoke).toHaveBeenCalledWith("local_asr_get_status");
-
-    fireEvent.change(screen.getByLabelText("モード切替"), { target: { value: "cpu" } });
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("local_asr_set_compute_mode", { mode: "cpu" }),
-    );
   });
 });

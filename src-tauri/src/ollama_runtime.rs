@@ -827,39 +827,49 @@ const CURATED_OLLAMA_MODELS: &[CuratedOllamaModelSpec] = &[
         model_tag: "gemma4:26b",
         display_name: "Gemma 4 26B",
         quantization: "4bit (Q4_K_M)",
-        description: "MoE（総パラメータ 26B / 活性 ~4B）。高精度・長文対応のローカル補正モデル。",
-        approx_size_label: "約 16〜18 GB",
-        recommended_ram_label: "24 GB 以上",
+        description: "多言語補正・日本語翻訳の比較基準モデル。",
+        approx_size_label: "約 17 GB",
+        recommended_ram_label: "VRAM 16 GB（一部CPUオフロード許容）",
+        gpu_note: Some("VRAM 16 GB を超えるため、一部 CPU オフロードで実行します。"),
+    },
+    CuratedOllamaModelSpec {
+        id: "qwen3.5-9b-q8",
+        model_tag: "qwen3.5:9b-q8_0",
+        display_name: "Qwen 3.5 9B Q8_0",
+        quantization: "8bit (Q8_0)",
+        description: "普通話・広東語の補正・日本語翻訳（VRAM 16 GB 向け第一候補）。",
+        approx_size_label: "約 10 GB",
+        recommended_ram_label: "VRAM 16 GB 向け",
         gpu_note: None,
     },
     CuratedOllamaModelSpec {
-        id: "gpt-oss-20b",
-        model_tag: "gpt-oss:20b",
-        display_name: "GPT-OSS 20B",
-        quantization: "4bit (MXFP4)",
-        description: "OpenAI オープンウェイト MoE。推論と構造化処理に優れた標準 4bit モデル。",
-        approx_size_label: "約 14 GB",
-        recommended_ram_label: "16 GB 以上",
+        id: "ax-4.0-light-7b-q8",
+        model_tag: "hf.co/Mungert/A.X-4.0-Light-GGUF:Q8_0",
+        display_name: "A.X 4.0 Light 7B Q8",
+        quantization: "8bit (Q8_0)",
+        description: "韓国語の原語補正（SK Telecom / Apache 2.0 / 100% GPU 実機確認済み）。",
+        approx_size_label: "約 10 GB",
+        recommended_ram_label: "VRAM 16 GB 向け",
         gpu_note: None,
     },
     CuratedOllamaModelSpec {
-        id: "qwen3.5-27b",
-        model_tag: "qwen3.5:27b-q4_K_M",
-        display_name: "Qwen 3.5 27B",
+        id: "kogemopus4-26b",
+        model_tag: "hf.co/mradermacher/Gemma4-26B-A4B-Korean-Opus-4.6-Distilled-GGUF:Q4_K_M",
+        display_name: "KoGemopus 4 26B",
         quantization: "4bit (Q4_K_M)",
-        description: "日本語精度重視の大型 4bit 量子化モデル。高品質な文字起こし補正向け。",
-        approx_size_label: "約 17〜20 GB",
-        recommended_ram_label: "24 GB 以上",
-        gpu_note: None,
+        description: "韓国語追加学習版 Gemma 4（韓国語補正・韓国語→日本語翻訳の比較候補）。",
+        approx_size_label: "約 16.8 GB",
+        recommended_ram_label: "VRAM 16 GB（一部CPUオフロード許容）",
+        gpu_note: Some("VRAM 16 GB を超えるため、一部 CPU オフロードで実行します。"),
     },
     CuratedOllamaModelSpec {
-        id: "qwen3.5-9b",
-        model_tag: "qwen3.5:9b",
-        display_name: "Qwen 3.5 9B",
-        quantization: "標準量子化",
-        description: "軽量・高速モデル。省メモリ環境や日常的な文字起こし補正向け。",
-        approx_size_label: "約 6.6〜7.6 GB",
-        recommended_ram_label: "16 GB 以上",
+        id: "hy-mt3-7b-q8",
+        model_tag: "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0",
+        display_name: "Tencent Hy-MT3 7B Q8_0",
+        quantization: "8bit (Q8_0)",
+        description: "日本語への翻訳特化候補（Gemma 4 / KoGemopus と比較検証）。",
+        approx_size_label: "約 8.73 GB",
+        recommended_ram_label: "VRAM 16 GB 向け",
         gpu_note: None,
     },
 ];
@@ -2044,14 +2054,16 @@ mod tests {
     #[test]
     fn validate_curated_model_tag_enforces_allowlist() {
         assert!(validate_curated_model_tag("gemma4:26b").is_ok());
-        assert!(validate_curated_model_tag("gpt-oss:20b").is_ok());
-        assert!(validate_curated_model_tag("qwen3.5:27b-q4_K_M").is_ok());
+        assert!(validate_curated_model_tag("qwen3.5:9b-q8_0").is_ok());
+        assert!(validate_curated_model_tag("hf.co/Mungert/A.X-4.0-Light-GGUF:Q8_0").is_ok());
+        assert!(validate_curated_model_tag("hf.co/mradermacher/Gemma4-26B-A4B-Korean-Opus-4.6-Distilled-GGUF:Q4_K_M").is_ok());
+        assert!(validate_curated_model_tag("hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0").is_ok());
+        assert!(validate_curated_model_tag("translategemma:12b").is_err());
+        assert!(validate_curated_model_tag("exaone3.5:7.8b").is_err());
+        assert!(validate_curated_model_tag("gemma4:12b").is_err());
         assert!(validate_curated_model_tag("qwen3.5:27b").is_err());
-        assert!(validate_curated_model_tag("qwen3.5:9b").is_ok());
-        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-GGUF:Q4_K_M").is_err());
-        assert!(validate_curated_model_tag("hf.co/llm-jp/llm-jp-4.2-8b-thinking-gguf:q4_k_m").is_err());
         assert!(validate_curated_model_tag("llama3:8b").is_err());
-        assert!(validate_curated_model_tag("gemma4:26b; rm -rf /").is_err());
+        assert!(validate_curated_model_tag("qwen3.5:9b-q8_0; rm -rf /").is_err());
     }
 
     #[test]
@@ -2073,8 +2085,8 @@ mod tests {
         let map = parse_ollama_tags_map(&json).unwrap();
         let catalog = build_catalog_from_tags(true, false, None, None, &map, None);
         assert!(catalog.models.iter().all(|m| m.id != "llm-jp-4.2-8b"));
-        assert_eq!(catalog.models.len(), 4);
-        let qwen = catalog.models.iter().find(|m| m.id == "qwen3.5-9b").unwrap();
+        assert_eq!(catalog.models.len(), 5);
+        let qwen = catalog.models.iter().find(|m| m.id == "qwen3.5-9b-q8").unwrap();
         assert!(qwen.gpu_note.is_none());
     }
 

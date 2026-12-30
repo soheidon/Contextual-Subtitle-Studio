@@ -20,6 +20,8 @@ export default function TopBar() {
 
   const isHomeActive = location.pathname === "/";
   const isTranscribeActive = location.pathname.startsWith("/transcribe");
+  const isEditorActive = location.pathname.startsWith("/editor");
+  const isSubtitlesActive = location.pathname.startsWith("/subtitles");
   const isSettingsActive = location.pathname.startsWith("/settings");
 
   return (
@@ -52,6 +54,22 @@ export default function TopBar() {
             onClick={() => navigate("/transcribe")}
           >
             文字起こし
+          </button>
+          <button
+            type="button"
+            className={`titlebar-mode-tab${isEditorActive ? " active" : ""}`}
+            aria-current={isEditorActive ? "page" : undefined}
+            onClick={() => navigate("/editor")}
+          >
+            正本編集
+          </button>
+          <button
+            type="button"
+            className={`titlebar-mode-tab${isSubtitlesActive ? " active" : ""}`}
+            aria-current={isSubtitlesActive ? "page" : undefined}
+            onClick={() => navigate("/subtitles")}
+          >
+            字幕作成
           </button>
           <button
             type="button"

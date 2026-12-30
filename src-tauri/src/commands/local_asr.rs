@@ -66,17 +66,8 @@ fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join(LOCAL_ASR_SETTINGS_FILENAME))
 }
 
-fn read_compute_mode(app: &tauri::AppHandle) -> String {
-    let path = match settings_path(app) {
-        Ok(p) => p,
-        Err(_) => return "auto".to_string(),
-    };
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<LocalAsrSettingsFile>(&s).ok())
-        .and_then(|f| f.compute_mode)
-        .filter(|m| matches!(m.as_str(), "auto" | "gpu" | "cpu"))
-        .unwrap_or_else(|| "auto".to_string())
+fn read_compute_mode(_app: &tauri::AppHandle) -> String {
+    "gpu".to_string()
 }
 
 pub fn classify_docker_winget_exit_code(exit_code: Option<i32>, timed_out: bool) -> &'static str {
@@ -106,22 +97,34 @@ pub fn classify_docker_winget_exit_code(exit_code: Option<i32>, timed_out: bool)
 fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     vec![
         (
-            "reazonspeech",
-            "ReazonSpeech",
-            "reazon-research/reazonspeech-espnet-v2",
-            "2.1.0",
-        ),
-        (
-            "kotoba-whisper",
-            "Kotoba Whisper v2.2",
-            "kotoba-tech/kotoba-whisper-v2.2",
-            "1.1.0",
-        ),
-        (
             "qwen3-asr",
-            "Qwen3 ASR",
+            "Qwen3-ASR-1.7B",
             "Qwen/Qwen3-ASR-1.7B",
-            "1.1.0",
+            "1.0.0",
+        ),
+        (
+            "firered-asr2-aed",
+            "FireRedASR2-AED",
+            "FireRedTeam/FireRedASR2-AED",
+            "1.0.0",
+        ),
+        (
+            "forced-aligner",
+            "Qwen3-ForcedAligner-0.6B",
+            "Qwen/Qwen3-ForcedAligner-0.6B",
+            "1.0.0",
+        ),
+        (
+            "qwen3-asr-ko",
+            "TeamUNIVA Qwen3-ASR-1.7B-Ko",
+            "TeamUNIVA/qwen3_asr_1.7b_ko",
+            "1.0.0",
+        ),
+        (
+            "whisper-medium-komixv2",
+            "Whisper-medium-komixv2",
+            "seastar105/whisper-medium-komixv2",
+            "1.0.0",
         ),
     ]
 }
@@ -132,11 +135,10 @@ pub fn resolve_asr_image_name(engine: &str, variant: &str) -> Result<String, Str
     if !default_engine_defs().iter().any(|(e, _, _, _)| *e == engine) {
         return Err(format!("未知のASRエンジンです: {engine}"));
     }
-    let tag = match variant {
-        "cpu" => "cpu",
-        _ => "cu126",
-    };
-    Ok(format!("{CSS_ASR_IMAGE_PREFIX}{engine}:{tag}"))
+    if variant.trim().eq_ignore_ascii_case("cpu") {
+        return Err("CPU モードは廃止されました。GPU (CUDA 12.6) のみ使用します。".to_string());
+    }
+    Ok(format!("{CSS_ASR_IMAGE_PREFIX}{engine}:cu126"))
 }
 
 #[cfg(test)]
@@ -686,16 +688,19 @@ pub fn local_asr_get_compute_mode(app: tauri::AppHandle) -> String {
 #[tauri::command]
 pub fn local_asr_set_compute_mode(app: tauri::AppHandle, mode: String) -> Result<String, String> {
     let normalized = mode.trim().to_lowercase();
-    if !matches!(normalized.as_str(), "auto" | "gpu" | "cpu") {
-        return Err("compute mode は auto / gpu / cpu のいずれかを指定してください。".to_string());
+    if normalized == "cpu" {
+        return Err("CPU モードは廃止されました。GPU (CUDA 12.6) のみ使用します。".to_string());
+    }
+    if !matches!(normalized.as_str(), "auto" | "gpu") {
+        return Err("compute mode は gpu のみ指定できます。".to_string());
     }
     let path = settings_path(&app)?;
     let data = serde_json::to_string_pretty(&LocalAsrSettingsFile {
-        compute_mode: Some(normalized.clone()),
+        compute_mode: Some("gpu".to_string()),
     })
     .map_err(|e| e.to_string())?;
     std::fs::write(&path, data).map_err(|e| e.to_string())?;
-    Ok(normalized)
+    Ok("gpu".to_string())
 }
 
 #[tauri::command]
@@ -800,6 +805,10 @@ pub fn build_docker_transcribe_args_with_options(
     let mut args = vec![
         "run".to_string(),
         "--rm".to_string(),
+        "--gpus".to_string(),
+        "all".to_string(),
+        "-v".to_string(),
+        "css-hf-cache:/root/.cache/huggingface".to_string(),
         "-v".to_string(),
         format!("{}:/input:ro", parent.display()),
         "-v".to_string(),
@@ -838,11 +847,17 @@ pub fn build_docker_transcribe_args_with_options(
             args.push(format!("OUTPUT_FORMATS={joined}"));
         }
     }
+    let output_target = audio_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|stem| format!("/output/{stem}.json"))
+        .unwrap_or_else(|| "/output".to_string());
     args.push(image.to_string());
     args.push("--input".to_string());
     args.push(format!("/input/{file_name}"));
     args.push("--output".to_string());
-    args.push("/output".to_string());
+    args.push(output_target);
     Ok(args)
 }
 
@@ -959,18 +974,24 @@ mod tests {
     #[test]
     fn test_default_engine_defs_contains_three_engines() {
         let defs = default_engine_defs();
-        assert_eq!(defs.len(), 3);
+        assert_eq!(defs.len(), 5);
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "qwen3-asr"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "firered-asr2-aed"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "forced-aligner"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "qwen3-asr-ko"));
+        assert!(defs.iter().any(|(id, _, _, _)| *id == "whisper-medium-komixv2"));
     }
 
     #[test]
     fn test_docker_command_builders_and_validation() {
-        let image = engine_image_name("reazonspeech").unwrap();
-        assert_eq!(image, "css-asr-reazonspeech:cu126");
+        let image = engine_image_name("qwen3-asr").unwrap();
+        assert_eq!(image, "css-asr-qwen3-asr:cu126");
         assert!(!image.starts_with("asr-composer-"));
         assert_eq!(
-            resolve_asr_image_name("qwen3-asr", "cpu").unwrap(),
-            "css-asr-qwen3-asr:cpu"
+            resolve_asr_image_name("firered-asr2-aed", "cu126").unwrap(),
+            "css-asr-firered-asr2-aed:cu126"
         );
+        assert!(resolve_asr_image_name("qwen3-asr", "cpu").is_err());
         assert!(engine_image_name("unknown-engine").is_err());
 
         assert_eq!(build_docker_pull_args(&image), vec!["pull", image.as_str()]);
@@ -987,9 +1008,12 @@ mod tests {
             true,
         )
         .unwrap();
+        assert!(args.contains(&"--gpus".to_string()));
+        assert!(args.contains(&"all".to_string()));
         assert!(args.contains(&"HF_TOKEN".to_string()));
         assert!(args.contains(&"--input".to_string()));
         assert!(args.contains(&"/input/sample.wav".to_string()));
+        assert!(args.contains(&"/output/sample.json".to_string()));
         assert!(!args.join(" ").contains("hf_secret"));
     }
 

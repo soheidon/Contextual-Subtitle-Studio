@@ -70,12 +70,11 @@ pub fn resolve_drama_image_name(engine_id: &str, variant: &str) -> Result<String
     if !drama_engine_defs().iter().any(|d| d.engine_id == engine_id) {
         return Err(format!("未登録のドラマASRエンジンです: {engine_id}"));
     }
-    let tag = match variant.trim().to_ascii_lowercase().as_str() {
-        "cpu" => "cpu",
-        "cu126" | "gpu" | "auto" | "" => "cu126",
-        other => return Err(format!("未対応のバリアントです: {other}")),
-    };
-    Ok(format!("{CSS_ASR_IMAGE_PREFIX}{engine_id}:{tag}"))
+    match variant.trim().to_ascii_lowercase().as_str() {
+        "cu126" | "gpu" | "auto" | "" => Ok(format!("{CSS_ASR_IMAGE_PREFIX}{engine_id}:cu126")),
+        "cpu" => Err("CPU モードは廃止されました。GPU (CUDA 12.6) のみ使用します。".to_string()),
+        other => Err(format!("未対応のバリアントです: {other}")),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +123,38 @@ fn find_on_path(binary_stem: &str) -> ToolAvailability {
     }
 }
 
-/// Read-only PATH probe for Phase 1 external tools. Does not launch Docker/VMs or install anything.
+fn find_nemo_speech() -> ToolAvailability {
+    let from_path = find_on_path("nemo-speech");
+    if from_path.found {
+        return from_path;
+    }
+
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_app_data)
+            .join("Programs")
+            .join("NeMoSpeech")
+            .join("bin")
+            .join("nemo-speech.exe");
+        if candidate.is_file() {
+            return ToolAvailability {
+                name: "nemo-speech".to_string(),
+                found: true,
+                path: Some(candidate.to_string_lossy().to_string()),
+            };
+        }
+    }
+
+    from_path
+}
+
+/// Read-only PATH probe (plus official Windows standard install path fallback for nemo-speech).
+/// Does not launch Docker/VMs or install anything.
 pub fn probe_phase1_prerequisites() -> Phase1PrerequisitesReport {
     Phase1PrerequisitesReport {
         ffmpeg: find_on_path("ffmpeg"),
         ffprobe: find_on_path("ffprobe"),
-        nemo_speech: find_on_path("nemo-speech"),
+        nemo_speech: find_nemo_speech(),
         docker: find_on_path("docker"),
     }
 }
@@ -144,11 +169,9 @@ mod tests {
         assert_eq!(defs.len(), 4);
         for d in &defs {
             let gpu_img = resolve_drama_image_name(&d.engine_id, "cu126").unwrap();
-            let cpu_img = resolve_drama_image_name(&d.engine_id, "cpu").unwrap();
             assert!(gpu_img.starts_with("css-asr-"));
-            assert!(cpu_img.starts_with("css-asr-"));
             assert!(!gpu_img.contains("asr-composer"));
-            assert!(!cpu_img.contains("asr-composer"));
+            assert!(resolve_drama_image_name(&d.engine_id, "cpu").is_err());
         }
         assert!(resolve_drama_image_name("unknown-asr", "cu126").is_err());
         assert!(resolve_drama_image_name("qwen3-asr", "rocm").is_err());

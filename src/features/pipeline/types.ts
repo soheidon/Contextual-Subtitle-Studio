@@ -154,6 +154,16 @@ export interface ToolAvailability {
   path: string | null;
 }
 
+export interface PrerequisiteVersionStatus {
+  tool: string;
+  installed: boolean;
+  currentVersion: string | null;
+  updateAvailable: boolean;
+  latestVersion: string | null;
+  source: string | null;
+  note: string | null;
+}
+
 export interface Phase1PrerequisitesReport {
   ffmpeg: ToolAvailability;
   ffprobe: ToolAvailability;

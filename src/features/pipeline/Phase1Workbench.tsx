@@ -1,54 +1,36 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
-import { pipelineCheckPrerequisites, pipelineGetDramaEngines } from "./client";
-import type { DramaAsrEngineDef, Phase1PrerequisitesReport, ToolAvailability } from "./types";
-
-function ToolBadge({ tool }: { tool: ToolAvailability }) {
-  return (
-    <span
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 6,
-        padding: "4px 8px",
-        borderRadius: 6,
-        fontSize: 12,
-        border: "1px solid var(--outline-variant)",
-        background: tool.found ? "var(--accent-soft)" : "var(--surface-container-low)",
-        color: tool.found ? "var(--primary)" : "var(--on-surface-variant)",
-      }}
-      title={tool.path ?? "PATH 上に見つかりません"}
-    >
-      <span style={{ fontWeight: 600 }}>{tool.name}</span>
-      <span>{tool.found ? "OK" : "未検出"}</span>
-    </span>
-  );
-}
+import { CheckCircle2, Download, RefreshCw } from "lucide-react";
+import {
+  pipelineCheckPrerequisites,
+  pipelineCheckPrerequisiteUpdates,
+  pipelineInstallPrerequisite,
+  pipelineUpdatePrerequisite,
+} from "./client";
+import type { Phase1PrerequisitesReport, PrerequisiteVersionStatus } from "./types";
 
 /**
- * Read-only Phase 1 readiness strip showing external tool availability and
- * registered Contextual Subtitle Studio drama ASR engines (`css-asr-*`).
- * Uses semantic CSS custom properties per AGENTS.md.
+ * External tools section (`ffmpeg / ffprobe` and `nemo-speech`).
+ * Rendered as two separate `.local-asr-card` blocks matching the exact engine card
+ * design used in LocalAsrSettingsPanel.
  */
 export function Phase1Workbench() {
   const [prereq, setPrereq] = useState<Phase1PrerequisitesReport | null>(null);
-  const [engines, setEngines] = useState<DramaAsrEngineDef[]>([]);
+  const [versions, setVersions] = useState<Record<string, PrerequisiteVersionStatus>>({});
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionLabel, setActionLabel] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const refresh = async () => {
     setBusy(true);
-    setError(null);
+    setActionLabel("check");
+    setMessage(null);
     try {
-      const [p, e] = await Promise.all([
-        pipelineCheckPrerequisites().catch(() => null),
-        pipelineGetDramaEngines().catch(() => []),
-      ]);
+      const p = await pipelineCheckPrerequisites().catch(() => null);
       setPrereq(p && typeof p === "object" && "ffmpeg" in p ? p : null);
-      setEngines(Array.isArray(e) ? e : []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setMessage({ type: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
+      setActionLabel(null);
       setBusy(false);
     }
   };
@@ -57,69 +39,214 @@ export function Phase1Workbench() {
     void refresh();
   }, []);
 
+  const handleCheckUpdates = async () => {
+    setBusy(true);
+    setActionLabel("update-check");
+    setMessage(null);
+    try {
+      const list = await pipelineCheckPrerequisiteUpdates();
+      const map: Record<string, PrerequisiteVersionStatus> = {};
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          map[item.tool] = item;
+        }
+      }
+      setVersions(map);
+      const installedCount = Object.values(map).filter((v) => v.installed).length;
+      const anyUpdate = Object.values(map).some((v) => v.updateAvailable);
+      if (installedCount === 0) {
+        setMessage({ type: "ok", text: "導入済みツールがないため、先にインストールしてください。" });
+      } else {
+        setMessage({
+          type: "ok",
+          text: anyUpdate ? "利用可能な更新が見つかりました。" : "確認済みツールは最新状態です。",
+        });
+      }
+    } catch (err) {
+      setMessage({ type: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setActionLabel(null);
+      setBusy(false);
+    }
+  };
+
+  const handleInstallOrUpdate = async (tool: "ffmpeg" | "nemo-speech", isUpdate: boolean) => {
+    setBusy(true);
+    setActionLabel(`${isUpdate ? "update" : "install"}-${tool}`);
+    setMessage(null);
+    try {
+      const next = isUpdate
+        ? await pipelineUpdatePrerequisite(tool)
+        : await pipelineInstallPrerequisite(tool);
+      setPrereq(next);
+      setMessage({
+        type: "ok",
+        text: `${tool} の${isUpdate ? "更新" : "インストール"}が完了しました。`,
+      });
+      await handleCheckUpdates();
+    } catch (err) {
+      setMessage({ type: "err", text: err instanceof Error ? err.message : String(err) });
+      setActionLabel(null);
+      setBusy(false);
+    }
+  };
+
+  const ffmpegReady = Boolean(prereq && prereq.ffmpeg.found && prereq.ffprobe.found);
+  const nemoReady = Boolean(prereq && prereq.nemoSpeech.found);
+  const ffmpegVer = versions["ffmpeg"];
+  const nemoVer = versions["nemo-speech"];
+
   return (
     <section
-      className="section-card"
-      style={{ display: "flex", flexDirection: "column", gap: 10 }}
-      aria-label="Phase 1 検証環境"
+      className="local-asr-section"
+      aria-label="外部ツール（ffmpeg / ffprobe / nemo-speech）"
     >
-      <div className="section-header">
-        <h3 className="section-title">Phase 1 検証環境（読み取り専用診断）</h3>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm"
-          disabled={busy}
-          onClick={() => void refresh()}
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          <span>{busy ? "確認中..." : "再確認"}</span>
-        </button>
+      <div className="asr-api-page-header">
+        <h2 className="asr-api-page-title">外部ツール</h2>
+        <p className="asr-api-page-desc">
+          音声抽出・長さ確認・話者分離に必要な外部ツールの状態確認・更新・インストールを行います。
+        </p>
       </div>
 
-      {error && (
-        <p style={{ fontSize: 12, color: "#ba1a1a", margin: 0 }}>{error}</p>
+      {message && (
+        <p className={message.type === "ok" ? "mcp-api-ok" : "mcp-api-error"} style={{ marginBottom: 10 }}>
+          {message.text}
+        </p>
       )}
 
-      {prereq && (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          <ToolBadge tool={prereq.ffmpeg} />
-          <ToolBadge tool={prereq.ffprobe} />
-          <ToolBadge tool={prereq.nemoSpeech} />
-          <ToolBadge tool={prereq.docker} />
-        </div>
-      )}
-
-      {engines.length > 0 && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)" }}>
-            登録済みドラマ用 ASR（`css-asr-*` 独立名前空間）
+      <div className="local-asr-engine-list">
+        {/* Card 1: ffmpeg / ffprobe */}
+        <article className="local-asr-card">
+          <div className="local-asr-engine-header">
+            <span className="local-asr-engine-name">ffmpeg / ffprobe</span>
+            <span className="local-asr-engine-subtitle">音声抽出・長さ確認（ffprobe は ffmpeg に同梱）</span>
           </div>
-          <div style={{ display: "grid", gap: 4 }}>
-            {engines.map((eng) => (
-              <div
-                key={eng.engineId}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "180px 1fr 90px 140px",
-                  gap: 8,
-                  fontSize: 12,
-                  padding: "4px 8px",
-                  borderRadius: 4,
-                  background: "var(--accent-surface)",
-                  color: "var(--on-surface)",
-                }}
+
+          <div className={`local-asr-status-line${ffmpegReady ? " ready" : ""}`}>
+            {ffmpegReady && <CheckCircle2 size={17} aria-hidden="true" />}
+            <span>
+              {ffmpegReady
+                ? "インストール済み"
+                : prereq?.ffmpeg.found && !prereq.ffprobe.found
+                  ? "ffprobe 未検出（再インストールで解決）"
+                  : "未インストール"}
+            </span>
+          </div>
+
+          <div className="local-asr-meta-lines">
+            <div>
+              バージョン: {ffmpegVer?.currentVersion ?? (ffmpegReady ? "未確認（「更新確認」で取得）" : "—")}
+              {ffmpegVer?.updateAvailable && ffmpegVer.latestVersion ? ` → 最新版: ${ffmpegVer.latestVersion}` : ""}
+            </div>
+            <div>パス: {prereq?.ffmpeg.path ?? "—"}</div>
+          </div>
+
+          <div className="local-asr-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => void handleCheckUpdates()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {actionLabel === "update-check" ? "更新確認中..." : "更新確認"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {actionLabel === "check" ? "確認中..." : "状態を再確認"}
+            </button>
+            {!ffmpegReady ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void handleInstallOrUpdate("ffmpeg", false)}
               >
-                <span style={{ fontWeight: 600 }}>{eng.displayName}</span>
-                <span style={{ fontFamily: "var(--font-mono)", color: "var(--on-surface-variant)" }}>
-                  css-asr-{eng.engineId}
-                </span>
-                <span>{eng.phase === "phase1_a" ? "Phase 1A" : "Phase 1B"}</span>
-                <span style={{ color: "var(--on-surface-variant)" }}>{eng.licenseNote}</span>
-              </div>
-            ))}
+                <Download size={14} aria-hidden="true" />
+                {actionLabel === "install-ffmpeg" ? "インストール中..." : "インストール"}
+              </button>
+            ) : ffmpegVer?.updateAvailable ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void handleInstallOrUpdate("ffmpeg", true)}
+              >
+                <Download size={14} aria-hidden="true" />
+                {actionLabel === "update-ffmpeg" ? "更新中..." : "更新"}
+              </button>
+            ) : null}
           </div>
-        </div>
-      )}
+        </article>
+
+        {/* Card 2: nemo-speech */}
+        <article className="local-asr-card">
+          <div className="local-asr-engine-header">
+            <span className="local-asr-engine-name">nemo-speech</span>
+            <span className="local-asr-engine-subtitle">話者分離（Nemotron-3-Diarization）</span>
+          </div>
+
+          <div className={`local-asr-status-line${nemoReady ? " ready" : ""}`}>
+            {nemoReady && <CheckCircle2 size={17} aria-hidden="true" />}
+            <span>{nemoReady ? "インストール済み" : "未インストール"}</span>
+          </div>
+
+          <div className="local-asr-meta-lines">
+            <div>
+              バージョン: {nemoVer?.currentVersion ?? (nemoReady ? "未確認（「更新確認」で取得）" : "—")}
+              {nemoVer?.updateAvailable && nemoVer.latestVersion ? ` → 最新版: ${nemoVer.latestVersion}` : ""}
+            </div>
+            <div>パス: {prereq?.nemoSpeech.path ?? "—"}</div>
+          </div>
+
+          <div className="local-asr-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => void handleCheckUpdates()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {actionLabel === "update-check" ? "更新確認中..." : "更新確認"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {actionLabel === "check" ? "確認中..." : "状態を再確認"}
+            </button>
+            {!nemoReady ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void handleInstallOrUpdate("nemo-speech", false)}
+              >
+                <Download size={14} aria-hidden="true" />
+                {actionLabel === "install-nemo-speech" ? "インストール中..." : "インストール"}
+              </button>
+            ) : nemoVer?.updateAvailable ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void handleInstallOrUpdate("nemo-speech", true)}
+              >
+                <Download size={14} aria-hidden="true" />
+                {actionLabel === "update-nemo-speech" ? "更新中..." : "更新"}
+              </button>
+            ) : null}
+          </div>
+        </article>
+      </div>
     </section>
   );
 }

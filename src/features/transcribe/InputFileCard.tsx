@@ -59,24 +59,22 @@ export function InputFileCard({ disabled = false }: InputFileCardProps) {
         <span className="section-title">入力ファイル</span>
       </h3>
       <div
-        className="drop-zone"
+        className="drop-zone drop-zone-compact"
         onClick={() => {
           if (!disabled) void handleSelectAudio();
         }}
       >
         <div className="drop-zone-icon" aria-hidden="true">
-          <FileUp size={26} />
+          <FileUp size={20} />
         </div>
         <div className="drop-zone-content">
-          <p className="drop-zone-text">
-            音声ファイルをドロップするか<br />
-            クリックして選択
-          </p>
+          <p className="drop-zone-text">音声ファイルをドロップするか クリックして選択</p>
           <p className="drop-zone-hint">対応フォーマット: MP3, WAV, MP4, M4A, FLAC</p>
         </div>
         <button
           type="button"
           className="btn-ghost"
+          style={{ flexShrink: 0 }}
           disabled={disabled}
           onClick={(e) => {
             e.stopPropagation();

@@ -13,6 +13,7 @@ def main() -> None:
     parser.add_argument("--language", default=os.environ.get("ASR_LANGUAGE", "zh"))
     parser.add_argument("--model", default="Qwen/Qwen3-ASR-1.7B")
     parser.add_argument("--chunks", default="", help="Optional AsrChunk[] JSON path")
+    parser.add_argument("--prompt", default="", help="Optional context/glossary prompt")
     args = parser.parse_args()
 
     from qwen_asr import Qwen3ASRModel
@@ -34,6 +35,8 @@ def main() -> None:
         "builtinDiarization": False,
     }
     out_path = Path(args.output)
+    if out_path.is_dir():
+        out_path = out_path / f"{Path(args.input).stem}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 

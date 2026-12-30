@@ -13,28 +13,28 @@ pub struct TranslationModelPreset {
 pub fn default_translation_presets() -> Vec<TranslationModelPreset> {
     vec![
         TranslationModelPreset {
-            id: "gemma4-baseline".to_string(),
-            display_name: "Gemma 4 12B (比較基準)".to_string(),
-            model_ref: "gemma4:12b".to_string(),
-            notes: "既存の比較基準モデル（Q4 約8GB / Q8 約13GB）".to_string(),
+            id: "gemma4-26b".to_string(),
+            display_name: "Gemma 4 26B (多言語補正・翻訳)".to_string(),
+            model_ref: "gemma4:26b".to_string(),
+            notes: "比較基準・文脈理解重視（約17GB、VRAM 16GB超のため一部CPUオフロード許容）".to_string(),
+        },
+        TranslationModelPreset {
+            id: "kogemopus4-26b".to_string(),
+            display_name: "KoGemopus 4 26B (韓国語→日本語)".to_string(),
+            model_ref: "hf.co/mradermacher/Gemma4-26B-A4B-Korean-Opus-4.6-Distilled-GGUF:Q4_K_M".to_string(),
+            notes: "韓国語追加学習版 Gemma 4（約16.8GB、日本語維持・訳し分け能力を比較検証）".to_string(),
         },
         TranslationModelPreset {
             id: "qwen3.5-9b".to_string(),
-            display_name: "Qwen3.5-9B".to_string(),
+            display_name: "Qwen3.5 9B Q8_0".to_string(),
             model_ref: "qwen3.5:9b-q8_0".to_string(),
-            notes: "中国語・多言語の文脈理解向け（Q8 約10GB）".to_string(),
+            notes: "普通話・広東語の補正・翻訳（約10GB）".to_string(),
         },
         TranslationModelPreset {
             id: "hy-mt3-7b".to_string(),
-            display_name: "Tencent Hy-MT3-7B".to_string(),
-            model_ref: "tencent/Hy-MT3-7B".to_string(),
-            notes: "翻訳特化・102言語対応".to_string(),
-        },
-        TranslationModelPreset {
-            id: "translategemma-12b".to_string(),
-            display_name: "TranslateGemma 12B".to_string(),
-            model_ref: "translategemma:12b".to_string(),
-            notes: "専用テンプレート・広東語は標準中国語へ無条件代替しないこと".to_string(),
+            display_name: "Tencent Hy-MT3 7B Q8_0".to_string(),
+            model_ref: "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0".to_string(),
+            notes: "日本語翻訳特化候補（Gemma 4 / KoGemopus と比較検証・Ollama 実行確認後に正式採用）".to_string(),
         },
     ]
 }
@@ -83,12 +83,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_translation_presets_includes_gemma4_baseline() {
+    fn test_default_translation_presets_includes_gemma4_and_hymt3() {
         let presets = default_translation_presets();
-        assert!(presets.iter().any(|p| p.id == "gemma4-baseline"));
-        assert!(presets.iter().any(|p| p.id == "qwen3.5-9b"));
-        assert!(presets.iter().any(|p| p.id == "hy-mt3-7b"));
-        assert!(presets.iter().any(|p| p.id == "translategemma-12b"));
+        assert_eq!(presets.len(), 4);
+        assert!(presets.iter().any(|p| p.id == "gemma4-26b" && p.model_ref == "gemma4:26b"));
+        assert!(presets.iter().any(|p| p.id == "kogemopus4-26b"));
+        assert!(presets.iter().any(|p| p.id == "qwen3.5-9b" && p.model_ref == "qwen3.5:9b-q8_0"));
+        assert!(presets.iter().any(|p| p.id == "hy-mt3-7b" && p.model_ref == "hf.co/tencent/Hy-MT3-7B-GGUF:Q8_0"));
+        assert!(presets.iter().all(|p| !p.id.contains("translategemma")));
     }
 
     #[test]

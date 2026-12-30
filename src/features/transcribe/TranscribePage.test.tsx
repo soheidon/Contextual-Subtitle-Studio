@@ -107,11 +107,11 @@ describe("InputFileCard & TranscribePage", () => {
     await waitFor(() => expect(screen.getByDisplayValue("C:/ctx/background.txt")).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: "文字起こしを開始" }));
-    expect(await screen.findByDisplayValue("文字起こし結果テスト")).toBeInTheDocument();
+    expect((await screen.findAllByDisplayValue("文字起こし結果テスト")).length).toBeGreaterThanOrEqual(1);
     expect(invoke).toHaveBeenCalledWith("read_context_text_file", { path: "C:/ctx/glossary.csv" });
     expect(invoke).toHaveBeenCalledWith("read_context_text_file", { path: "C:/ctx/background.txt" });
     expect(invoke).toHaveBeenCalledWith("local_asr_transcribe", {
-      engine: "reazonspeech",
+      engine: "qwen3-asr",
       audioPath: "C:/audio/ep01.wav",
       prompt: "[辞書]\n固有名詞A,固有名詞B\n\n[背景情報]\nドラマ背景説明",
       language: "zh",

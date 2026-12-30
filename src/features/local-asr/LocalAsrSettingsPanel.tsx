@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Download, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { Phase1Workbench } from "../pipeline";
 
 /** Matches `src-tauri/src/asr_runtime_support.rs::DockerStatus` (camelCase). */
 export interface DockerStatus {
@@ -50,11 +51,27 @@ function getComputeBadge(imageName: string): { label: string; variantLabel: stri
   return { label: "GPU (CUDA)", variantLabel: "GPU / CUDA", isGpu: true };
 }
 
+function getEngineSubtitle(engineId: string): string {
+  switch (engineId) {
+    case "qwen3-asr":
+      return "標準中国語・広東語・韓国語 音声認識";
+    case "firered-asr2-aed":
+      return "標準中国語・広東語（単語時刻・信頼度）";
+    case "forced-aligner":
+      return "タイムスタンプ再アライメント";
+    case "qwen3-asr-ko":
+      return "韓国語特化 Qwen3-ASR";
+    case "whisper-medium-komixv2":
+      return "韓国語特化 Whisper medium";
+    default:
+      return "ドラマ音声認識";
+  }
+}
+
 export function LocalAsrSettingsPanel() {
   const [platform, setPlatform] = useState<string>("");
   const [docker, setDocker] = useState<DockerStatus | null>(null);
   const [engines, setEngines] = useState<LocalAsrEngineStatus[]>([]);
-  const [computeMode, setComputeMode] = useState<string>("auto");
   const [hfStatus, setHfStatus] = useState<HfTokenStatus>({ configured: false, source: null });
   const [editingHf, setEditingHf] = useState(false);
   const [hfDraft, setHfDraft] = useState("");
@@ -66,11 +83,10 @@ export function LocalAsrSettingsPanel() {
   const refreshAll = async () => {
     setBusy(true);
     try {
-      const [plat, dck, engs, mode, hf] = await Promise.all([
+      const [plat, dck, engs, hf] = await Promise.all([
         invoke<string>("get_host_platform").catch(() => ""),
         invoke<DockerStatus>("docker_check_status").catch(() => null),
         invoke<LocalAsrEngineStatus[]>("local_asr_get_status").catch(() => []),
-        invoke<string>("local_asr_get_compute_mode").catch(() => "auto"),
         invoke<HfTokenStatus>("hf_token_get_status").catch((): HfTokenStatus => ({
           configured: false,
           source: null,
@@ -79,7 +95,6 @@ export function LocalAsrSettingsPanel() {
       setPlatform(plat);
       setDocker(dck);
       setEngines(Array.isArray(engs) ? engs : []);
-      setComputeMode(mode);
       setHfStatus(hf);
     } finally {
       setBusy(false);
@@ -89,21 +104,6 @@ export function LocalAsrSettingsPanel() {
   useEffect(() => {
     void refreshAll();
   }, []);
-
-  const handleComputeModeChange = async (mode: string) => {
-    setBusy(true);
-    setEngineMessage(null);
-    try {
-      const saved = await invoke<string>("local_asr_set_compute_mode", { mode });
-      setComputeMode(saved);
-      await refreshAll();
-      setEngineMessage({ type: "ok", text: `実行モードを ${saved} に変更しました。` });
-    } catch (e) {
-      setEngineMessage({ type: "err", text: String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleSaveHf = async () => {
     const trimmed = hfDraft.trim();
@@ -191,7 +191,6 @@ export function LocalAsrSettingsPanel() {
   };
 
   const isDockerReady = Boolean(docker?.cliFound && docker?.daemonRunning);
-  const effectiveIsCpu = computeMode === "cpu" || (engines.length > 0 && engines[0].imageName.endsWith(":cpu"));
 
   return (
     <div className="local-asr-page">
@@ -267,6 +266,8 @@ export function LocalAsrSettingsPanel() {
           )}
         </div>
       </section>
+
+      <Phase1Workbench />
 
       {/* Section 2: Hugging Face認証 */}
       <section className="local-asr-section">
@@ -369,33 +370,13 @@ export function LocalAsrSettingsPanel() {
         <div className="local-asr-compute-banner">
           <div className="local-asr-compute-banner-info">
             <div className="local-asr-compute-banner-title">
-              <span className={`local-asr-badge${effectiveIsCpu ? "" : " gpu"}`}>
-                {effectiveIsCpu ? "CPU" : "GPU (CUDA 12.6)"}
-              </span>
-              <strong>
-                実行モード: {effectiveIsCpu ? "CPU" : "GPU (CUDA 12.6)"}
-              </strong>
+              <span className="local-asr-badge gpu">GPU (CUDA 12.6)</span>
+              <strong>実行モード: GPU (CUDA 12.6)</strong>
             </div>
             <p className="local-asr-compute-banner-desc">
-              {effectiveIsCpu
-                ? "CPU 版イメージを使用します。"
-                : "CUDA 版イメージ（asr-composer-*:cu126）を使用します。"}
+              CUDA 版イメージ（css-asr-*:cu126）を使用します。
             </p>
           </div>
-          <label className="local-asr-mode-switch">
-            <span>モード切替</span>
-            <select
-              className="form-input"
-              aria-label="モード切替"
-              value={computeMode}
-              disabled={busy}
-              onChange={(e) => void handleComputeModeChange(e.target.value)}
-            >
-              <option value="auto">自動判定（推奨）</option>
-              <option value="gpu">GPU 優先</option>
-              <option value="cpu">CPU</option>
-            </select>
-          </label>
         </div>
 
         {engineMessage && (
@@ -415,7 +396,7 @@ export function LocalAsrSettingsPanel() {
                   <span className={`local-asr-badge${badge.isGpu ? " gpu" : ""}`}>
                     {badge.label}
                   </span>
-                  <span className="local-asr-engine-subtitle">日本語音声認識</span>
+                  <span className="local-asr-engine-subtitle">{getEngineSubtitle(eng.engine)}</span>
                 </div>
 
                 <div className={`local-asr-status-line${eng.installed ? " ready" : ""}`}>

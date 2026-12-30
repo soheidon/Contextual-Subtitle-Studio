@@ -12,6 +12,7 @@ import TranslatePanel from "./components/translation/TranslatePanel";
 import IssueList from "./components/review/IssueList";
 import SettingsPanel from "./components/settings/SettingsPanel";
 import { TranscribePage } from "./features/transcribe";
+import { CanonicalEditorPage, SubtitleCreatorPage } from "./features/pipeline";
 import { useLlmStore } from "./stores/useLlmStore";
 import { useAppLogStore } from "./stores/useAppLogStore";
 import { applyAccentTheme, getStoredAccentTheme } from "./lib/theme";
@@ -46,6 +47,8 @@ function AppShell() {
             <Route path="/scrape" element={<DramaCharacterScraper />} />
             <Route path="/" element={<CharacterDictBuilder />} />
             <Route path="/transcribe" element={<TranscribePage />} />
+            <Route path="/editor" element={<CanonicalEditorPage />} />
+            <Route path="/subtitles" element={<SubtitleCreatorPage />} />
             <Route path="/srt" element={<SrtPage />} />
             <Route
               path="/dictionaries"

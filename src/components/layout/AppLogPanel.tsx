@@ -1,5 +1,5 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from "react";
-import { Trash2, ChevronDown, ChevronUp, ClipboardCopy, Download } from "lucide-react";
+import { useState, useRef, useEffect, useCallback } from "react";
+import { Trash2, ClipboardCopy, Check } from "lucide-react";
 import { useAppLogStore, type LogLevel } from "../../stores/useAppLogStore";
 
 const LEVEL_COLORS: Record<LogLevel, { bg: string; text: string; label: string }> = {
@@ -11,27 +11,15 @@ const LEVEL_COLORS: Record<LogLevel, { bg: string; text: string; label: string }
   debug:   { bg: "var(--bg-table-head)", text: "var(--text-muted)", label: "DBG" },
 };
 
-const ALL_LEVELS: (LogLevel | "all")[] = ["all", "error", "warn", "warning", "info", "debug", "success"];
-const LEVEL_LABELS: Record<string, string> = {
-  all: "すべて",
-  error: "エラー",
-  warn: "警告",
-  warning: "警告",
-  info: "情報",
-  debug: "デバッグ",
-  success: "成功",
-};
-
 const MIN_HEIGHT = 100;
 const MAX_HEIGHT = window.innerHeight - 200;
 const DEFAULT_HEIGHT = 200;
 
 export default function AppLogPanel() {
   const [isCollapsed, setIsCollapsed] = useState(true);
-  const [sourceFilter, setSourceFilter] = useState<string>("all");
-  const [levelFilter, setLevelFilter] = useState<string>("all");
   const [panelHeight, setPanelHeight] = useState(DEFAULT_HEIGHT);
   const [isResizing, setIsResizing] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const resizeRef = useRef<HTMLDivElement>(null);
@@ -42,58 +30,52 @@ export default function AppLogPanel() {
   const logs = useAppLogStore((s) => s.logs);
   const clearLogs = useAppLogStore((s) => s.clearLogs);
 
-  const filteredLogs = useMemo(() => {
-    let result = logs;
-    if (sourceFilter !== "all") {
-      result = result.filter((e) => e.source === sourceFilter);
-    }
-    if (levelFilter !== "all") {
-      if (levelFilter === "warn") {
-        result = result.filter((e) => e.level === "warn" || e.level === "warning");
-      } else {
-        result = result.filter((e) => e.level === levelFilter);
+  const copyLogs = useCallback(async () => {
+    const text = logs
+      .map((e) => {
+        const time = new Date(e.timestamp).toLocaleTimeString();
+        const level = LEVEL_COLORS[e.level]?.label ?? e.level.toUpperCase();
+        return `[${time}] [${level}] [${e.source}] ${e.message}`;
+      })
+      .join("\n");
+
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
       }
     }
-    return result;
-  }, [logs, sourceFilter, levelFilter]);
 
-  const copyLogs = useCallback(() => {
-    const text = filteredLogs
-      .map((e) => {
-        const time = new Date(e.timestamp).toLocaleTimeString();
-        const level = LEVEL_COLORS[e.level]?.label ?? e.level.toUpperCase();
-        return `[${time}] [${level}] [${e.source}] ${e.message}`;
-      })
-      .join("\n");
-    navigator.clipboard.writeText(text).catch(console.error);
-  }, [filteredLogs]);
+    if (!copied) {
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.top = "-9999px";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
 
-  const saveLogs = useCallback(() => {
-    const text = filteredLogs
-      .map((e) => {
-        const time = new Date(e.timestamp).toLocaleTimeString();
-        const level = LEVEL_COLORS[e.level]?.label ?? e.level.toUpperCase();
-        return `[${time}] [${level}] [${e.source}] ${e.message}`;
-      })
-      .join("\n");
-    const blob = new Blob([text], { type: "text/plain" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `app-log-${new Date().toISOString().slice(0, 19).replace(/:/g, "-")}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [filteredLogs]);
-
-  const uniqueSources = useMemo(() => {
-    return [...new Set(logs.map((e) => e.source))].sort();
+    setCopyState(copied ? "copied" : "error");
+    window.setTimeout(() => setCopyState("idle"), 1500);
   }, [logs]);
 
   useEffect(() => {
-    if (scrollRef.current && !isCollapsed && filteredLogs.length > 0) {
+    if (scrollRef.current && !isCollapsed && logs.length > 0) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [filteredLogs, isCollapsed]);
+  }, [logs, isCollapsed]);
 
   const handleResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -139,70 +121,58 @@ export default function AppLogPanel() {
       />
 
       <div className="app-log-panel-toolbar">
-        <span className="app-log-panel-title">
-          ログ{logs.length > 0 ? ` (${filteredLogs.length}/${logs.length}件)` : ""}
-        </span>
-        <select
-          value={sourceFilter}
-          onChange={(e) => setSourceFilter(e.target.value)}
-        >
-          <option value="all">すべてのソース</option>
-          {uniqueSources.map((s) => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
-        <select
-          value={levelFilter}
-          onChange={(e) => setLevelFilter(e.target.value)}
-        >
-          {ALL_LEVELS.map((l) => (
-            <option key={l} value={l}>{LEVEL_LABELS[l]}</option>
-          ))}
-        </select>
         <button
-          className="btn btn-secondary"
-          onClick={copyLogs}
-          style={{ fontSize: 11, padding: "1px 8px" }}
-          title="ログをクリップボードにコピー"
-        >
-          <ClipboardCopy size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
-          コピー
-        </button>
-        <button
-          className="btn btn-secondary"
-          onClick={saveLogs}
-          style={{ fontSize: 11, padding: "1px 8px" }}
-          title="ログをテキストファイルに保存"
-        >
-          <Download size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
-          保存
-        </button>
-        <button
-          className="btn btn-secondary"
-          onClick={clearLogs}
-          style={{ fontSize: 11, padding: "1px 8px" }}
-        >
-          <Trash2 size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
-          クリア
-        </button>
-        <button
-          className="btn btn-secondary"
+          type="button"
+          className="app-log-panel-title"
           onClick={() => setIsCollapsed(!isCollapsed)}
-          style={{ fontSize: 11, padding: "1px 6px" }}
           aria-expanded={!isCollapsed}
           aria-label={isCollapsed ? "ログを展開" : "ログを折りたたむ"}
-          title={isCollapsed ? "ログを展開" : "ログを折りたたむ"}
+          title={isCollapsed ? "クリックしてログを展開" : "クリックしてログを折りたたむ"}
+          style={{
+            flex: 1,
+            textAlign: "left",
+            background: "transparent",
+            border: "none",
+            padding: "2px 0",
+            cursor: "pointer",
+            color: "inherit",
+            font: "inherit",
+          }}
         >
-          {isCollapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          ログ{logs.length > 0 ? ` (${logs.length}件)` : ""}
         </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <button
+            className="btn btn-secondary"
+            onClick={() => void copyLogs()}
+            disabled={logs.length === 0}
+            style={{ fontSize: 11, padding: "1px 8px" }}
+            title="ログをクリップボードにコピー"
+          >
+            {copyState === "copied" ? (
+              <Check size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
+            ) : (
+              <ClipboardCopy size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
+            )}
+            {copyState === "copied" ? "コピー済み" : copyState === "error" ? "コピー失敗" : "コピー"}
+          </button>
+          <button
+            className="btn btn-secondary"
+            onClick={clearLogs}
+            style={{ fontSize: 11, padding: "1px 8px" }}
+          >
+            <Trash2 size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
+            クリア
+          </button>
+        </div>
       </div>
 
       {!isCollapsed && (
         <div className="app-log-panel-entries" ref={scrollRef}>
-          {filteredLogs.length === 0 ? (
+          {logs.length === 0 ? (
             <div className="app-log-panel-empty">ログはまだありません</div>
           ) : (
-            filteredLogs.map((entry) => {
+            logs.map((entry) => {
               const c = LEVEL_COLORS[entry.level] ?? LEVEL_COLORS.info;
               return (
                 <div key={entry.id} className="app-log-panel-entry">

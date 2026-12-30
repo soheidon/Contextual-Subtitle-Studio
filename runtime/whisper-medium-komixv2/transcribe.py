@@ -11,6 +11,7 @@ def main() -> None:
     parser.add_argument("--output", required=True, help="Path to output JSON file")
     parser.add_argument("--language", default="ko")
     parser.add_argument("--model", default="seastar105/whisper-medium-komixv2")
+    parser.add_argument("--prompt", default="", help="Optional context/glossary prompt")
     args = parser.parse_args()
 
     import torch
@@ -50,6 +51,8 @@ def main() -> None:
         "builtinDiarization": False,
     }
     out_path = Path(args.output)
+    if out_path.is_dir():
+        out_path = out_path / f"{Path(args.input).stem}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 

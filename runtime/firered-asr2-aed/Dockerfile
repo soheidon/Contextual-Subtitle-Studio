@@ -9,7 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
-    soundfile numpy torch torchaudio \
+    soundfile numpy "huggingface_hub<1.0" \
+    kaldiio kaldi_native_fbank sentencepiece cn2an textgrid \
+    "transformers==4.51.3" \
+    && pip install --no-cache-dir --no-deps "peft==0.13.2" \
     && git clone --depth 1 https://github.com/FireRedTeam/FireRedASR2S.git /opt/FireRedASR2S
 
 WORKDIR /app

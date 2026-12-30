@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
-    transformers accelerate soundfile qwen-asr
+    qwen-asr soundfile accelerate
 
 WORKDIR /app
 COPY transcribe.py /app/transcribe.py

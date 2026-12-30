@@ -4,5 +4,7 @@ export * from "./diff";
 export * from "./client";
 export { CanonicalEditorView } from "./CanonicalEditorView";
 export type { CanonicalEditorViewProps, CompareSegmentRow } from "./CanonicalEditorView";
+export { CanonicalEditorPage } from "./CanonicalEditorPage";
+export { SubtitleCreatorPage } from "./SubtitleCreatorPage";
 export { Phase1Workbench } from "./Phase1Workbench";
 export { Phase2Panel } from "./Phase2Panel";

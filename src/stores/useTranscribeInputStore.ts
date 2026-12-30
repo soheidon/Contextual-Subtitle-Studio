@@ -79,6 +79,9 @@ interface TranscribeInputState {
   includeMode: boolean;
   outputFormats: OutputFormat[];
   pendingLoadedDoc: SharedTranscriptDocument | null;
+  lastLanguage: string;
+  lastResult1: string;
+  lastResult2: string;
   setAudioPath: (path: string) => void;
   setDurationSecs: (secs: number | null) => void;
   setMode: (mode: TranscribeMode) => void;
@@ -92,6 +95,9 @@ interface TranscribeInputState {
   setIncludeMode: (v: boolean) => void;
   toggleOutputFormat: (fmt: OutputFormat) => void;
   setPendingLoadedDoc: (doc: SharedTranscriptDocument | null) => void;
+  setLastLanguage: (lang: string) => void;
+  setLastResult1: (text: string) => void;
+  setLastResult2: (text: string) => void;
   reset: () => void;
 }
 
@@ -99,8 +105,8 @@ const INITIAL_STATE = {
   audioPath: "",
   durationSecs: null as number | null,
   mode: "single" as TranscribeMode,
-  engine1: "reazonspeech",
-  engine2: "kotoba-whisper",
+  engine1: "qwen3-asr",
+  engine2: "firered-asr2-aed",
   correctionMode: "standard" as CorrectionMode,
   outputDir: "",
   outputFileName: "",
@@ -109,6 +115,9 @@ const INITIAL_STATE = {
   includeMode: true,
   outputFormats: ["txt"] as OutputFormat[],
   pendingLoadedDoc: null as SharedTranscriptDocument | null,
+  lastLanguage: "zh",
+  lastResult1: "",
+  lastResult2: "",
 };
 
 export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
@@ -131,5 +140,8 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
         : [...state.outputFormats, fmt],
     })),
   setPendingLoadedDoc: (pendingLoadedDoc) => set({ pendingLoadedDoc }),
+  setLastLanguage: (lastLanguage) => set({ lastLanguage }),
+  setLastResult1: (lastResult1) => set({ lastResult1 }),
+  setLastResult2: (lastResult2) => set({ lastResult2 }),
   reset: () => set({ ...INITIAL_STATE, outputFormats: ["txt"] }),
 }));

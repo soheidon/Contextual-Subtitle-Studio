@@ -19,18 +19,30 @@ def main() -> None:
     parser.add_argument("--output", required=True, help="Path to output JSON file")
     parser.add_argument("--language", default=os.environ.get("ASR_LANGUAGE", "zh"))
     parser.add_argument("--model-dir", default="/models/FireRedASR2-AED")
+    parser.add_argument("--prompt", default="", help="Optional context/glossary prompt")
     args = parser.parse_args()
 
-    # Upstream adapter hook: fails explicitly with actionable message if weights are not mounted.
-    if not Path(args.model_dir).exists():
-        raise FileNotFoundError(
-            f"FireRedASR2-AED weights not found at {args.model_dir}. Mount model weights at /models/FireRedASR2-AED."
-        )
+    model_dir = Path(args.model_dir)
+    if not (model_dir.exists() and any(model_dir.iterdir())):
+        cache_dir = Path("/root/.cache/huggingface/FireRedASR2-AED")
+        if not (cache_dir.exists() and any(cache_dir.iterdir())):
+            from huggingface_hub import snapshot_download
 
-    from fireredasr2s.fireredasr2 import FireRedAsr2
+            snapshot_download(
+                repo_id="FireRedTeam/FireRedASR2-AED",
+                local_dir=str(cache_dir),
+            )
+        model_dir = cache_dir
 
-    model = FireRedAsr2.from_pretrained("aed", args.model_dir)
-    results = model.transcribe([Path(args.input).stem], [args.input], {"use_gpu": 1})
+    from fireredasr2s.fireredasr2 import FireRedAsr2, FireRedAsr2Config
+
+    asr_config = FireRedAsr2Config(
+        use_gpu=True,
+        use_half=True,
+        return_timestamp=True,
+    )
+    model = FireRedAsr2.from_pretrained("aed", str(model_dir), asr_config)
+    results = model.transcribe([Path(args.input).stem], [args.input])
     text = results[0].get("text", "") if results else ""
     payload = {
         "version": 1,
@@ -43,6 +55,8 @@ def main() -> None:
         "builtinDiarization": False,
     }
     out_path = Path(args.output)
+    if out_path.is_dir():
+        out_path = out_path / f"{Path(args.input).stem}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 

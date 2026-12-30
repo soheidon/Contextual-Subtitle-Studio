@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { FolderOpen, Info, PlayCircle } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -11,13 +12,6 @@ import {
   type SharedTranscriptDocument,
   type TranscribeMode,
 } from "../../stores/useTranscribeInputStore";
-import {
-  CanonicalEditorView,
-  Phase1Workbench,
-  Phase2Panel,
-  type CompareSegmentRow,
-  type TranscriptDocument as CanonicalTranscriptDocument,
-} from "../pipeline";
 
 export type { TranscribeMode, CorrectionMode, OutputFormat };
 export type TranscriptDocument = SharedTranscriptDocument;
@@ -30,9 +24,10 @@ export interface AsrEngineOption {
 }
 
 const ASR_ENGINE_OPTIONS: AsrEngineOption[] = [
-  { id: "reazonspeech", label: "ReazonSpeech v2.0", kind: "local" },
-  { id: "kotoba-whisper", label: "Kotoba Whisper v2.0", kind: "local" },
-  { id: "qwen3-asr", label: "Qwen3-ASR", kind: "local" },
+  { id: "qwen3-asr", label: "Qwen3-ASR-1.7B", kind: "local" },
+  { id: "firered-asr2-aed", label: "FireRedASR2-AED", kind: "local" },
+  { id: "qwen3-asr-ko", label: "TeamUNIVA Qwen3-ASR-1.7B-Ko", kind: "local" },
+  { id: "whisper-medium-komixv2", label: "Whisper-medium-komixv2", kind: "local" },
   { id: "google-stt", label: "Google Cloud STT", kind: "google", defaultModel: "chirp_2" },
   { id: "xiaomi-mimo", label: "Xiaomi MiMo ASR", kind: "xiaomi", defaultModel: "mimo-v2.6-asr" },
 ];
@@ -188,10 +183,26 @@ export function TranscribePage() {
   const [running, setRunning] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const navigate = useNavigate();
   const [result1, setResult1] = useState("");
   const [result2, setResult2] = useState("");
   const [segments, setSegments] = useState<TranscriptDocument["segments"]>([]);
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
+  const setLastLanguage = useTranscribeInputStore((s) => s.setLastLanguage);
+  const setLastResult1 = useTranscribeInputStore((s) => s.setLastResult1);
+  const setLastResult2 = useTranscribeInputStore((s) => s.setLastResult2);
+
+  useEffect(() => {
+    setLastLanguage(normalizeLocalLanguageCode(language));
+  }, [language, setLastLanguage]);
+
+  useEffect(() => {
+    setLastResult1(result1);
+  }, [result1, setLastResult1]);
+
+  useEffect(() => {
+    setLastResult2(result2);
+  }, [result2, setLastResult2]);
 
   useEffect(() => {
     if (!pendingLoadedDoc) return;
@@ -201,7 +212,7 @@ export function TranscribePage() {
     setSegments(Array.isArray(pendingLoadedDoc.segments) ? pendingLoadedDoc.segments : []);
     if (pendingLoadedDoc.secondaryEngine || pendingLoadedDoc.secondaryText) {
       setMode("dual");
-      setEngine2(pendingLoadedDoc.secondaryEngine ?? "kotoba-whisper");
+      setEngine2(pendingLoadedDoc.secondaryEngine ?? "firered-asr2-aed");
       setResult2(pendingLoadedDoc.secondaryText ?? "");
     } else {
       setMode("single");
@@ -741,6 +752,9 @@ export function TranscribePage() {
             <div className="section-header">
               <h3 className="section-title">文字起こし結果</h3>
               <div className="transcribe-result-toolbar">
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => navigate("/editor")}>
+                  正本編集で開く
+                </button>
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleCopy()}>
                   コピー
                 </button>
@@ -781,60 +795,10 @@ export function TranscribePage() {
                   />
                 </div>
               )}
-              {mode === "dual" && result1 && result2 && (() => {
-                const canonicalDoc: CanonicalTranscriptDocument = {
-                  schemaVersion: 1,
-                  mediaPath: audioPath,
-                  mediaFileName: audioPath.split(/[/\\]/).pop() || "transcript",
-                  createdAt: "",
-                  updatedAt: "",
-                  language: normalizeLocalLanguageCode(language),
-                  sourceEngine: engine1,
-                  sourceRunId: null,
-                  segments: [
-                    {
-                      id: "seg-000001",
-                      start: 0,
-                      end: durationSecs ?? 0,
-                      speaker: null,
-                      originalSpeaker: null,
-                      text: result1,
-                      originalText: result1,
-                      sourceEngine: engine1,
-                      sourceSegmentId: "1",
-                      sourceRunId: null,
-                      status: "raw",
-                    },
-                  ],
-                };
-                const compareRows: Record<string, CompareSegmentRow> = {
-                  "seg-000001": {
-                    segmentId: "seg-000001",
-                    engine1Text: result1,
-                    engine2Text: result2,
-                    needsReview: result1.trim() !== result2.trim(),
-                  },
-                };
-                return (
-                  <div style={{ marginTop: 8 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6, color: "var(--on-surface-variant)" }}>
-                      正本比較プレビュー（ASR-Composer 移植）
-                    </div>
-                    <CanonicalEditorView
-                      document={canonicalDoc}
-                      engine1Label={engine1}
-                      engine2Label={engine2}
-                      compareRows={compareRows}
-                    />
-                  </div>
-                );
-              })()}
             </div>
           </section>
         )}
 
-        <Phase1Workbench />
-        <Phase2Panel />
     </div>
   );
 }

@@ -38,8 +38,8 @@ pub use engines::{
     Phase1PrerequisitesReport, ToolAvailability,
 };
 pub use media::{
-    build_ffmpeg_extract_wav_args, build_nemo_diarize_args, create_job_work_dir, extract_pcm_wav,
-    validate_run_id,
+    build_ffmpeg_extract_wav_args, build_nemo_diarize_args, build_nemo_diarize_args_with_model,
+    create_job_work_dir, extract_pcm_wav, validate_run_id, DEFAULT_NEMOTRON_MODEL,
 };
 pub use metrics::{
     compute_cer, compute_complementarity_and_overcorrection, evaluate_diarization_and_splitting,

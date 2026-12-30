@@ -2,6 +2,7 @@ use crate::asr_runtime_support::new_hidden_tokio_command;
 use std::path::{Path, PathBuf};
 
 const ALLOWED_NEMO_PRESETS: &[&str] = &["v3-offline", "v3-streaming"];
+pub const DEFAULT_NEMOTRON_MODEL: &str = "nemotron-3-diarization";
 
 /// Validate that a `run_id` is safe for use as a single directory segment.
 pub fn validate_run_id(run_id: &str) -> Result<&str, String> {
@@ -56,10 +57,21 @@ pub fn build_ffmpeg_extract_wav_args(
 }
 
 /// Build allowlisted CLI arguments for `nemo-speech diarize`.
+/// Always passes `--model` explicitly so legacy Sortformer is never implicitly selected.
 pub fn build_nemo_diarize_args(
     wav_path: &Path,
     output_rttm: &Path,
     preset: &str,
+) -> Result<Vec<String>, String> {
+    build_nemo_diarize_args_with_model(wav_path, output_rttm, preset, DEFAULT_NEMOTRON_MODEL)
+}
+
+/// Build allowlisted CLI arguments for `nemo-speech diarize` with an explicit model filename/id.
+pub fn build_nemo_diarize_args_with_model(
+    wav_path: &Path,
+    output_rttm: &Path,
+    preset: &str,
+    model: &str,
 ) -> Result<Vec<String>, String> {
     let wav = wav_path.to_string_lossy();
     let rttm = output_rttm.to_string_lossy();
@@ -69,6 +81,10 @@ pub fn build_nemo_diarize_args(
     if rttm.trim().is_empty() {
         return Err("出力RTTMパスが空です。".to_string());
     }
+    let normalized_model = model.trim();
+    if normalized_model.is_empty() {
+        return Err("話者分離モデル名が空です（旧Sortformerの暗黙選択を防止するため明示指定が必須）。".to_string());
+    }
     let normalized_preset = preset.trim();
     if !ALLOWED_NEMO_PRESETS.contains(&normalized_preset) {
         return Err(format!("未許可の NeMo-Speech プリセットです: {normalized_preset}"));
@@ -76,6 +92,8 @@ pub fn build_nemo_diarize_args(
     Ok(vec![
         "diarize".to_string(),
         wav.into_owned(),
+        "--model".to_string(),
+        normalized_model.to_string(),
         "--preset".to_string(),
         normalized_preset.to_string(),
         "--format".to_string(),
@@ -154,6 +172,8 @@ mod tests {
             vec![
                 "diarize",
                 "audio.wav",
+                "--model",
+                "nemotron-3-diarization",
                 "--preset",
                 "v3-offline",
                 "--format",
@@ -162,6 +182,13 @@ mod tests {
                 "speakers.rttm"
             ]
         );
+        assert!(build_nemo_diarize_args_with_model(
+            Path::new("audio.wav"),
+            Path::new("speakers.rttm"),
+            "v3-offline",
+            ""
+        )
+        .is_err());
         assert!(build_nemo_diarize_args(
             Path::new("audio.wav"),
             Path::new("speakers.rttm"),

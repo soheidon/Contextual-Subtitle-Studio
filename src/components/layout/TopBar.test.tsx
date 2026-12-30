@@ -39,6 +39,8 @@ describe("TopBar", () => {
     expect(container.querySelector("img.titlebar-app-icon")).toHaveAttribute("src", "/app-icon.png");
     expect(screen.getByRole("button", { name: "ドラマ情報統合" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "文字起こし" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "正本編集" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "字幕作成" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "設定" })).toBeInTheDocument();
     expect(screen.getByText(`v${pkg.version}`)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "最小化" })).toBeInTheDocument();
@@ -54,6 +56,8 @@ describe("TopBar", () => {
         <Routes>
           <Route path="/" element={<div>ホーム画面</div>} />
           <Route path="/transcribe" element={<div>文字起こし画面</div>} />
+          <Route path="/editor" element={<div>正本編集画面</div>} />
+          <Route path="/subtitles" element={<div>字幕作成画面</div>} />
           <Route path="/settings" element={<div>設定画面</div>} />
         </Routes>
       </MemoryRouter>,
@@ -65,6 +69,14 @@ describe("TopBar", () => {
     expect(mockStartDragging).not.toHaveBeenCalled();
     expect(screen.getByText("文字起こし画面")).toBeInTheDocument();
     expect(transcribeTab).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByRole("button", { name: "正本編集" }));
+    expect(screen.getByText("正本編集画面")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "正本編集" })).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByRole("button", { name: "字幕作成" }));
+    expect(screen.getByText("字幕作成画面")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "字幕作成" })).toHaveAttribute("aria-current", "page");
 
     fireEvent.click(screen.getByRole("button", { name: "設定" }));
     expect(screen.getByText("設定画面")).toBeInTheDocument();

@@ -28,3 +28,6 @@ src-tauri/permissions/
 
 # Logs
 *.log
+
+# Local sample media (never commit)
+.sample/

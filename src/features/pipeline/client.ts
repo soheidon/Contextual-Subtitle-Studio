@@ -14,6 +14,7 @@ import type {
   LanguageProfile,
   OverlapRegion,
   Phase1PrerequisitesReport,
+  PrerequisiteVersionStatus,
   PipelineCorrectionMode,
   SourceCorrectionItem,
   SourceCorrectionPrompt,
@@ -33,6 +34,22 @@ export function pipelineGetDramaEngines(): Promise<DramaAsrEngineDef[]> {
 
 export function pipelineCheckPrerequisites(): Promise<Phase1PrerequisitesReport> {
   return invoke<Phase1PrerequisitesReport>("pipeline_check_prerequisites");
+}
+
+export function pipelineInstallPrerequisite(
+  tool: "ffmpeg" | "nemo-speech",
+): Promise<Phase1PrerequisitesReport> {
+  return invoke<Phase1PrerequisitesReport>("pipeline_install_prerequisite", { tool });
+}
+
+export function pipelineCheckPrerequisiteUpdates(): Promise<PrerequisiteVersionStatus[]> {
+  return invoke<PrerequisiteVersionStatus[]>("pipeline_check_prerequisite_updates");
+}
+
+export function pipelineUpdatePrerequisite(
+  tool: "ffmpeg" | "nemo-speech",
+): Promise<Phase1PrerequisitesReport> {
+  return invoke<Phase1PrerequisitesReport>("pipeline_update_prerequisite", { tool });
 }
 
 export function pipelineGetDefaultChunkingParams(): Promise<ChunkingParams> {
