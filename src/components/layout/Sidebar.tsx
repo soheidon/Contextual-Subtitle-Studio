@@ -5,7 +5,7 @@ import { useSrtStore } from "../../stores/useSrtStore";
 const SRT_NAV_DISABLED = true;
 
 const navItems = [
-  { to: "/", icon: Users, label: "ドラマ情報統合", exact: true },
+  { to: "/", icon: Users, label: "自動字幕作成", exact: true },
   { to: "/transcribe", icon: Mic, label: "文字起こし", exact: undefined },
   { to: "/srt", icon: FileText, label: "英語SRT読込", exact: undefined },
   { to: "/translate", icon: Play, label: "翻訳", exact: undefined },

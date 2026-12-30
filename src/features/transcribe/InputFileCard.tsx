@@ -68,8 +68,24 @@ export function InputFileCard({ disabled = false }: InputFileCardProps) {
           <FileUp size={20} />
         </div>
         <div className="drop-zone-content">
-          <p className="drop-zone-text">音声ファイルをドロップするか クリックして選択</p>
-          <p className="drop-zone-hint">対応フォーマット: MP3, WAV, MP4, M4A, FLAC</p>
+          {audioPath ? (
+            <>
+              <p
+                className="drop-zone-text"
+                style={{ fontFamily: "var(--font-mono, monospace)", fontSize: 13, wordBreak: "break-all" }}
+              >
+                {audioPath}
+              </p>
+              {durationSecs !== null && (
+                <p className="drop-zone-hint">長さ: {formatAudioDuration(durationSecs)}</p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="drop-zone-text">音声ファイルをドロップするか クリックして選択</p>
+              <p className="drop-zone-hint">対応フォーマット: MP3, WAV, MP4, M4A, FLAC</p>
+            </>
+          )}
         </div>
         <button
           type="button"
@@ -83,22 +99,6 @@ export function InputFileCard({ disabled = false }: InputFileCardProps) {
         >
           ファイルを選択
         </button>
-      </div>
-      <div className="asr-file-path-row">
-        <label className="form-label" htmlFor="transcribe-audio-path" style={{ marginBottom: 0 }}>
-          音声 / 動画
-        </label>
-        <input
-          id="transcribe-audio-path"
-          className="form-input"
-          value={audioPath}
-          disabled={disabled}
-          onChange={(e) => setAudioPath(e.target.value)}
-          placeholder="選択されたファイルパス"
-        />
-        {audioPath && (
-          <p className="drop-zone-hint">長さ: {formatAudioDuration(durationSecs)}</p>
-        )}
       </div>
       {error && <p className="transcribe-error-msg" style={{ marginTop: 10 }}>{error}</p>}
     </section>

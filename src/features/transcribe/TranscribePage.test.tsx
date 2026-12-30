@@ -57,7 +57,7 @@ describe("InputFileCard & TranscribePage", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "ファイルを選択" }));
     await waitFor(() =>
-      expect(screen.getByDisplayValue("C:/audio/ep01.wav")).toBeInTheDocument(),
+      expect(screen.getByText("C:/audio/ep01.wav")).toBeInTheDocument(),
     );
     expect(await screen.findByText("長さ: 2:05")).toBeInTheDocument();
     expect(screen.getByText("出力設定")).toBeInTheDocument();

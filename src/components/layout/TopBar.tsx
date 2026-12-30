@@ -45,7 +45,7 @@ export default function TopBar() {
             aria-current={isHomeActive ? "page" : undefined}
             onClick={() => navigate("/")}
           >
-            ドラマ情報統合
+            自動字幕作成
           </button>
           <button
             type="button"

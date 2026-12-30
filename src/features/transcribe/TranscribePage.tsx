@@ -4,6 +4,8 @@ import { FolderOpen, Info, PlayCircle } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useAppLogStore } from "../../stores/useAppLogStore";
+import { InputFileCard } from "./InputFileCard";
+import { WorkDirCard } from "../../components/common/WorkDirCard";
 import {
   buildOutputBaseName,
   useTranscribeInputStore,
@@ -171,7 +173,8 @@ export function TranscribePage() {
   const setPendingLoadedDoc = useTranscribeInputStore((s) => s.setPendingLoadedDoc);
 
   const [anchorEngine, setAnchorEngine] = useState<"1" | "2">("1");
-  const [language, setLanguage] = useState("zh-CN");
+  const language = useTranscribeInputStore((s) => s.lastLanguage);
+  const setLanguage = useTranscribeInputStore((s) => s.setLastLanguage);
 
   // 補完（辞書・背景情報・修正幅）
   const [correctionTooltipOpen, setCorrectionTooltipOpen] = useState(false);
@@ -184,25 +187,12 @@ export function TranscribePage() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const navigate = useNavigate();
-  const [result1, setResult1] = useState("");
-  const [result2, setResult2] = useState("");
+  const result1 = useTranscribeInputStore((s) => s.lastResult1);
+  const result2 = useTranscribeInputStore((s) => s.lastResult2);
+  const setResult1 = useTranscribeInputStore((s) => s.setLastResult1);
+  const setResult2 = useTranscribeInputStore((s) => s.setLastResult2);
   const [segments, setSegments] = useState<TranscriptDocument["segments"]>([]);
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
-  const setLastLanguage = useTranscribeInputStore((s) => s.setLastLanguage);
-  const setLastResult1 = useTranscribeInputStore((s) => s.setLastResult1);
-  const setLastResult2 = useTranscribeInputStore((s) => s.setLastResult2);
-
-  useEffect(() => {
-    setLastLanguage(normalizeLocalLanguageCode(language));
-  }, [language, setLastLanguage]);
-
-  useEffect(() => {
-    setLastResult1(result1);
-  }, [result1, setLastResult1]);
-
-  useEffect(() => {
-    setLastResult2(result2);
-  }, [result2, setLastResult2]);
 
   useEffect(() => {
     if (!pendingLoadedDoc) return;
@@ -464,6 +454,8 @@ export function TranscribePage() {
 
   return (
     <div className="transcribe-single-col">
+      <WorkDirCard disabled={running} />
+      <InputFileCard disabled={running} />
       <section className="section-card">
           <h3 className="section-header">
             <span className="section-title">音声認識設定</span>
@@ -723,14 +715,14 @@ export function TranscribePage() {
           </div>
         </section>
 
-        <div className="transcribe-action-row">
+        <div className="transcribe-action-row" style={{ justifyContent: "flex-end" }}>
           <button
             type="button"
-            className="btn btn-primary transcribe-cta-btn"
+            className="btn btn-primary"
             disabled={running}
             onClick={() => void handleStart()}
           >
-            <PlayCircle size={20} aria-hidden="true" />
+            <PlayCircle size={16} aria-hidden="true" />
             <span>{running ? "文字起こし中..." : "文字起こしを開始"}</span>
           </button>
           {running && (

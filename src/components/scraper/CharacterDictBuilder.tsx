@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { ClipboardPaste, GitMerge, Download, Globe, Loader2, FolderOpen, Search, FileText, Copy, Save } from "lucide-react";
+import { ClipboardPaste, GitMerge, Download, Globe, Loader2, Search, FileText, Copy, Save } from "lucide-react";
 import { searchTmdb, scrapeTmdbCredits, buildCharacterDict, scrapeUrl, saveDramaInfo, loadDramaInfo, parseMdlHtmlPaste, openUrl, summarizeSynopsis, mergeCastEntries, correctJaKanji, enrichDictKanji } from "../../lib/tauri";
 import { buildPromptText } from "../../lib/prompt";
 import DramaSearchPanel from "./DramaSearchPanel";
@@ -7,7 +7,7 @@ import type { PastedEntry, CharacterDict, DramaInfo, TmdbSearchResult, SynopsisS
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { persistCharacters, appendToGlossary, properNounsToGlossaryEntries } from "../../lib/dictionarySync";
-import { InputFileCard, OutputSettingsCard } from "../../features/transcribe";
+import { WorkDirCard } from "../common/WorkDirCard";
 
 function normalizeDoubanUrl(url: string): string | null {
   const m = url.match(/douban\.com\/subject\/(\d+)/);
@@ -43,7 +43,7 @@ export default function CharacterDictBuilder() {
   const [dict, setDict] = useState<CharacterDict | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { baseDir: workDir, setProject } = useProjectStore();
+  const { baseDir: workDir } = useProjectStore();
   const [synopsisSummary, setSynopsisSummary] = useState<SynopsisSummary | null>(null);
   const [summarizing, setSummarizing] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
@@ -78,20 +78,6 @@ export default function CharacterDictBuilder() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workDir]);
-
-  const handleSelectWorkDir = async () => {
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({ directory: true, multiple: false, title: "作業ディレクトリを選択" });
-      if (selected && typeof selected === "string") {
-        const name = selected.split(/[/\\]/).pop() || selected;
-        setProject(name, selected);
-        await restoreFromWorkDir(selected);
-      }
-    } catch (e) {
-      console.error("ディレクトリ選択エラー:", e);
-    }
-  };
 
   // Restore from project store when component mounts (survives tab switches)
   useEffect(() => {
@@ -632,36 +618,8 @@ export default function CharacterDictBuilder() {
 
   return (
     <div>
-      {/* Working directory selector */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ fontSize: 13, fontWeight: 600, whiteSpace: "nowrap" }}>作業ディレクトリ</span>
-          <input
-            className="form-input"
-            value={workDir ?? ""}
-            onChange={(e) => {
-              const val = e.target.value;
-              const name = val.split(/[/\\]/).pop() || val;
-              setProject(name, val);
-            }}
-            onBlur={() => { if (workDir) restoreFromWorkDir(workDir); }}
-            placeholder="C:\Users\...\project"
-            style={{ flex: 1, fontSize: 12 }}
-          />
-          <button
-            className="btn btn-secondary"
-            onClick={handleSelectWorkDir}
-            style={{ fontSize: 12, whiteSpace: "nowrap" }}
-          >
-            <FolderOpen size={14} />
-            参照
-          </button>
-        </div>
-      </div>
-
-      {/* Audio / video input file selector & output settings (moved from Transcribe page) */}
-      <InputFileCard />
-      <OutputSettingsCard />
+      {/* Working directory selector (shared with Transcribe page) */}
+      <WorkDirCard onWorkDirSelected={restoreFromWorkDir} />
 
       {/* Drama search panel & scraper tabs (temporarily hidden) */}
       {SHOW_DRAMA_SCRAPER_SECTIONS && (

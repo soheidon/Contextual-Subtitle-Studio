@@ -37,7 +37,7 @@ describe("TopBar", () => {
 
     expect(screen.getByText("Contextual Subtitle Studio")).toBeInTheDocument();
     expect(container.querySelector("img.titlebar-app-icon")).toHaveAttribute("src", "/app-icon.png");
-    expect(screen.getByRole("button", { name: "ドラマ情報統合" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("button", { name: "自動字幕作成" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("button", { name: "文字起こし" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "正本編集" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "字幕作成" })).toBeInTheDocument();

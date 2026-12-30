@@ -115,7 +115,7 @@ const INITIAL_STATE = {
   includeMode: true,
   outputFormats: ["txt"] as OutputFormat[],
   pendingLoadedDoc: null as SharedTranscriptDocument | null,
-  lastLanguage: "zh",
+  lastLanguage: "zh-CN",
   lastResult1: "",
   lastResult2: "",
 };

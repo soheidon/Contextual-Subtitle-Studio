@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Copy, ArrowLeft, Subtitles } from "lucide-react";
-import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
+import { Copy, ArrowLeft, Subtitles, FolderOpen } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../stores/useTranscribeInputStore";
 import { CanonicalEditorView, type CompareSegmentRow } from "./CanonicalEditorView";
 import type { TranscriptDocument as CanonicalTranscriptDocument } from "./transcript";
 
@@ -19,9 +21,16 @@ export function CanonicalEditorPage() {
   const lastLanguage = useTranscribeInputStore((s) => s.lastLanguage);
   const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
   const lastResult2 = useTranscribeInputStore((s) => s.lastResult2);
+  const setAudioPath = useTranscribeInputStore((s) => s.setAudioPath);
+  const setDurationSecs = useTranscribeInputStore((s) => s.setDurationSecs);
+  const setMode = useTranscribeInputStore((s) => s.setMode);
+  const setEngine1 = useTranscribeInputStore((s) => s.setEngine1);
+  const setEngine2 = useTranscribeInputStore((s) => s.setEngine2);
+  const setLastLanguage = useTranscribeInputStore((s) => s.setLastLanguage);
   const setLastResult1 = useTranscribeInputStore((s) => s.setLastResult1);
+  const setLastResult2 = useTranscribeInputStore((s) => s.setLastResult2);
 
-  const [copyNotice, setCopyNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const hasContent = Boolean(lastResult1 || lastResult2);
 
@@ -32,7 +41,7 @@ export function CanonicalEditorPage() {
       mediaFileName: audioPath.split(/[/\\]/).pop() || "transcript",
       createdAt: "",
       updatedAt: "",
-      language: lastLanguage || "zh",
+      language: lastLanguage || "zh-CN",
       sourceEngine: engine1,
       sourceRunId: null,
       segments: hasContent
@@ -69,20 +78,54 @@ export function CanonicalEditorPage() {
     return out;
   }, [hasContent, lastResult1, lastResult2, mode]);
 
+  const handleLoadJson = async () => {
+    setNotice(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "文字起こし JSON", extensions: ["json"] }],
+      });
+      if (typeof selected !== "string" || !selected) return;
+      const raw = await invoke<string>("read_context_text_file", { path: selected });
+      const doc = JSON.parse(raw) as Partial<SharedTranscriptDocument>;
+      if (doc.sourceAudioPath) {
+        setAudioPath(doc.sourceAudioPath);
+        setDurationSecs(null);
+      }
+      if (doc.engine) setEngine1(doc.engine);
+      if (doc.language) setLastLanguage(doc.language);
+      setLastResult1(typeof doc.text === "string" ? doc.text : "");
+      if (doc.secondaryEngine || doc.secondaryText) {
+        setMode("dual");
+        if (doc.secondaryEngine) setEngine2(doc.secondaryEngine);
+        setLastResult2(typeof doc.secondaryText === "string" ? doc.secondaryText : "");
+      } else {
+        setMode("single");
+        setLastResult2("");
+      }
+      setNotice({ type: "ok", text: `JSON を読み込みました: ${selected.split(/[/\\]/).pop()}` });
+    } catch (e) {
+      setNotice({ type: "err", text: `JSON の読み込みに失敗しました: ${String(e)}` });
+    }
+  };
+
   const handleCopyCanonical = async () => {
     if (!lastResult1) return;
     try {
       await navigator.clipboard.writeText(lastResult1);
-      setCopyNotice("正本テキストをコピーしました。");
+      setNotice({ type: "ok", text: "正本テキストをコピーしました。" });
     } catch {
-      setCopyNotice("クリップボードへのコピーに失敗しました。");
+      setNotice({ type: "err", text: "クリップボードへのコピーに失敗しました。" });
     }
   };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <section className="section-card">
-        <div className="section-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div
+          className="section-header"
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
+        >
           <div>
             <h2 className="section-title" style={{ marginBottom: 4 }}>
               正本編集（2エンジン比較）
@@ -90,13 +133,17 @@ export function CanonicalEditorPage() {
             <p style={{ fontSize: 12, color: "var(--on-surface-variant)", margin: 0 }}>
               {audioPath
                 ? `対象: ${audioPath.split(/[/\\]/).pop()} / 方式: ${mode === "dual" ? "2エンジン比較" : "1エンジン"}`
-                : "文字起こしを実行すると、2系統の結果を横並びで差分比較・編集できます。"}
+                : "文字起こしを実行するか JSON を読み込むと、横並びで差分比較・編集できます。"}
             </p>
           </div>
           <div className="transcribe-result-toolbar">
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigate("/transcribe")}>
               <ArrowLeft size={14} aria-hidden="true" />
               文字起こしへ戻る
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleLoadJson()}>
+              <FolderOpen size={14} aria-hidden="true" />
+              JSON 読込
             </button>
             {hasContent && (
               <>
@@ -112,8 +159,16 @@ export function CanonicalEditorPage() {
             )}
           </div>
         </div>
-        {copyNotice && (
-          <p style={{ fontSize: 12, color: "var(--success, #15803d)", marginTop: 8 }}>{copyNotice}</p>
+        {notice && (
+          <p
+            style={{
+              fontSize: 12,
+              marginTop: 8,
+              color: notice.type === "ok" ? "var(--success, #15803d)" : "var(--error, #dc2626)",
+            }}
+          >
+            {notice.text}
+          </p>
         )}
       </section>
 
