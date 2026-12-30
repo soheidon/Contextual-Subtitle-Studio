@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Languages } from "lucide-react";
 import { useDictionaryStore, type Character, type GlossaryEntry } from "../../stores/useDictionaryStore";
 import { useProjectStore } from "../../stores/useProjectStore";
@@ -485,12 +485,18 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
     }
   };
 
+  const autoTranslateStartedRef = useRef(false);
+
   useEffect(() => {
-    if (!autoTranslatePending || busy || !lastResult1.trim()) return;
+    if (!autoTranslatePending || busy || autoTranslateStartedRef.current) return;
+    if (!lastResult1.trim() && alignedSegments.length === 0) return;
     if (translationBackend === "ollama" && !selectedPreset) return;
+    autoTranslateStartedRef.current = true;
     setAutoTranslatePending(false);
-    void handleTranslateJa();
-  }, [autoTranslatePending, busy, lastResult1, selectedPreset, setAutoTranslatePending, translationBackend]);
+    void handleTranslateJa().finally(() => {
+      autoTranslateStartedRef.current = false;
+    });
+  }, [alignedSegments.length, autoTranslatePending, busy, lastResult1, selectedPreset, setAutoTranslatePending, translationBackend]);
 
   return (
     <section

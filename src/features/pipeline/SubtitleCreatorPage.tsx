@@ -200,42 +200,62 @@ export function SubtitleCreatorPage() {
   const [srcMaxChars, setSrcMaxChars] = useState(24);
   const [srcMaxLines, setSrcMaxLines] = useState(3);
   const [maxCps, setMaxCps] = useState(4.0);
+  const [endLingerSecs, setEndLingerSecs] = useState(0.7);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const cues = useMemo<PreviewCue[]>(() => {
     const safeJpMaxChars = Math.max(8, jpMaxChars);
     const safeJpMaxLines = Math.max(1, jpMaxLines);
     const safeSrcMaxChars = Math.max(8, srcMaxChars);
+    const safeLinger = Math.max(0, Math.min(2.0, endLingerSecs));
+    const applyDisplayLinger = (raw: PreviewCue[]): PreviewCue[] => {
+      if (safeLinger <= 0 || raw.length === 0) return raw;
+      return raw.map((cue, idx) => {
+        const next = raw[idx + 1];
+        const extended = cue.endSecs + safeLinger;
+        // Preserve genuine overlapping speech; only cap linger extension at next cue's start.
+        const isAlreadyOverlapping = next ? cue.endSecs > next.startSecs : false;
+        const displayEnd =
+          next && !isAlreadyOverlapping
+            ? Math.max(cue.endSecs, Math.min(extended, next.startSecs))
+            : extended;
+        return { ...cue, endSecs: displayEnd };
+      });
+    };
     if (translatedCues.length > 0) {
       const hasMatchingAligned = alignedSegments.length === translatedCues.length;
-      return translatedCues.map((c, idx) => {
-        const a = hasMatchingAligned ? alignedSegments[idx] : undefined;
-        return {
-          index: idx + 1,
-          startSecs: (a ? a.startMs : c.startMs) / 1000,
-          endSecs: (a ? a.endMs : c.endMs) / 1000,
-          speakerId: a ? a.speakerId : c.speakerId,
-          text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
-          sourceText: c.sourceText,
-        };
-      });
+      return applyDisplayLinger(
+        translatedCues.map((c, idx) => {
+          const a = hasMatchingAligned ? alignedSegments[idx] : undefined;
+          return {
+            index: idx + 1,
+            startSecs: (a ? a.startMs : c.startMs) / 1000,
+            endSecs: (a ? a.endMs : c.endMs) / 1000,
+            speakerId: a ? a.speakerId : c.speakerId,
+            text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
+            sourceText: c.sourceText,
+          };
+        }),
+      );
     }
     if (alignedSegments.length > 0) {
-      return alignedSegments.map((s, idx) => ({
-        index: idx + 1,
-        startSecs: s.startMs / 1000,
-        endSecs: s.endMs / 1000,
-        speakerId: s.speakerId,
-        text: "",
-        sourceText: s.text,
-      }));
+      return applyDisplayLinger(
+        alignedSegments.map((s, idx) => ({
+          index: idx + 1,
+          startSecs: s.startMs / 1000,
+          endSecs: s.endMs / 1000,
+          speakerId: s.speakerId,
+          text: "",
+          sourceText: s.text,
+        })),
+      );
     }
     return splitIntoCues(lastResult1, safeSrcMaxChars, durationSecs ?? 0).map((c) => ({
       ...c,
       sourceText: c.text,
       text: "",
     }));
-  }, [alignedSegments, durationSecs, jpMaxChars, jpMaxLines, lastResult1, srcMaxChars, translatedCues]);
+  }, [alignedSegments, durationSecs, endLingerSecs, jpMaxChars, jpMaxLines, lastResult1, srcMaxChars, translatedCues]);
 
   const cueScenes = useMemo(() => groupCuesIntoScenes(cues), [cues]);
   const overCpsCount = useMemo(
@@ -456,6 +476,24 @@ export function SubtitleCreatorPage() {
               style={{ width: "100%", height: 36, boxSizing: "border-box" }}
             />
           </label>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 10, fontSize: 12, color: "var(--on-surface-variant)" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            発話終了後の延長（秒）
+            <input
+              type="number"
+              className="form-input"
+              aria-label="発話終了後の表示延長秒"
+              min={0}
+              max={2}
+              step={0.1}
+              value={endLingerSecs}
+              onChange={(e) => setEndLingerSecs(Math.max(0, Math.min(2, Number(e.target.value) || 0)))}
+              style={{ width: 76, height: 32, boxSizing: "border-box" }}
+            />
+          </label>
+          <span>※ 実発話時刻は保持し、次の発話と重ならない範囲でのみ表示終了時刻を延長します</span>
         </div>
 
         {notice && (

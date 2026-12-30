@@ -179,6 +179,9 @@ export function pipelineAlignAndDiarize(args: {
   audioPath: string;
   text: string;
   language: string;
+  workDir?: string;
+  segments?: Array<{ startSecs: number; endSecs: number; text: string; chunkId?: string }>;
+  resume?: boolean;
 }): Promise<AlignedPipelineResult> {
   return invoke<AlignedPipelineResult>("pipeline_align_and_diarize", args);
 }

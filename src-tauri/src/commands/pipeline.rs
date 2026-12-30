@@ -666,6 +666,16 @@ mod tests {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignInputSegment {
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AlignTokenDto {
@@ -821,7 +831,7 @@ fn align_sentences_with_tokens_and_speakers(
 
     let mut tok_idx = 0usize;
     let mut last_end = 0u64;
-    sentences
+    let mut utterances: Vec<AlignedUtterance> = sentences
         .into_iter()
         .enumerate()
         .map(|(i, sent)| {
@@ -860,7 +870,16 @@ fn align_sentences_with_tokens_and_speakers(
                 timestamp_source,
             }
         })
-        .collect()
+        .collect();
+
+    // Prevent non-overlapping consecutive utterances from lingering past the next start.
+    for i in 0..utterances.len().saturating_sub(1) {
+        let next_start = utterances[i + 1].start_ms;
+        if next_start > utterances[i].start_ms + 200 && utterances[i].end_ms > next_start {
+            utterances[i].end_ms = next_start;
+        }
+    }
+    utterances
 }
 
 pub fn strip_thinking_markers(raw: &str) -> String {
@@ -886,12 +905,81 @@ pub fn strip_thinking_markers(raw: &str) -> String {
     s.trim().to_string()
 }
 
+fn fnv1a_hex8(input: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (h & 0xffff_ffff) as u32)
+}
+
+fn find_reusable_wav(work_dir: &std::path::Path, audio_path: &str) -> Option<std::path::PathBuf> {
+    let stem = std::path::Path::new(audio_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if stem.is_empty() {
+        return None;
+    }
+    let direct = work_dir.join("_work").join(stem).join("audio_16k.wav");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(work_dir.join("_work")).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == stem || name.starts_with(stem) {
+            let cand = p.join("audio_16k.wav");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn is_unc_windows_path(raw: &str) -> bool {
+    let t = raw.trim();
+    t.starts_with("\\\\") || t.starts_with("//")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AlignmentCacheMeta {
+    audio_path: String,
+    audio_size: u64,
+    audio_mtime_secs: u64,
+    language: String,
+    diarization_backend: String,
+    transcript_hash: String,
+}
+
+fn file_signature(path: &str) -> (u64, u64) {
+    let Ok(m) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (m.len(), mtime)
+}
+
 #[tauri::command]
 pub async fn pipeline_align_and_diarize(
     app: tauri::AppHandle,
     audio_path: String,
     text: String,
     language: String,
+    work_dir: Option<String>,
+    segments: Option<Vec<AlignInputSegment>>,
+    resume: Option<bool>,
 ) -> Result<AlignedPipelineResult, String> {
     let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(
         Some(&app),
@@ -917,11 +1005,45 @@ pub async fn pipeline_align_and_diarize(
         .path
         .ok_or_else(|| "docker が見つかりません。".to_string())?;
 
-    let tmp_dir = tempfile::tempdir().map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
-    let wav_path = tmp_dir.path().join("input_16k.wav");
-    let rttm_path = tmp_dir.path().join("speakers.rttm");
-    let transcript_path = tmp_dir.path().join("transcript.json");
-    let align_path = tmp_dir.path().join("alignment.json");
+    let persistent_dir = work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_unc_windows_path(s))
+        .map(|base| {
+            let base_p = std::path::PathBuf::from(base);
+            let stem = std::path::Path::new(&audio_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("job");
+            let safe_stem: String = stem
+                .chars()
+                .map(|c| if c.is_ascii_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+                .collect();
+            let key = format!("{}_{}", safe_stem, fnv1a_hex8(&audio_path));
+            base_p.join("_work").join(key).join("alignment")
+        });
+
+    let tmp_guard: Option<tempfile::TempDir>;
+    let work_root: std::path::PathBuf = if let Some(ref pdir) = persistent_dir {
+        std::fs::create_dir_all(pdir)
+            .map_err(|e| format!("作業ディレクトリ作成失敗: {e}"))?;
+        tmp_guard = None;
+        pdir.clone()
+    } else {
+        let td = tempfile::tempdir().map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
+        let p = td.path().to_path_buf();
+        tmp_guard = Some(td);
+        p
+    };
+
+    let wav_path = work_root.join("input_16k.wav");
+    let rttm_path = work_root.join("speakers.rttm");
+    let meta_path = work_root.join("meta.json");
+    let transcript_path = work_root.join("transcript.json");
+    let chunk_dir = work_root.join("chunks");
+    let align_path = work_root.join("alignment.json");
+    let _ = std::fs::create_dir_all(&chunk_dir);
 
     let lang_short = match language.trim().to_ascii_lowercase().as_str() {
         "yue" | "yue-hant-hk" => "yue",
@@ -930,71 +1052,136 @@ pub async fn pipeline_align_and_diarize(
         _ => "zh",
     };
 
-    std::fs::write(
-        &transcript_path,
-        serde_json::json!({ "text": trimmed_text }).to_string(),
-    )
-    .map_err(|e| format!("一時トランスクリプト書込失敗: {e}"))?;
+    let transcript_payload = if let Some(ref segs) = segments {
+        if !segs.is_empty() {
+            serde_json::json!({ "text": trimmed_text, "segments": segs })
+        } else {
+            serde_json::json!({ "text": trimmed_text })
+        }
+    } else {
+        serde_json::json!({ "text": trimmed_text })
+    };
+    let transcript_json = transcript_payload.to_string();
+    std::fs::write(&transcript_path, &transcript_json)
+        .map_err(|e| format!("一時トランスクリプト書込失敗: {e}"))?;
 
-    // 1. FFmpeg -> 16kHz mono PCM WAV
-    let audio_clone = audio_path.clone();
-    let wav_clone = wav_path.clone();
-    let ffmpeg_out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&ffmpeg)
-            .args([
-                "-y",
-                "-i",
-                &audio_clone,
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                &wav_clone.to_string_lossy(),
-            ])
-            .output()
-    })
-    .await
-    .map_err(|e| format!("ffmpeg タスクエラー: {e}"))?
-    .map_err(|e| format!("ffmpeg 起動失敗: {e}"))?;
-    if !ffmpeg_out.status.success() {
-        return Err(format!(
-            "ffmpeg 変換失敗: {}",
-            String::from_utf8_lossy(&ffmpeg_out.stderr).trim()
-        ));
-    }
+    let (audio_size, audio_mtime_secs) = file_signature(&audio_path);
+    let diarization_backend_key = "nemotron-3-diarization:v3-offline".to_string();
+    let transcript_hash = fnv1a_hex8(&transcript_json);
+    let cur_meta = AlignmentCacheMeta {
+        audio_path: audio_path.clone(),
+        audio_size,
+        audio_mtime_secs,
+        language: lang_short.to_string(),
+        diarization_backend: diarization_backend_key.clone(),
+        transcript_hash: transcript_hash.clone(),
+    };
+    let prev_meta: Option<AlignmentCacheMeta> = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let audio_matches = prev_meta
+        .as_ref()
+        .map(|m| {
+            m.audio_path == cur_meta.audio_path
+                && m.audio_size == cur_meta.audio_size
+                && m.audio_mtime_secs == cur_meta.audio_mtime_secs
+        })
+        .unwrap_or(false);
+    let rttm_matches = audio_matches
+        && prev_meta
+            .as_ref()
+            .map(|m| m.diarization_backend == cur_meta.diarization_backend)
+            .unwrap_or(false);
+    let chunks_match = audio_matches
+        && prev_meta
+            .as_ref()
+            .map(|m| m.language == cur_meta.language && m.transcript_hash == cur_meta.transcript_hash)
+            .unwrap_or(false);
 
-    // 2. Nemotron-3-Diarization (v3-offline) -> RTTM
-    let wav_for_nemo = wav_path.clone();
-    let rttm_for_nemo = rttm_path.clone();
-    let nemo_out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&nemo)
-            .args([
-                "diarize",
-                &wav_for_nemo.to_string_lossy(),
-                "--model",
-                "nemotron-3-diarization",
-                "--device",
-                "cuda:0",
-                "--preset",
-                "v3-offline",
-                "--format",
-                "rttm",
-                "--output",
-                &rttm_for_nemo.to_string_lossy(),
-            ])
-            .output()
-    })
-    .await
-    .map_err(|e| format!("nemo-speech タスクエラー: {e}"))?
-    .map_err(|e| format!("nemo-speech 起動失敗: {e}"))?;
-    if !nemo_out.status.success() {
-        return Err(format!(
-            "話者分離失敗: {}",
-            String::from_utf8_lossy(&nemo_out.stderr).trim()
-        ));
+    // 1. Reuse input_16k.wav only when audio signature matches (or matching workDir wav exists)
+    let reused_wav = if audio_matches && wav_path.is_file() && std::fs::metadata(&wav_path).map(|m| m.len() > 0).unwrap_or(false) {
+        Some(wav_path.clone())
+    } else if audio_matches {
+        work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_unc_windows_path(s))
+            .and_then(|base| find_reusable_wav(std::path::Path::new(base), &audio_path))
+    } else {
+        None
+    };
+    let effective_wav_path = if let Some(existing) = reused_wav {
+        if existing != wav_path && !wav_path.exists() {
+            let _ = std::fs::copy(&existing, &wav_path);
+        }
+        if wav_path.is_file() { wav_path.clone() } else { existing }
+    } else {
+        let audio_clone = audio_path.clone();
+        let wav_clone = wav_path.clone();
+        let ffmpeg_out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-i",
+                    &audio_clone,
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    &wav_clone.to_string_lossy(),
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("ffmpeg タスクエラー: {e}"))?
+        .map_err(|e| format!("ffmpeg 起動失敗: {e}"))?;
+        if !ffmpeg_out.status.success() {
+            return Err(format!(
+                "ffmpeg 変換失敗: {}",
+                String::from_utf8_lossy(&ffmpeg_out.stderr).trim()
+            ));
+        }
+        wav_path.clone()
+    };
+
+    // 2. Reuse speakers.rttm only when audio & diarization backend match and file is non-empty
+    let has_saved_rttm = rttm_matches
+        && std::fs::metadata(&rttm_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+    if !has_saved_rttm {
+        let wav_for_nemo = effective_wav_path.clone();
+        let rttm_for_nemo = rttm_path.clone();
+        let nemo_out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(&nemo)
+                .args([
+                    "diarize",
+                    &wav_for_nemo.to_string_lossy(),
+                    "--model",
+                    "nemotron-3-diarization",
+                    "--device",
+                    "cuda:0",
+                    "--preset",
+                    "v3-offline",
+                    "--format",
+                    "rttm",
+                    "--output",
+                    &rttm_for_nemo.to_string_lossy(),
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| format!("nemo-speech タスクエラー: {e}"))?
+        .map_err(|e| format!("nemo-speech 起動失敗: {e}"))?;
+        if !nemo_out.status.success() {
+            return Err(format!(
+                "話者分離失敗: {}",
+                String::from_utf8_lossy(&nemo_out.stderr).trim()
+            ));
+        }
     }
 
     let rttm_text = std::fs::read_to_string(&rttm_path).unwrap_or_default();
@@ -1005,35 +1192,51 @@ pub async fn pipeline_align_and_diarize(
         &ChunkingParams::default(),
     );
 
-    // 3. Qwen3-ForcedAligner-0.6B (with 0ms token interpolation)
-    let work_mount = format!("{}:/work", tmp_dir.path().display());
+    // 3. Chunked Qwen3-ForcedAligner-0.6B with verified cache reuse and --resume
+    let work_mount = format!("{}:/work", work_root.display());
     let align_lang = lang_short.to_string();
+    let do_resume = resume.unwrap_or(true) && chunks_match;
+    if !do_resume {
+        let _ = std::fs::remove_dir_all(&chunk_dir);
+        let _ = std::fs::create_dir_all(&chunk_dir);
+    }
     let docker_out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(&docker)
-            .args([
-                "run",
-                "--rm",
-                "--gpus",
-                "all",
-                "-v",
-                "css-hf-cache:/root/.cache/huggingface",
-                "-v",
-                &work_mount,
-                "css-asr-forced-aligner:cu126",
-                "--input",
-                "/work/input_16k.wav",
-                "--transcript",
-                "/work/transcript.json",
-                "--output",
-                "/work/alignment.json",
-                "--language",
-                &align_lang,
-            ])
-            .output()
+        let mut cmd = std::process::Command::new(&docker);
+        cmd.args([
+            "run",
+            "--rm",
+            "--gpus",
+            "all",
+            "-v",
+            "css-hf-cache:/root/.cache/huggingface",
+            "-v",
+            &work_mount,
+            "css-asr-forced-aligner:cu126",
+            "--input",
+            "/work/input_16k.wav",
+            "--transcript",
+            "/work/transcript.json",
+            "--output",
+            "/work/alignment.json",
+            "--language",
+            &align_lang,
+            "--chunk-dir",
+            "/work/chunks",
+        ]);
+        if do_resume {
+            cmd.arg("--resume");
+        }
+        cmd.output()
     })
     .await
     .map_err(|e| format!("ForcedAligner タスクエラー: {e}"))?
     .map_err(|e| format!("ForcedAligner 起動失敗: {e}"))?;
+    if docker_out.status.success() {
+        if let Ok(meta_json) = serde_json::to_string_pretty(&cur_meta) {
+            let _ = std::fs::write(&meta_path, meta_json);
+        }
+    }
+    drop(tmp_guard);
     if !docker_out.status.success() {
         return Err(format!(
             "ForcedAligner 実行失敗: {}",

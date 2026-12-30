@@ -196,10 +196,11 @@ def main() -> None:
                     except Exception:
                         pass
 
-                if not text or end_sec <= start_sec:
+                if not text or not any(ch.isalnum() for ch in text) or end_sec <= start_sec:
                     write_json_atomic(c_path, {
                         "chunkId": cid,
                         "status": "ok",
+                        "timestampSource": "forced_alignment",
                         "interpolatedCount": 0,
                         "tokens": [],
                     })

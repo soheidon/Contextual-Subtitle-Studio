@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Copy, ArrowLeft, Subtitles, FolderOpen, Save, Clock } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { useProjectStore } from "../../stores/useProjectStore";
 import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../stores/useTranscribeInputStore";
 import { pipelineAlignAndDiarize, pipelineApiChat, pipelineCliChat, pipelineOllamaChat } from "./client";
 import { computeCharacterDiff } from "./diff";
@@ -327,10 +328,27 @@ export function CanonicalEditorPage() {
     setAligning(true);
     setNotice(null);
     try {
+      const workDir = useProjectStore.getState().baseDir;
+      const hasRealTimestamps =
+        alignedSegments.length > 0 &&
+        alignedSegments.every((s) => s.timestampSource !== "estimated" && s.timestampSource !== "unresolved");
+      const chunkSegments = hasRealTimestamps
+        ? canonicalDoc.segments
+            .filter((s) => s.text.trim().length > 0 && s.end > s.start)
+            .map((s, idx) => ({
+              chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+              startSecs: s.start,
+              endSecs: s.end,
+              text: s.text,
+            }))
+        : [];
       const res = await pipelineAlignAndDiarize({
         audioPath,
         text: canonicalDoc.segments.map((s) => s.text).join(""),
         language: lastLanguage || "zh-CN",
+        workDir: workDir || undefined,
+        segments: chunkSegments.length > 0 ? chunkSegments : undefined,
+        resume: true,
       });
       setAlignedSegments(res.segments);
       setEditedMap({});
@@ -540,11 +558,11 @@ export function CanonicalEditorPage() {
     const targetScenes = scenes.filter((scene) =>
       scene.some((seg) => compareRows[seg.id]?.needsReview),
     );
-    await runSceneBatchCorrection(targetScenes, "要確認場面の一括補正");
+    await runSceneBatchCorrection(targetScenes, "要確認場面の一括補正", true);
   };
 
   const handleCorrectAllRows = async () => {
-    await runSceneBatchCorrection(scenes, "全場面のLLM補正");
+    await runSceneBatchCorrection(scenes, "全場面のLLM補正", true);
   };
 
   const reviewCount = canonicalDoc.segments.filter((s) => compareRows[s.id]?.needsReview).length;
@@ -565,10 +583,13 @@ export function CanonicalEditorPage() {
           setAligning(true);
           setNotice({ type: "ok", text: "話者分離＋実測時刻合わせ（Forced Aligner）を実行中..." });
           try {
+            const workDir = useProjectStore.getState().baseDir;
             const res = await pipelineAlignAndDiarize({
               audioPath,
               text: canonicalDoc.segments.map((s) => s.text).join(""),
               language: lastLanguage || "zh-CN",
+              workDir: workDir || undefined,
+              resume: true,
             });
             setAlignedSegments(res.segments);
             const freshSegs: TranscriptSegment[] = res.segments.map((a, idx) => ({
