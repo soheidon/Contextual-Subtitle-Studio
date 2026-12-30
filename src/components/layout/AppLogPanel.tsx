@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { Trash2, ClipboardCopy, Check } from "lucide-react";
+import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
 import { useAppLogStore, type LogLevel } from "../../stores/useAppLogStore";
 
 const LEVEL_COLORS: Record<LogLevel, { bg: string; text: string; label: string }> = {
@@ -12,7 +13,7 @@ const LEVEL_COLORS: Record<LogLevel, { bg: string; text: string; label: string }
 };
 
 const MIN_HEIGHT = 100;
-const MAX_HEIGHT = window.innerHeight - 200;
+const MAX_HEIGHT = Math.max(200, window.innerHeight - 200);
 const DEFAULT_HEIGHT = 200;
 
 export default function AppLogPanel() {
@@ -26,9 +27,51 @@ export default function AppLogPanel() {
   const isDragging = useRef(false);
   const startY = useRef(0);
   const startHeight = useRef(DEFAULT_HEIGHT);
+  const savedBaseSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const windowBusyRef = useRef(false);
 
   const logs = useAppLogStore((s) => s.logs);
   const clearLogs = useAppLogStore((s) => s.clearLogs);
+
+  const togglePanel = useCallback(async () => {
+    if (windowBusyRef.current) return;
+    windowBusyRef.current = true;
+    try {
+      if (isCollapsed) {
+        setIsCollapsed(false);
+        try {
+          const win = getCurrentWindow();
+          if (!(await win.isMaximized())) {
+            const [size, scale] = await Promise.all([win.innerSize(), win.scaleFactor()]);
+            savedBaseSizeRef.current = { width: size.width, height: size.height };
+            const deltaPhysical = Math.round(panelHeight * scale);
+            await win.setSize(new PhysicalSize(size.width, size.height + deltaPhysical));
+          } else {
+            savedBaseSizeRef.current = null;
+          }
+        } catch (err) {
+          console.warn("AppLogPanel window resize skipped:", err);
+          savedBaseSizeRef.current = null;
+        }
+      } else {
+        const base = savedBaseSizeRef.current;
+        savedBaseSizeRef.current = null;
+        setIsCollapsed(true);
+        if (base) {
+          try {
+            const win = getCurrentWindow();
+            if (!(await win.isMaximized())) {
+              await win.setSize(new PhysicalSize(base.width, base.height));
+            }
+          } catch (err) {
+            console.warn("AppLogPanel window restore skipped:", err);
+          }
+        }
+      }
+    } finally {
+      windowBusyRef.current = false;
+    }
+  }, [isCollapsed, panelHeight]);
 
   const copyLogs = useCallback(async () => {
     const text = logs
@@ -77,13 +120,16 @@ export default function AppLogPanel() {
     }
   }, [logs, isCollapsed]);
 
-  const handleResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    isDragging.current = true;
-    startY.current = e.clientY;
-    startHeight.current = panelHeight;
-    setIsResizing(true);
-  }, [panelHeight]);
+  const handleResizeStart = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      isDragging.current = true;
+      startY.current = e.clientY;
+      startHeight.current = panelHeight;
+      setIsResizing(true);
+    },
+    [panelHeight],
+  );
 
   useEffect(() => {
     if (!isResizing) return;
@@ -114,17 +160,19 @@ export default function AppLogPanel() {
       className={`app-log-panel${isCollapsed ? " collapsed" : ""}${isResizing ? " resizing" : ""}`}
       style={{ height: isCollapsed ? "auto" : panelHeight }}
     >
-      <div
-        ref={resizeRef}
-        className="app-log-panel-resize-handle"
-        onMouseDown={handleResizeStart}
-      />
+      {!isCollapsed && (
+        <div
+          ref={resizeRef}
+          className="app-log-panel-resize-handle"
+          onMouseDown={handleResizeStart}
+        />
+      )}
 
       <div className="app-log-panel-toolbar">
         <button
           type="button"
           className="app-log-panel-title"
-          onClick={() => setIsCollapsed(!isCollapsed)}
+          onClick={() => void togglePanel()}
           aria-expanded={!isCollapsed}
           aria-label={isCollapsed ? "ログを展開" : "ログを折りたたむ"}
           title={isCollapsed ? "クリックしてログを展開" : "クリックしてログを折りたたむ"}
@@ -137,6 +185,7 @@ export default function AppLogPanel() {
             cursor: "pointer",
             color: "inherit",
             font: "inherit",
+            outline: "none",
           }}
         >
           ログ{logs.length > 0 ? ` (${logs.length}件)` : ""}

@@ -57,16 +57,6 @@ function makeProviders(): McpProviderDto[] {
       reasoning_effort: "max",
     },
     {
-      provider_id: "kimi-code",
-      label: "Kimi Code",
-      api_key_env: "KIMI_CODE_API_KEY",
-      api_key_configured: false,
-      enabled: false,
-      model: "kimi-for-coding",
-      thinking_mode: "thinking",
-      reasoning_effort: "",
-    },
-    {
       provider_id: "anthropic",
       label: "Anthropic",
       api_key_env: "ANTHROPIC_API_KEY",
@@ -131,7 +121,6 @@ describe("McpApiSettingsPanel", () => {
       "GLM",
       "MiniMax",
       "Kimi",
-      "Kimi Code",
       "Anthropic",
       "OpenRouter",
     ];
@@ -141,7 +130,7 @@ describe("McpApiSettingsPanel", () => {
 
     // Collapsed list shows configured/unconfigured status badges without expanding
     expect(screen.getAllByText("設定済み")).toHaveLength(1);
-    expect(screen.getAllByText("未設定")).toHaveLength(7);
+    expect(screen.getAllByText("未設定")).toHaveLength(6);
 
     fireEvent.click(screen.getByLabelText("DeepSeek の詳細を開く"));
     expect(screen.getByLabelText("モデル")).toBeInTheDocument();

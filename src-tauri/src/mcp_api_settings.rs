@@ -16,7 +16,6 @@ pub const MCP_PROVIDERS: &[(&str, &str, &str)] = &[
     ("zai", "GLM", "ZAI_API_KEY"),
     ("minimax", "MiniMax", "MINIMAX_API_KEY"),
     ("kimi", "Kimi", "MOONSHOT_API_KEY"),
-    ("kimi-code", "Kimi Code", "KIMI_CODE_API_KEY"),
     ("anthropic", "Anthropic", "ANTHROPIC_API_KEY"),
     ("openrouter", "OpenRouter", "OPENROUTER_API_KEY"),
 ];
@@ -784,7 +783,6 @@ mod tests {
                 "zai",
                 "minimax",
                 "kimi",
-                "kimi-code",
                 "anthropic",
                 "openrouter",
             ]
@@ -835,7 +833,7 @@ mod tests {
         std::fs::write(&path, "{ invalid json").unwrap();
         let catalog = load_catalog();
         let loaded = load_stored_from_path(&path, &catalog);
-        assert_eq!(loaded.providers.len(), 8);
+        assert_eq!(loaded.providers.len(), 7);
         assert!(loaded.providers.iter().all(|p| !p.model.is_empty()));
     }
 
