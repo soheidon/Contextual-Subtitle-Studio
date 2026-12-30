@@ -2926,3 +2926,23 @@ code {
   background: var(--surface-container-low);
   color: var(--on-surface);
 }
+
+/* Character-level correction diff highlights (CanonicalEditorView / 補正履歴) */
+.diff-del {
+  background: rgba(186, 26, 26, 0.14);
+  color: #ba1a1a;
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.diff-ins {
+  background: rgba(21, 128, 61, 0.14);
+  color: #15803d;
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+  border-radius: 2px;
+  padding: 0 1px;
+}

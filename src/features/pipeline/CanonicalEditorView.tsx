@@ -21,6 +21,7 @@ export interface CanonicalEditorViewProps {
   document: TranscriptDocument;
   engine1Label: string;
   engine2Label: string;
+  scenes?: TranscriptSegment[][];
   compareRows?: Record<string, CompareSegmentRow>;
   correctionHistory?: Record<string, CanonicalCorrectionHistory>;
   correctingSegmentId?: string | null;
@@ -46,63 +47,67 @@ export function CanonicalEditorView({
   document,
   engine1Label,
   engine2Label,
+  scenes,
   compareRows = {},
   correctionHistory = {},
   correctingSegmentId = null,
   onCorrectSegment,
   onSegmentChange,
 }: CanonicalEditorViewProps) {
-  const rows = useMemo(
-    () =>
-      document.segments.map((seg: TranscriptSegment) => {
-        const cmp = compareRows[seg.id];
-        const e1 = cmp?.engine1Text ?? seg.originalText;
-        const e2 = cmp?.engine2Text ?? "";
-        const editDiff = renderSideBySideDiff(seg.originalText, seg.text);
-        const status = deriveSegmentStatus(seg);
-        return { seg, cmp, e1, e2, editDiff, status };
-      }),
-    [document.segments, compareRows],
-  );
+  const rowMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        seg: TranscriptSegment;
+        cmp: CompareSegmentRow | undefined;
+        e1: string;
+        e2: string;
+        editDiff: ReturnType<typeof renderSideBySideDiff>;
+        status: ReturnType<typeof deriveSegmentStatus>;
+      }
+    >();
+    for (const seg of document.segments) {
+      const cmp = compareRows[seg.id];
+      const e1 = cmp?.engine1Text ?? seg.originalText;
+      const e2 = cmp?.engine2Text ?? "";
+      const editDiff = renderSideBySideDiff(seg.originalText, seg.text);
+      const status = deriveSegmentStatus(seg);
+      map.set(seg.id, { seg, cmp, e1, e2, editDiff, status });
+    }
+    return map;
+  }, [document.segments, compareRows]);
 
-  return (
-    <div className="css-canonical-editor" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {/* Column header row matching ASR-Composer */}
-      <div
+  const groupedScenes = useMemo(() => {
+    if (scenes && scenes.length > 0) return scenes;
+    return document.segments.length > 0 ? [document.segments] : [];
+  }, [document.segments, scenes]);
+
+  const renderCard = (segItem: TranscriptSegment) => {
+    const row = rowMap.get(segItem.id);
+    if (!row) return null;
+    const { seg, cmp, e1, e2, editDiff, status } = row;
+    const isEdited = status === "edited";
+    const needsReview = Boolean(cmp?.needsReview) && !isEdited;
+    const engineDiff =
+      needsReview && e2
+        ? renderSideBySideDiff(
+            e1.replace(/[\s，。！？；：、,.!?;:"'「」『』（）()—\-…·]+/g, ""),
+            e2.replace(/[\s，。！？；：、,.!?;:"'「」『』（）()—\-…·]+/g, ""),
+          )
+        : null;
+    return (
+      <article
+        key={seg.id}
         style={{
-          display: "grid",
-          gridTemplateColumns: "1fr 1fr 1.15fr",
-          gap: 12,
-          padding: "8px 14px",
-          fontSize: 12,
-          fontWeight: 700,
-          color: "var(--on-surface)",
-          background: "var(--surface)",
-          borderRadius: 8,
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          padding: "12px 14px",
+          borderRadius: 10,
           border: "1px solid var(--outline-variant)",
+          background: "var(--surface)",
         }}
       >
-        <span>{engine1Label}</span>
-        <span>{engine2Label}</span>
-        <span style={{ color: "var(--primary)" }}>統合（正本文）</span>
-      </div>
-
-      {rows.map(({ seg, cmp, e1, e2, editDiff, status }) => {
-        const isEdited = status === "edited";
-        const needsReview = Boolean(cmp?.needsReview) && !isEdited;
-        return (
-          <article
-            key={seg.id}
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-              padding: "12px 14px",
-              borderRadius: 10,
-              border: `1px solid ${needsReview ? "var(--outline-variant)" : "var(--outline-variant)"}`,
-              background: "var(--surface)",
-            }}
-          >
             {/* Card meta header: timestamp, id, speaker, status */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -279,6 +284,53 @@ export function CanonicalEditorView({
               </div>
             </div>
 
+            {/* Inline ASR1 vs ASR2 diff preview (shown on unedited 要確認 rows) */}
+            {engineDiff && engineDiff.hasChanges && (
+              <div
+                style={{
+                  width: "min(56%, 720px)",
+                  marginLeft: "auto",
+                  boxSizing: "border-box",
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  border: "1px dashed var(--outline-variant)",
+                  background: "var(--accent-surface)",
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 10,
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                <div
+                  style={{
+                    padding: "5px 9px",
+                    borderRadius: 6,
+                    borderLeft: "3px solid #ba1a1a",
+                    background: "var(--surface)",
+                  }}
+                >
+                  <div style={{ fontSize: 10, fontWeight: 600, color: "#ba1a1a", marginBottom: 2 }}>
+                    {engine1Label} 差分
+                  </div>
+                  <div dangerouslySetInnerHTML={{ __html: engineDiff.originalHtml }} />
+                </div>
+                <div
+                  style={{
+                    padding: "5px 9px",
+                    borderRadius: 6,
+                    borderLeft: "3px solid #15803d",
+                    background: "var(--surface)",
+                  }}
+                >
+                  <div style={{ fontSize: 10, fontWeight: 600, color: "#15803d", marginBottom: 2 }}>
+                    {engine2Label} 差分
+                  </div>
+                  <div dangerouslySetInnerHTML={{ __html: engineDiff.correctedHtml }} />
+                </div>
+              </div>
+            )}
+
             {/* Edit history diff panel (shown when edited or correction reason exists) */}
             {(isEdited || Boolean(correctionHistory[seg.id])) && (() => {
               const hist = correctionHistory[seg.id];
@@ -286,6 +338,9 @@ export function CanonicalEditorView({
               return (
                 <div
                   style={{
+                    width: "min(56%, 720px)",
+                    marginLeft: "auto",
+                    boxSizing: "border-box",
                     marginTop: 2,
                     padding: "10px 12px",
                     borderRadius: 8,
@@ -383,6 +438,79 @@ export function CanonicalEditorView({
               );
             })()}
           </article>
+        );
+  };
+
+  return (
+    <div className="css-canonical-editor" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* Column header row matching ASR-Composer */}
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "1fr 1fr 1.15fr",
+          gap: 12,
+          padding: "8px 14px",
+          fontSize: 12,
+          fontWeight: 700,
+          color: "var(--on-surface)",
+          background: "var(--surface)",
+          borderRadius: 8,
+          border: "1px solid var(--outline-variant)",
+        }}
+      >
+        <span>{engine1Label}</span>
+        <span>{engine2Label}</span>
+        <span style={{ color: "var(--primary)" }}>統合（正本文）</span>
+      </div>
+
+      {groupedScenes.map((sceneSegs, sceneIdx) => {
+        const isAlt = sceneIdx % 2 === 1;
+        const first = sceneSegs[0];
+        const last = sceneSegs[sceneSegs.length - 1];
+        return (
+          <section
+            key={`scene-${sceneIdx}-${first?.id ?? "empty"}`}
+            aria-label={`場面 ${sceneIdx + 1}`}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              padding: "12px",
+              borderRadius: 12,
+              border: `1.5px solid rgba(var(--accent-shadow-rgb), ${isAlt ? 0.34 : 0.2})`,
+              background: `rgba(var(--accent-shadow-rgb), ${isAlt ? 0.06 : 0.025})`,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: "2px 9px",
+                  borderRadius: 999,
+                  background: isAlt ? "var(--primary)" : "var(--accent-soft)",
+                  color: isAlt ? "var(--on-primary)" : "var(--primary)",
+                }}
+              >
+                場面 {sceneIdx + 1}
+              </span>
+              {first && last && (
+                <span
+                  style={{
+                    fontFamily: "var(--font-mono, monospace)",
+                    fontSize: 11,
+                    color: "var(--on-surface-variant)",
+                  }}
+                >
+                  {formatTimeMs(first.start)} - {formatTimeMs(last.end)}
+                </span>
+              )}
+              <span style={{ fontSize: 11, color: "var(--on-surface-variant)" }}>
+                {sceneSegs.length}件
+              </span>
+            </div>
+            {sceneSegs.map((s) => renderCard(s))}
+          </section>
         );
       })}
     </div>

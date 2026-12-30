@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../stores/useTranscribeInputStore";
 import { pipelineAlignAndDiarize, pipelineOllamaChat } from "./client";
+import { computeCharacterDiff } from "./diff";
 import { CanonicalEditorView, type CompareSegmentRow } from "./CanonicalEditorView";
 import type { TranscriptDocument as CanonicalTranscriptDocument, TranscriptSegment } from "./transcript";
 
@@ -36,6 +37,69 @@ function parseCorrectionJsonResponse(raw: string, fallbackText: string): { corre
   }
 }
 
+export function groupSegmentsIntoScenes(
+  segments: TranscriptSegment[],
+  gapThresholdSecs = 2.0,
+  maxItems = 12,
+  maxChars = 600,
+): TranscriptSegment[][] {
+  if (segments.length === 0) return [];
+  const scenes: TranscriptSegment[][] = [];
+  let current: TranscriptSegment[] = [];
+  let currentChars = 0;
+
+  for (const seg of segments) {
+    const prev = current[current.length - 1];
+    const gap = prev ? seg.start - prev.end : 0;
+    const segLen = seg.text.length;
+    const shouldSplit =
+      prev &&
+      (gap >= gapThresholdSecs ||
+        current.length >= maxItems ||
+        currentChars + segLen > maxChars);
+
+    if (shouldSplit) {
+      scenes.push(current);
+      current = [seg];
+      currentChars = segLen;
+    } else {
+      current.push(seg);
+      currentChars += segLen;
+    }
+  }
+  if (current.length > 0) {
+    scenes.push(current);
+  }
+  return scenes;
+}
+
+function parseSceneCorrectionResponse(
+  raw: string,
+): Record<string, { correctedText: string; reason: string }> {
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const out: Record<string, { correctedText: string; reason: string }> = {};
+  try {
+    const parsed = JSON.parse(cleaned) as {
+      items?: Array<{ id?: unknown; corrected_text?: unknown; reason?: unknown }>;
+    };
+    const items = Array.isArray(parsed.items) ? parsed.items : [];
+    for (const item of items) {
+      if (typeof item.id !== "string" || !item.id.trim()) continue;
+      if (typeof item.corrected_text !== "string" || !item.corrected_text.trim()) continue;
+      out[item.id.trim()] = {
+        correctedText: item.corrected_text.trim(),
+        reason:
+          typeof item.reason === "string" && item.reason.trim()
+            ? item.reason.trim()
+            : "会話の流れを踏まえたLLM補正",
+      };
+    }
+  } catch {
+    // Return empty map so callers fall back safely without corrupting text.
+  }
+  return out;
+}
+
 function stripPunct(s: string): string {
   return s.replace(/[\s，。！？；：、,.!?;:"'「」『』（）()—\-…·]+/g, "");
 }
@@ -51,13 +115,58 @@ function splitUtterances(text: string): string[] {
 }
 
 /**
- * Align engine2 text (which may lack punctuation, e.g. FireRedASR2-AED) to engine1 utterance
- * rows using simple proportional character-offset matching so each row shows a side-by-side comparison.
+ * Align engine2 text (which may lack punctuation or drop a sentence, e.g. FireRedASR2-AED)
+ * to engine1 utterance rows using character LCS diff so rows stay synchronized.
+ * Falls back to proportional slicing for very large transcripts.
  */
 function sliceEngine2ForLines(lines1: string[], engine2Raw: string): string[] {
   const e2 = engine2Raw.trim();
   if (!e2 || lines1.length === 0) return lines1.map(() => "");
-  const weights = lines1.map((l) => Math.max(1, stripPunct(l).length));
+
+  const e1CleanedLines = lines1.map((l) => stripPunct(l));
+  const e1Full = e1CleanedLines.join("");
+  const e2Clean = stripPunct(e2);
+
+  if (e1Full.length * e2Clean.length <= 160_000 && e1Full.length > 0 && e2Clean.length > 0) {
+    // Map each line index to its start/end character range in e1Full.
+    const ranges: Array<{ start: number; end: number }> = [];
+    let pos = 0;
+    for (const c of e1CleanedLines) {
+      ranges.push({ start: pos, end: pos + c.length });
+      pos += c.length;
+    }
+
+    const ops = computeCharacterDiff(e1Full, e2Clean);
+    const chunks = lines1.map(() => "");
+    let e1Idx = 0;
+    let currentLine = 0;
+
+    for (const op of ops) {
+      if (op.type === "equal") {
+        for (const ch of Array.from(op.text)) {
+          while (currentLine < ranges.length - 1 && e1Idx >= ranges[currentLine].end) {
+            currentLine++;
+          }
+          chunks[currentLine] += ch;
+          e1Idx++;
+        }
+      } else if (op.type === "delete") {
+        e1Idx += Array.from(op.text).length;
+        while (currentLine < ranges.length - 1 && e1Idx >= ranges[currentLine].end) {
+          currentLine++;
+        }
+      } else {
+        while (currentLine < ranges.length - 1 && e1Idx >= ranges[currentLine].end) {
+          currentLine++;
+        }
+        chunks[currentLine] += op.text;
+      }
+    }
+    return chunks;
+  }
+
+  // Fallback for very long transcripts: proportional character slicing.
+  const weights = e1CleanedLines.map((c) => Math.max(1, c.length));
   const totalWeight = weights.reduce((a, b) => a + b, 0);
   let cursor = 0;
   return weights.map((w, idx) => {
@@ -129,7 +238,9 @@ export function CanonicalEditorPage() {
           ? effectiveDuration
           : Math.min(effectiveDuration, cursor + Math.max(0.8, share));
       cursor = end;
-      const editedText = Object.prototype.hasOwnProperty.call(editedMap, id) ? editedMap[id] : line;
+      const editedText = Object.prototype.hasOwnProperty.call(editedMap, id)
+        ? editedMap[id]
+        : (correctionHistory[id]?.afterText ?? line);
       return {
         id,
         start,
@@ -172,7 +283,7 @@ export function CanonicalEditorPage() {
     };
 
     return { canonicalDoc: doc, compareRows: cmp };
-  }, [alignedSegments, audioPath, durationSecs, editedMap, engine1, lastLanguage, lastResult1, lastResult2, mode]);
+  }, [alignedSegments, audioPath, correctionHistory, durationSecs, editedMap, engine1, lastLanguage, lastResult1, lastResult2, mode]);
 
   const handleAlignAndDiarize = async () => {
     if (!audioPath || !(lastResult1 || lastResult2)) return;
@@ -220,24 +331,48 @@ export function CanonicalEditorPage() {
     }
   };
 
+  const scenes = useMemo(
+    () => groupSegmentsIntoScenes(canonicalDoc.segments),
+    [canonicalDoc.segments],
+  );
+
+  const buildAsr2PunctNote = () =>
+    mode === "dual"
+      ? `重要: ASR2 (${engine2}) は仕様上、句読点（。，？！等）を出力しない場合があります。ASR2に句読点がないことだけを理由に ？・！・。 を削除しないでください。疑問・感嘆は会話全体の流れで判断してください。`
+      : "";
+
   const handleCorrectSegment = async (seg: TranscriptSegment, strength: "strong" | "gentle") => {
     setCorrectingSegmentId(seg.id);
     setNotice(null);
     const cmp = compareRows[seg.id];
+    const segIdx = canonicalDoc.segments.findIndex((s) => s.id === seg.id);
+    const prevLines = canonicalDoc.segments
+      .slice(Math.max(0, segIdx - 2), Math.max(0, segIdx))
+      .map((s) => `${s.id}${s.speaker ? ` [${s.speaker}]` : ""}: ${s.text}`);
+    const nextLines = canonicalDoc.segments
+      .slice(segIdx + 1, segIdx + 3)
+      .map((s) => `${s.id}${s.speaker ? ` [${s.speaker}]` : ""}: ${s.text}`);
+
     const strengthInstruction =
       strength === "strong"
-        ? "積極的に2つのASRを比較統合し、誤認識・同音異義語・重複・不自然な句読点を修正してください。"
+        ? "積極的に2つのASRを比較統合し、誤認識・同音異義語・重複・固有名詞・句読点を修正してください。"
         : "控えめに、明らかな誤認識・同音異義語のみ修正し、元の表現をできるだけ維持してください。";
     const systemPrompt = [
       "あなたはドラマ字幕の原語校正者です。",
       strengthInstruction,
+      buildAsr2PunctNote(),
       "原語のまま出力し、日本語へ翻訳しないでください。",
       '必ず次のJSON形式のみで返してください: {"corrected_text": "修正後の原語テキスト", "reason": "修正した理由を日本語1文で簡潔に（変更がない場合はその旨）"}',
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
     const userPrompt = [
-      `【ASR1 (${engine1})】${cmp?.engine1Text ?? seg.originalText}`,
-      mode === "dual" && cmp?.engine2Text ? `【ASR2 (${engine2})】${cmp.engine2Text}` : "",
-      `【現在の正本文】${seg.text}`,
+      prevLines.length > 0 ? `【直前の会話（参考）】\n${prevLines.join("\n")}` : "",
+      `【補正対象 ${seg.id}${seg.speaker ? ` (${seg.speaker})` : ""}】`,
+      `ASR1 (${engine1}): ${cmp?.engine1Text ?? seg.originalText}`,
+      mode === "dual" && cmp?.engine2Text ? `ASR2 (${engine2}): ${cmp.engine2Text}` : "",
+      `現在の正本文: ${seg.text}`,
+      nextLines.length > 0 ? `【直後の会話（参考）】\n${nextLines.join("\n")}` : "",
     ]
       .filter(Boolean)
       .join("\n");
@@ -267,6 +402,88 @@ export function CanonicalEditorPage() {
     }
   };
 
+  const [batchCorrecting, setBatchCorrecting] = useState(false);
+
+  const runSceneBatchCorrection = async (targetScenes: TranscriptSegment[][], label: string) => {
+    if (targetScenes.length === 0) return;
+    setBatchCorrecting(true);
+    setNotice(null);
+    let updatedTotal = 0;
+
+    const systemPrompt = [
+      "あなたはドラマ字幕の原語校正者です。",
+      "以下に同じ場面・会話の流れに属する連続したセリフをまとめて渡します。",
+      "会話・場面全体の流れ（話者交代・前後の問いかけ・固有名詞の一貫性）を踏まえて各セリフを校正してください。",
+      buildAsr2PunctNote(),
+      "発話ID（id）と件数を必ず維持し、原語のまま出力してください（日本語への翻訳は禁止）。",
+      '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "corrected_text": "修正後の原語テキスト", "reason": "修正した理由を日本語1文で簡潔に（変更がない場合はその旨）"}]}',
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    try {
+      for (let sIdx = 0; sIdx < targetScenes.length; sIdx++) {
+        const scene = targetScenes[sIdx];
+        setNotice({
+          type: "ok",
+          text: `${label}: 場面 ${sIdx + 1}/${targetScenes.length}（${scene.length}件）を補正中...`,
+        });
+        const scenePayload = scene.map((seg) => {
+          const cmp = compareRows[seg.id];
+          return {
+            id: seg.id,
+            speaker: seg.speaker ?? "unknown",
+            asr1: cmp?.engine1Text ?? seg.originalText,
+            ...(mode === "dual" && cmp?.engine2Text ? { asr2: cmp.engine2Text } : {}),
+            current: seg.text,
+          };
+        });
+        const raw = await pipelineOllamaChat({
+          model: correctionModel,
+          systemPrompt,
+          userPrompt: JSON.stringify({ scene_index: sIdx + 1, items: scenePayload }, null, 2),
+          formatJson: true,
+          numCtx: 4096,
+          temperature: 0.1,
+        });
+        const mapped = parseSceneCorrectionResponse(raw);
+        for (const seg of scene) {
+          const res = mapped[seg.id];
+          if (!res) continue;
+          setEditedMap((prev) => ({ ...prev, [seg.id]: res.correctedText }));
+          upsertCorrectionHistory(seg.id, {
+            beforeText: seg.originalText,
+            afterText: res.correctedText,
+            reason: res.reason,
+            model: correctionModel,
+          });
+          updatedTotal++;
+        }
+      }
+      setNotice({
+        type: "ok",
+        text: `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`,
+      });
+    } catch (e) {
+      setNotice({ type: "err", text: `${label} に失敗しました: ${String(e)}` });
+    } finally {
+      setBatchCorrecting(false);
+    }
+  };
+
+  const handleCorrectAllReviewRows = async () => {
+    const targetScenes = scenes.filter((scene) =>
+      scene.some((seg) => compareRows[seg.id]?.needsReview),
+    );
+    await runSceneBatchCorrection(targetScenes, "要確認場面の一括補正");
+  };
+
+  const handleCorrectAllRows = async () => {
+    await runSceneBatchCorrection(scenes, "全場面のLLM補正");
+  };
+
+  const reviewCount = canonicalDoc.segments.filter((s) => compareRows[s.id]?.needsReview).length;
+  const totalCount = canonicalDoc.segments.length;
   const handleLoadJson = async () => {
     setNotice(null);
     try {
@@ -409,7 +626,7 @@ export function CanonicalEditorPage() {
               <select
                 className="form-input"
                 value={correctionModel}
-                disabled={correctingSegmentId !== null}
+                disabled={correctingSegmentId !== null || batchCorrecting}
                 onChange={(e) => setCorrectionModel(e.target.value)}
                 style={{ width: "auto", minWidth: 240 }}
               >
@@ -420,8 +637,28 @@ export function CanonicalEditorPage() {
                 ))}
               </select>
             </label>
+            {reviewCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={correctingSegmentId !== null || batchCorrecting}
+                onClick={() => void handleCorrectAllReviewRows()}
+              >
+                {batchCorrecting ? "一括補正中..." : `要確認を一括補正 (${reviewCount}件)`}
+              </button>
+            )}
+            {totalCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={correctingSegmentId !== null || batchCorrecting}
+                onClick={() => void handleCorrectAllRows()}
+              >
+                {batchCorrecting ? "一括補正中..." : `全件をLLM補正 (${totalCount}件)`}
+              </button>
+            )}
             <span style={{ fontSize: 11, color: "var(--on-surface-variant)" }}>
-              各セリフ右上の「強め補正」「控えめ補正」で修正し、「補正履歴」に修正理由を表示します。
+              検出シーン: {scenes.length}区間（無音間隔・会話の流れ単位でLLM補正）
             </span>
           </div>
         )}
@@ -463,6 +700,7 @@ export function CanonicalEditorPage() {
           document={canonicalDoc}
           engine1Label={`エンジン1 (${engine1})`}
           engine2Label={mode === "dual" ? `エンジン2 (${engine2})` : "正本"}
+          scenes={scenes}
           compareRows={compareRows}
           correctionHistory={correctionHistory}
           correctingSegmentId={correctingSegmentId}
