@@ -108,21 +108,39 @@ export function SubtitleCreatorPage() {
   const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
   const lastLanguage = useTranscribeInputStore((s) => s.lastLanguage);
   const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
+  const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
+  const translatedCues = useTranscribeInputStore((s) => s.translatedCues);
 
   const [maxChars, setMaxChars] = useState(24);
   const [maxConcurrentLines, setMaxConcurrentLines] = useState(3);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
-  const cues = useMemo(
-    () => splitIntoCues(lastResult1, Math.max(8, maxChars), durationSecs ?? 0),
-    [lastResult1, maxChars, durationSecs],
-  );
+  const cues = useMemo<PreviewCue[]>(() => {
+    if (translatedCues.length > 0) {
+      return translatedCues.map((c, idx) => ({
+        index: idx + 1,
+        startSecs: c.startMs / 1000,
+        endSecs: c.endMs / 1000,
+        text: c.text,
+      }));
+    }
+    if (alignedSegments.length > 0) {
+      return alignedSegments.map((s, idx) => ({
+        index: idx + 1,
+        startSecs: s.startMs / 1000,
+        endSecs: s.endMs / 1000,
+        text: s.text,
+      }));
+    }
+    return splitIntoCues(lastResult1, Math.max(8, maxChars), durationSecs ?? 0);
+  }, [alignedSegments, durationSecs, lastResult1, maxChars, translatedCues]);
 
   const handleExport = async (fmt: "srt" | "ass") => {
     if (cues.length === 0) return;
     setNotice(null);
     const stem = (audioPath.split(/[/\\]/).pop() || "subtitles").replace(/\.[^.]+$/, "");
-    const defaultName = `${stem}.${fmt}`;
+    const suffix = translatedCues.length > 0 ? ".ja" : "";
+    const defaultName = `${stem}${suffix}.${fmt}`;
     const content = fmt === "srt" ? buildSrtFromCues(cues) : buildAssFromCues(cues);
     try {
       const target = await save({
@@ -198,7 +216,7 @@ export function SubtitleCreatorPage() {
             onClick={() => void handleExport("srt")}
           >
             <Download size={14} aria-hidden="true" />
-            SRT 保存
+            {translatedCues.length > 0 ? "日本語 SRT 保存" : "原語 SRT 保存"}
           </button>
           <button
             type="button"
@@ -207,7 +225,7 @@ export function SubtitleCreatorPage() {
             onClick={() => void handleExport("ass")}
           >
             <Download size={14} aria-hidden="true" />
-            ASS 保存
+            {translatedCues.length > 0 ? "日本語 ASS 保存" : "原語 ASS 保存"}
           </button>
         </div>
 
@@ -230,7 +248,11 @@ export function SubtitleCreatorPage() {
         <div className="section-header">
           <h3 className="section-title">字幕キュープレビュー</h3>
           <span style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
-            ※ 暫定均等配分プレビュー（Forced Aligner 実行結果を取り込むと文字単位時刻に置き換わります）
+            {translatedCues.length > 0
+              ? "日本語翻訳済みキュー（SRT / ASS 保存対象）"
+              : alignedSegments.length > 0
+                ? "実測タイムスタンプ（Nemotron-3-Diarization + Qwen3-ForcedAligner-0.6B）"
+                : "※ 暫定均等配分プレビュー（正本編集で「話者分離＋時刻合わせ」を実行すると実測時刻になります）"}
           </span>
         </div>
 

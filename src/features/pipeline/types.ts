@@ -223,3 +223,18 @@ export interface ComplementaryErrorReport {
   complementarityRealizedRate: number | null;
   overCorrectionRate: number | null;
 }
+
+export interface AlignedUtterance {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speakerId: string | null;
+  text: string;
+}
+
+export interface AlignedPipelineResult {
+  segments: AlignedUtterance[];
+  diarizationSegments: number;
+  alignerTokens: number;
+  interpolatedTokens: number;
+}

@@ -629,4 +629,445 @@ mod tests {
             Some("0.4.0")
         );
     }
+
+    #[test]
+    fn test_strip_thinking_markers() {
+        assert_eq!(
+            strip_thinking_markers("<|channel>thought\n<channel|>お兄ちゃん、食べる？"),
+            "お兄ちゃん、食べる？"
+        );
+        assert_eq!(
+            strip_thinking_markers("<think>internal reasoning</think>\nこんにちは"),
+            "こんにちは"
+        );
+        assert_eq!(strip_thinking_markers("そのまま"), "そのまま");
+    }
+
+    #[test]
+    fn test_align_sentences_maps_tokens_and_speakers() {
+        let tokens = vec![
+            AlignTokenDto { text: "你".into(), start_ms: 3960, end_ms: 4080 },
+            AlignTokenDto { text: "好".into(), start_ms: 4080, end_ms: 4200 },
+            AlignTokenDto { text: "再".into(), start_ms: 5000, end_ms: 5200 },
+            AlignTokenDto { text: "见".into(), start_ms: 5200, end_ms: 5500 },
+        ];
+        let activities = vec![
+            SpeakerActivity { speaker_id: Some("speaker_0".into()), start_ms: 3800, end_ms: 4500, probability: None },
+            SpeakerActivity { speaker_id: Some("speaker_1".into()), start_ms: 4900, end_ms: 5800, probability: None },
+        ];
+        let segs = align_sentences_with_tokens_and_speakers("你好！再见。", &tokens, &activities);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start_ms, 3960);
+        assert_eq!(segs[0].end_ms, 4200);
+        assert_eq!(segs[0].speaker_id.as_deref(), Some("speaker_0"));
+        assert_eq!(segs[1].start_ms, 5000);
+        assert_eq!(segs[1].end_ms, 5500);
+        assert_eq!(segs[1].speaker_id.as_deref(), Some("speaker_1"));
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlignTokenDto {
+    text: String,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlignOutputDto {
+    #[serde(default)]
+    interpolated_count: usize,
+    #[serde(default)]
+    tokens: Vec<AlignTokenDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignedUtterance {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speaker_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignedPipelineResult {
+    pub segments: Vec<AlignedUtterance>,
+    pub diarization_segments: usize,
+    pub aligner_tokens: usize,
+    pub interpolated_tokens: usize,
+}
+
+fn split_sentences_for_align(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    for ch in text.replace("\r\n", "\n").chars() {
+        if ch == '\n' {
+            let t = buf.trim().to_string();
+            if !t.is_empty() {
+                out.push(t);
+            }
+            buf.clear();
+            continue;
+        }
+        buf.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';') {
+            let t = buf.trim().to_string();
+            if !t.is_empty() {
+                out.push(t);
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_punct_or_space(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '，' | '。' | '！' | '？' | '；' | '：' | '、' | ',' | '.' | '!' | '?' | ';' | ':' | '"' | '\'' | '「' | '」' | '『' | '』' | '（' | '）' | '(' | ')' | '—' | '-' | '…' | '·'
+        )
+}
+
+fn dominant_speaker(start_ms: u64, end_ms: u64, activities: &[SpeakerActivity]) -> Option<String> {
+    let mut best: Option<(u64, &str)> = None;
+    for act in activities {
+        let Some(sid) = act.speaker_id.as_deref() else {
+            continue;
+        };
+        let ov_start = start_ms.max(act.start_ms);
+        let ov_end = end_ms.min(act.end_ms);
+        if ov_end > ov_start {
+            let dur = ov_end - ov_start;
+            if best.map(|(d, _)| dur > d).unwrap_or(true) {
+                best = Some((dur, sid));
+            }
+        }
+    }
+    best.map(|(_, s)| s.to_string())
+}
+
+fn align_sentences_with_tokens_and_speakers(
+    text: &str,
+    tokens: &[AlignTokenDto],
+    activities: &[SpeakerActivity],
+) -> Vec<AlignedUtterance> {
+    let sentences = split_sentences_for_align(text);
+    if sentences.is_empty() {
+        return vec![];
+    }
+
+    let mut tok_idx = 0usize;
+    let mut last_end = 0u64;
+    sentences
+        .into_iter()
+        .enumerate()
+        .map(|(i, sent)| {
+            let char_count = sent.chars().filter(|c| !is_punct_or_space(*c)).count().max(1);
+            let mut matched = 0usize;
+            let mut start_ms: Option<u64> = None;
+            let mut end_ms: Option<u64> = None;
+
+            while tok_idx < tokens.len() && matched < char_count {
+                let tok = &tokens[tok_idx];
+                let tok_chars = tok.text.chars().filter(|c| !is_punct_or_space(*c)).count().max(1);
+                if start_ms.is_none() {
+                    start_ms = Some(tok.start_ms);
+                }
+                end_ms = Some(tok.end_ms.max(tok.start_ms));
+                matched += tok_chars;
+                tok_idx += 1;
+            }
+
+            let s = start_ms.unwrap_or(last_end);
+            let e = end_ms.unwrap_or(s + 1500).max(s + 200);
+            last_end = e;
+            let speaker_id = dominant_speaker(s, e, activities);
+            AlignedUtterance {
+                id: format!("seg-{:06}", i + 1),
+                start_ms: s,
+                end_ms: e,
+                speaker_id,
+                text: sent,
+            }
+        })
+        .collect()
+}
+
+pub fn strip_thinking_markers(raw: &str) -> String {
+    let mut s = raw.to_string();
+    // Strip Gemma 4 / KoGemopus `<|channel>thought...<channel|>` blocks.
+    while let Some(start) = s.find("<|channel>thought") {
+        if let Some(end_rel) = s[start..].find("<channel|>") {
+            let end = start + end_rel + "<channel|>".len();
+            s.replace_range(start..end, "");
+        } else {
+            break;
+        }
+    }
+    // Strip standard `<think>...</think>` blocks.
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            s.replace_range(start..end, "");
+        } else {
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+#[tauri::command]
+pub async fn pipeline_align_and_diarize(
+    audio_path: String,
+    text: String,
+    language: String,
+) -> Result<AlignedPipelineResult, String> {
+    let trimmed_text = text.trim().to_string();
+    if trimmed_text.is_empty() {
+        return Err("アライメント対象のテキストが空です。".to_string());
+    }
+    let prereq = probe_phase1_prerequisites();
+    let ffmpeg = prereq
+        .ffmpeg
+        .path
+        .ok_or_else(|| "ffmpeg が見つかりません。設定画面の外部ツールから導入してください。".to_string())?;
+    let nemo = prereq
+        .nemo_speech
+        .path
+        .ok_or_else(|| "nemo-speech が見つかりません。設定画面の外部ツールから導入してください。".to_string())?;
+    let docker = prereq
+        .docker
+        .path
+        .ok_or_else(|| "docker が見つかりません。".to_string())?;
+
+    let tmp_dir = tempfile::tempdir().map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
+    let wav_path = tmp_dir.path().join("input_16k.wav");
+    let rttm_path = tmp_dir.path().join("speakers.rttm");
+    let transcript_path = tmp_dir.path().join("transcript.json");
+    let align_path = tmp_dir.path().join("alignment.json");
+
+    let lang_short = match language.trim().to_ascii_lowercase().as_str() {
+        "yue" | "yue-hant-hk" => "yue",
+        "ko" | "ko-kr" => "ko",
+        "ja" | "ja-jp" => "ja",
+        _ => "zh",
+    };
+
+    std::fs::write(
+        &transcript_path,
+        serde_json::json!({ "text": trimmed_text }).to_string(),
+    )
+    .map_err(|e| format!("一時トランスクリプト書込失敗: {e}"))?;
+
+    // 1. FFmpeg -> 16kHz mono PCM WAV
+    let audio_clone = audio_path.clone();
+    let wav_clone = wav_path.clone();
+    let ffmpeg_out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-i",
+                &audio_clone,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                &wav_clone.to_string_lossy(),
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("ffmpeg タスクエラー: {e}"))?
+    .map_err(|e| format!("ffmpeg 起動失敗: {e}"))?;
+    if !ffmpeg_out.status.success() {
+        return Err(format!(
+            "ffmpeg 変換失敗: {}",
+            String::from_utf8_lossy(&ffmpeg_out.stderr).trim()
+        ));
+    }
+
+    // 2. Nemotron-3-Diarization (v3-offline) -> RTTM
+    let wav_for_nemo = wav_path.clone();
+    let rttm_for_nemo = rttm_path.clone();
+    let nemo_out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&nemo)
+            .args([
+                "diarize",
+                &wav_for_nemo.to_string_lossy(),
+                "--model",
+                "nemotron-3-diarization",
+                "--device",
+                "cuda:0",
+                "--preset",
+                "v3-offline",
+                "--format",
+                "rttm",
+                "--output",
+                &rttm_for_nemo.to_string_lossy(),
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("nemo-speech タスクエラー: {e}"))?
+    .map_err(|e| format!("nemo-speech 起動失敗: {e}"))?;
+    if !nemo_out.status.success() {
+        return Err(format!(
+            "話者分離失敗: {}",
+            String::from_utf8_lossy(&nemo_out.stderr).trim()
+        ));
+    }
+
+    let rttm_text = std::fs::read_to_string(&rttm_path).unwrap_or_default();
+    let turns = parse_rttm(&rttm_text).unwrap_or_default();
+    let artifact = build_diarization_artifact(
+        DiarizationBackend::Nemotron3Diarization,
+        turns,
+        &ChunkingParams::default(),
+    );
+
+    // 3. Qwen3-ForcedAligner-0.6B (with 0ms token interpolation)
+    let work_mount = format!("{}:/work", tmp_dir.path().display());
+    let align_lang = lang_short.to_string();
+    let docker_out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&docker)
+            .args([
+                "run",
+                "--rm",
+                "--gpus",
+                "all",
+                "-v",
+                "css-hf-cache:/root/.cache/huggingface",
+                "-v",
+                &work_mount,
+                "css-asr-forced-aligner:cu126",
+                "--input",
+                "/work/input_16k.wav",
+                "--transcript",
+                "/work/transcript.json",
+                "--output",
+                "/work/alignment.json",
+                "--language",
+                &align_lang,
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("ForcedAligner タスクエラー: {e}"))?
+    .map_err(|e| format!("ForcedAligner 起動失敗: {e}"))?;
+    if !docker_out.status.success() {
+        return Err(format!(
+            "ForcedAligner 実行失敗: {}",
+            String::from_utf8_lossy(&docker_out.stderr).trim()
+        ));
+    }
+
+    let align_raw = std::fs::read_to_string(&align_path)
+        .map_err(|e| format!("alignment.json 読込失敗: {e}"))?;
+    let parsed: AlignOutputDto =
+        serde_json::from_str(&align_raw).map_err(|e| format!("alignment.json 解析失敗: {e}"))?;
+
+    let segments = align_sentences_with_tokens_and_speakers(
+        &trimmed_text,
+        &parsed.tokens,
+        &artifact.speaker_activities,
+    );
+
+    Ok(AlignedPipelineResult {
+        segments,
+        diarization_segments: artifact.speaker_activities.len(),
+        aligner_tokens: parsed.tokens.len(),
+        interpolated_tokens: parsed.interpolated_count,
+    })
+}
+
+#[tauri::command]
+pub async fn pipeline_ollama_chat(
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+    format_json: Option<bool>,
+    num_ctx: Option<u32>,
+    temperature: Option<f32>,
+) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| format!("HTTP クライアント初期化失敗: {e}"))?;
+
+    let mut body = serde_json::json!({
+        "model": model.trim(),
+        "stream": false,
+        "options": {
+            "num_ctx": num_ctx.unwrap_or(4096),
+            "temperature": temperature.unwrap_or(0.1),
+        },
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt },
+        ],
+    });
+    if format_json.unwrap_or(false) {
+        body["format"] = serde_json::Value::String("json".to_string());
+    }
+    // Check `/api/show` capabilities and disable thinking mode when supported
+    // (e.g. gemma4:26b) so subtitle lines are returned quickly without empty content.
+    if let Ok(show_resp) = client
+        .post("http://localhost:11434/api/show")
+        .json(&serde_json::json!({ "model": model.trim() }))
+        .send()
+        .await
+    {
+        if show_resp.status().is_success() {
+            if let Ok(show_json) = show_resp.json::<serde_json::Value>().await {
+                let has_thinking = show_json
+                    .get("capabilities")
+                    .and_then(|c| c.as_array())
+                    .map(|arr| arr.iter().any(|v| v.as_str() == Some("thinking")))
+                    .unwrap_or(false);
+                if has_thinking {
+                    body["think"] = serde_json::Value::Bool(false);
+                }
+            }
+        }
+    }
+
+    let resp = client
+        .post("http://localhost:11434/api/chat")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Ollama 接続エラー: {e}"))?;
+    let status = resp.status();
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| format!("Ollama 応答読込エラー: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Ollama 推論エラー ({status}): {raw}"));
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Ollama JSON 解析エラー: {e}"))?;
+    let content = json
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("");
+    let cleaned = strip_thinking_markers(content);
+    if cleaned.is_empty() {
+        return Err("Ollama から空の応答が返りました（思考トークン超過または出力中断の可能性があります）。".to_string());
+    }
+    Ok(cleaned)
 }

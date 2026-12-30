@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AlignedPipelineResult,
   AlignmentResult,
   AsrChunk,
   AudioSegment,
@@ -150,4 +151,23 @@ export function pipelineEvaluateComplementarity(args: {
   corrected: string[];
 }): Promise<ComplementaryErrorReport> {
   return invoke<ComplementaryErrorReport>("pipeline_evaluate_complementarity", args);
+}
+
+export function pipelineAlignAndDiarize(args: {
+  audioPath: string;
+  text: string;
+  language: string;
+}): Promise<AlignedPipelineResult> {
+  return invoke<AlignedPipelineResult>("pipeline_align_and_diarize", args);
+}
+
+export function pipelineOllamaChat(args: {
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  formatJson?: boolean;
+  numCtx?: number;
+  temperature?: number;
+}): Promise<string> {
+  return invoke<string>("pipeline_ollama_chat", args);
 }

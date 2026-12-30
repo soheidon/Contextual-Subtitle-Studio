@@ -1,5 +1,4 @@
 import { useState, useRef, useEffect, useCallback } from "react";
-import { Trash2, ClipboardCopy, Check } from "lucide-react";
 import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
 import { useAppLogStore, type LogLevel } from "../../stores/useAppLogStore";
 
@@ -198,11 +197,6 @@ export default function AppLogPanel() {
             style={{ fontSize: 11, padding: "1px 8px" }}
             title="ログをクリップボードにコピー"
           >
-            {copyState === "copied" ? (
-              <Check size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
-            ) : (
-              <ClipboardCopy size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
-            )}
             {copyState === "copied" ? "コピー済み" : copyState === "error" ? "コピー失敗" : "コピー"}
           </button>
           <button
@@ -210,7 +204,6 @@ export default function AppLogPanel() {
             onClick={clearLogs}
             style={{ fontSize: 11, padding: "1px 8px" }}
           >
-            <Trash2 size={12} style={{ marginRight: 3, verticalAlign: -2 }} />
             クリア
           </button>
         </div>

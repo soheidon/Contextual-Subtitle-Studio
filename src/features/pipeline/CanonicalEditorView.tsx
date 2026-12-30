@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Clock, RotateCcw } from "lucide-react";
+import { Clock, History, RotateCcw } from "lucide-react";
 import { renderSideBySideDiff } from "./diff";
 import { deriveSegmentStatus, type TranscriptDocument, type TranscriptSegment } from "./transcript";
 
@@ -10,11 +10,21 @@ export interface CompareSegmentRow {
   needsReview?: boolean;
 }
 
+export interface CanonicalCorrectionHistory {
+  beforeText: string;
+  afterText: string;
+  reason: string;
+  model?: string;
+}
+
 export interface CanonicalEditorViewProps {
   document: TranscriptDocument;
   engine1Label: string;
   engine2Label: string;
   compareRows?: Record<string, CompareSegmentRow>;
+  correctionHistory?: Record<string, CanonicalCorrectionHistory>;
+  correctingSegmentId?: string | null;
+  onCorrectSegment?: (segment: TranscriptSegment, mode: "strong" | "gentle") => void;
   onSegmentChange?: (segmentId: string, nextText: string, nextSpeaker: string | null) => void;
 }
 
@@ -37,6 +47,9 @@ export function CanonicalEditorView({
   engine1Label,
   engine2Label,
   compareRows = {},
+  correctionHistory = {},
+  correctingSegmentId = null,
+  onCorrectSegment,
   onSegmentChange,
 }: CanonicalEditorViewProps) {
   const rows = useMemo(
@@ -134,7 +147,27 @@ export function CanonicalEditorView({
                 )}
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {onCorrectSegment && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={correctingSegmentId !== null}
+                      onClick={() => onCorrectSegment(seg, "strong")}
+                    >
+                      {correctingSegmentId === seg.id ? "補正中..." : "強め補正"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={correctingSegmentId !== null}
+                      onClick={() => onCorrectSegment(seg, "gentle")}
+                    >
+                      控えめ補正
+                    </button>
+                  </>
+                )}
                 <span
                   style={{
                     fontSize: 11,
@@ -246,69 +279,109 @@ export function CanonicalEditorView({
               </div>
             </div>
 
-            {/* Edit history diff panel (shown only when edited) */}
-            {isEdited && (
-              <div
-                style={{
-                  marginTop: 2,
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  border: "1px dashed var(--outline-variant)",
-                  background: "var(--accent-surface)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <span style={{ fontSize: 11, fontWeight: 600, color: "var(--on-surface-variant)" }}>
-                    補正履歴
-                  </span>
-                  {onSegmentChange && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => onSegmentChange(seg.id, seg.originalText, seg.speaker)}
+            {/* Edit history diff panel (shown when edited or correction reason exists) */}
+            {(isEdited || Boolean(correctionHistory[seg.id])) && (() => {
+              const hist = correctionHistory[seg.id];
+              const reasonText = hist?.reason?.trim() || "手動編集";
+              return (
+                <div
+                  style={{
+                    marginTop: 2,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: "1px dashed var(--outline-variant)",
+                    background: "var(--accent-surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <History size={13} aria-hidden="true" style={{ color: "var(--on-surface-variant)" }} />
+                      <span style={{ fontSize: 11, fontWeight: 600, color: "var(--on-surface-variant)" }}>
+                        補正履歴
+                      </span>
+                      {hist?.model && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontFamily: "var(--font-mono, monospace)",
+                            padding: "1px 6px",
+                            borderRadius: 4,
+                            background: "var(--surface)",
+                            border: "1px solid var(--outline-variant)",
+                            color: "var(--on-surface-variant)",
+                          }}
+                        >
+                          {hist.model}
+                        </span>
+                      )}
+                    </div>
+                    {onSegmentChange && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => onSegmentChange(seg.id, seg.originalText, seg.speaker)}
+                      >
+                        <RotateCcw size={12} aria-hidden="true" />
+                        原文に戻す
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      background: "var(--surface)",
+                      border: "1px solid var(--outline-variant)",
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                      color: "var(--on-surface)",
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, color: "var(--primary)", marginRight: 6 }}>
+                      修正理由:
+                    </span>
+                    <span>{reasonText}</span>
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <div
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        borderLeft: "3px solid #ba1a1a",
+                        background: "var(--surface)",
+                        fontSize: 12,
+                        lineHeight: 1.5,
+                      }}
                     >
-                      <RotateCcw size={12} aria-hidden="true" />
-                      原文に戻す
-                    </button>
-                  )}
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                  <div
-                    style={{
-                      padding: "6px 10px",
-                      borderRadius: 6,
-                      borderLeft: "3px solid #ba1a1a",
-                      background: "var(--surface)",
-                      fontSize: 12,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    <div style={{ fontSize: 11, fontWeight: 600, color: "#ba1a1a", marginBottom: 2 }}>
-                      補正前（原文）
+                      <div style={{ fontSize: 11, fontWeight: 600, color: "#ba1a1a", marginBottom: 2 }}>
+                        補正前（原文）
+                      </div>
+                      <div dangerouslySetInnerHTML={{ __html: editDiff.originalHtml }} />
                     </div>
-                    <div dangerouslySetInnerHTML={{ __html: editDiff.originalHtml }} />
-                  </div>
-                  <div
-                    style={{
-                      padding: "6px 10px",
-                      borderRadius: 6,
-                      borderLeft: "3px solid #15803d",
-                      background: "var(--surface)",
-                      fontSize: 12,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    <div style={{ fontSize: 11, fontWeight: 600, color: "#15803d", marginBottom: 2 }}>
-                      現在（補正後）
+                    <div
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        borderLeft: "3px solid #15803d",
+                        background: "var(--surface)",
+                        fontSize: 12,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <div style={{ fontSize: 11, fontWeight: 600, color: "#15803d", marginBottom: 2 }}>
+                        現在（補正後）
+                      </div>
+                      <div dangerouslySetInnerHTML={{ __html: editDiff.correctedHtml }} />
                     </div>
-                    <div dangerouslySetInnerHTML={{ __html: editDiff.correctedHtml }} />
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </article>
         );
       })}

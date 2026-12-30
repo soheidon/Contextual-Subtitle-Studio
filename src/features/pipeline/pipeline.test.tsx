@@ -147,6 +147,61 @@ describe("pipeline frontend slice", () => {
     expect(screen.getByText("要確認")).toBeInTheDocument();
   });
 
+  it("renders correction history reason and buttons in CanonicalEditorView", () => {
+    const doc: TranscriptDocument = {
+      schemaVersion: 1,
+      mediaPath: "C:/media/ep01.mp4",
+      mediaFileName: "ep01.mp4",
+      createdAt: "2026-12-30T00:00:00Z",
+      updatedAt: "2026-12-30T00:00:00Z",
+      language: "zh-CN",
+      sourceEngine: "qwen3-asr",
+      sourceRunId: "run-1",
+      segments: [
+        {
+          id: "seg-000003",
+          start: 13.88,
+          end: 16.86,
+          speaker: null,
+          originalSpeaker: null,
+          text: "抑うつ気分や強い自責の念",
+          originalText: "欲打つ気分や強い磁石の念",
+          sourceEngine: "qwen3-asr",
+          sourceSegmentId: "3",
+          sourceRunId: "run-1",
+          status: "edited",
+        },
+      ],
+    };
+
+    render(
+      <CanonicalEditorView
+        document={doc}
+        engine1Label="qwen3-asr"
+        engine2Label="firered-asr2-aed"
+        correctionHistory={{
+          "seg-000003": {
+            beforeText: "欲打つ気分や強い磁石の念",
+            afterText: "抑うつ気分や強い自責の念",
+            reason: "ASR2の表記に合わせて同音異義語（欲打つ→抑うつ、磁石→自責）を修正",
+            model: "gemma4:26b",
+          },
+        }}
+        onCorrectSegment={() => {}}
+        onSegmentChange={() => {}}
+      />,
+    );
+
+    expect(screen.getByText("補正履歴")).toBeInTheDocument();
+    expect(screen.getByText("修正理由:")).toBeInTheDocument();
+    expect(
+      screen.getByText("ASR2の表記に合わせて同音異義語（欲打つ→抑うつ、磁石→自責）を修正"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("強め補正")).toBeInTheDocument();
+    expect(screen.getByText("控えめ補正")).toBeInTheDocument();
+    expect(screen.getByText("原文に戻す")).toBeInTheDocument();
+  });
+
   it("invokes Phase 2 correction prompt and translation preset IPC commands", async () => {
     mockedInvoke.mockResolvedValueOnce({ systemPrompt: "sys", userPrompt: "usr" });
     await pipelineBuildCorrectionPrompt({

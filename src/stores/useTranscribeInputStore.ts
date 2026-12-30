@@ -1,8 +1,16 @@
 import { create } from "zustand";
+import type { AlignedUtterance } from "../features/pipeline/types";
 
 export type TranscribeMode = "single" | "dual";
 export type CorrectionMode = "minimal" | "conservative" | "standard" | "moderate" | "aggressive";
 export type OutputFormat = "txt" | "json" | "md" | "srt" | "csv" | "vtt";
+
+export interface CorrectionHistoryEntry {
+  beforeText: string;
+  afterText: string;
+  reason: string;
+  model?: string;
+}
 
 export interface SharedTranscriptDocument {
   version: number;
@@ -82,6 +90,9 @@ interface TranscribeInputState {
   lastLanguage: string;
   lastResult1: string;
   lastResult2: string;
+  alignedSegments: AlignedUtterance[];
+  translatedCues: Array<{ id: string; startMs: number; endMs: number; speakerId: string | null; text: string }>;
+  correctionHistory: Record<string, CorrectionHistoryEntry>;
   setAudioPath: (path: string) => void;
   setDurationSecs: (secs: number | null) => void;
   setMode: (mode: TranscribeMode) => void;
@@ -98,6 +109,11 @@ interface TranscribeInputState {
   setLastLanguage: (lang: string) => void;
   setLastResult1: (text: string) => void;
   setLastResult2: (text: string) => void;
+  setAlignedSegments: (segs: AlignedUtterance[]) => void;
+  setTranslatedCues: (cues: Array<{ id: string; startMs: number; endMs: number; speakerId: string | null; text: string }>) => void;
+  upsertCorrectionHistory: (segmentId: string, entry: CorrectionHistoryEntry) => void;
+  clearCorrectionHistoryEntry: (segmentId: string) => void;
+  clearAllCorrectionHistory: () => void;
   reset: () => void;
 }
 
@@ -118,6 +134,9 @@ const INITIAL_STATE = {
   lastLanguage: "zh-CN",
   lastResult1: "",
   lastResult2: "",
+  alignedSegments: [] as AlignedUtterance[],
+  translatedCues: [] as Array<{ id: string; startMs: number; endMs: number; speakerId: string | null; text: string }>,
+  correctionHistory: {} as Record<string, CorrectionHistoryEntry>,
 };
 
 export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
@@ -143,5 +162,26 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
   setLastLanguage: (lastLanguage) => set({ lastLanguage }),
   setLastResult1: (lastResult1) => set({ lastResult1 }),
   setLastResult2: (lastResult2) => set({ lastResult2 }),
-  reset: () => set({ ...INITIAL_STATE, outputFormats: ["txt"] }),
+  setAlignedSegments: (alignedSegments) => set({ alignedSegments }),
+  setTranslatedCues: (translatedCues) => set({ translatedCues }),
+  upsertCorrectionHistory: (segmentId, entry) =>
+    set((state) => ({
+      correctionHistory: { ...state.correctionHistory, [segmentId]: entry },
+    })),
+  clearCorrectionHistoryEntry: (segmentId) =>
+    set((state) => {
+      if (!(segmentId in state.correctionHistory)) return state;
+      const next = { ...state.correctionHistory };
+      delete next[segmentId];
+      return { correctionHistory: next };
+    }),
+  clearAllCorrectionHistory: () => set({ correctionHistory: {} }),
+  reset: () =>
+    set({
+      ...INITIAL_STATE,
+      outputFormats: ["txt"],
+      alignedSegments: [],
+      translatedCues: [],
+      correctionHistory: {},
+    }),
 }));
