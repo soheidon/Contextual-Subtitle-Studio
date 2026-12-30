@@ -191,21 +191,24 @@ export function SubtitleCreatorPage() {
   const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
   const translatedCues = useTranscribeInputStore((s) => s.translatedCues);
 
-  const [maxChars, setMaxChars] = useState(24);
-  const [maxConcurrentLines, setMaxConcurrentLines] = useState(3);
+  const [jpMaxChars, setJpMaxChars] = useState(24);
+  const [jpMaxLines, setJpMaxLines] = useState(3);
+  const [srcMaxChars, setSrcMaxChars] = useState(24);
+  const [srcMaxLines, setSrcMaxLines] = useState(3);
   const [maxCps, setMaxCps] = useState(4.0);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const cues = useMemo<PreviewCue[]>(() => {
-    const safeMaxChars = Math.max(8, maxChars);
-    const safeMaxLines = Math.max(1, maxConcurrentLines);
+    const safeJpMaxChars = Math.max(8, jpMaxChars);
+    const safeJpMaxLines = Math.max(1, jpMaxLines);
+    const safeSrcMaxChars = Math.max(8, srcMaxChars);
     if (translatedCues.length > 0) {
       return translatedCues.map((c, idx) => ({
         index: idx + 1,
         startSecs: c.startMs / 1000,
         endSecs: c.endMs / 1000,
         speakerId: c.speakerId,
-        text: wrapSubtitleText(c.text, safeMaxChars, safeMaxLines),
+        text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
         sourceText: c.sourceText,
       }));
     }
@@ -219,12 +222,12 @@ export function SubtitleCreatorPage() {
         sourceText: s.text,
       }));
     }
-    return splitIntoCues(lastResult1, safeMaxChars, durationSecs ?? 0).map((c) => ({
+    return splitIntoCues(lastResult1, safeSrcMaxChars, durationSecs ?? 0).map((c) => ({
       ...c,
       sourceText: c.text,
       text: "",
     }));
-  }, [alignedSegments, durationSecs, lastResult1, maxChars, maxConcurrentLines, translatedCues]);
+  }, [alignedSegments, durationSecs, jpMaxChars, jpMaxLines, lastResult1, srcMaxChars, translatedCues]);
 
   const cueScenes = useMemo(() => groupCuesIntoScenes(cues), [cues]);
   const overCpsCount = useMemo(
@@ -235,8 +238,9 @@ export function SubtitleCreatorPage() {
     [cues, maxCps],
   );
 
-  const handleExport = async (fmt: "srt" | "ass") => {
+  const handleExport = async (fmt: "srt" | "ass", targetLang: "source" | "jp") => {
     if (cues.length === 0) return;
+    if (targetLang === "jp" && translatedCues.length === 0) return;
     setNotice(null);
     const stem = (audioPath.split(/[/\\]/).pop() || "subtitles").replace(/\.[^.]+$/, "");
     const rawLang = (lastLanguage || "zh").trim().toLowerCase();
@@ -249,11 +253,16 @@ export function SubtitleCreatorPage() {
           : rawLang.startsWith("en")
             ? "en"
             : "zh";
-    const suffix = translatedCues.length > 0 ? "_jp" : `_${srcLangTag}`;
+    const suffix = targetLang === "jp" ? "_jp" : `_${srcLangTag}`;
     const defaultName = `${stem}${suffix}.${fmt}`;
-    const content = fmt === "srt"
-      ? buildSrtFromCues(cues.map((c) => ({ ...c, text: c.text || c.sourceText || "" })))
-      : buildAssFromCues(cues.map((c) => ({ ...c, text: c.text || c.sourceText || "" })));
+    const exportCues = cues.map((c) => ({
+      ...c,
+      text:
+        targetLang === "jp"
+          ? c.text || c.sourceText || ""
+          : wrapSubtitleText(c.sourceText || c.text || "", Math.max(8, srcMaxChars), Math.max(1, srcMaxLines)),
+    }));
+    const content = fmt === "srt" ? buildSrtFromCues(exportCues) : buildAssFromCues(exportCues);
     try {
       const target = await save({
         defaultPath: defaultName,
@@ -261,7 +270,8 @@ export function SubtitleCreatorPage() {
       });
       if (!target) return;
       await invoke("save_text_file", { path: target, content });
-      setNotice({ type: "ok", text: `${fmt.toUpperCase()} を保存しました: ${target}` });
+      const label = targetLang === "jp" ? "日本語" : "原語";
+      setNotice({ type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${target}` });
     } catch (e) {
       setNotice({ type: "err", text: `保存に失敗しました: ${String(e)}` });
     }
@@ -276,17 +286,46 @@ export function SubtitleCreatorPage() {
           <h3 className="section-title">2. 整形・保存</h3>
         </div>
 
-        <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "156px 156px 144px 128px",
+            rowGap: 12,
+            columnGap: 12,
+            alignItems: "end",
+          }}
+        >
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            style={{ width: "100%", height: 36, boxSizing: "border-box", justifyContent: "center" }}
+            disabled={cues.length === 0 || translatedCues.length === 0}
+            onClick={() => void handleExport("srt", "jp")}
+          >
+            <Download size={14} aria-hidden="true" />
+            日本語 SRT 保存
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            style={{ width: "100%", height: 36, boxSizing: "border-box", justifyContent: "center" }}
+            disabled={cues.length === 0 || translatedCues.length === 0}
+            onClick={() => void handleExport("ass", "jp")}
+          >
+            <Download size={14} aria-hidden="true" />
+            日本語 ASS 保存
+          </button>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
             1キューの最大文字数
             <input
               type="number"
               className="form-input"
+              aria-label="日本語1キューの最大文字数"
               min={8}
               max={60}
-              value={maxChars}
-              onChange={(e) => setMaxChars(Number(e.target.value) || 24)}
-              style={{ width: 120 }}
+              value={jpMaxChars}
+              onChange={(e) => setJpMaxChars(Number(e.target.value) || 24)}
+              style={{ width: "100%", height: 36, boxSizing: "border-box" }}
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
@@ -294,31 +333,61 @@ export function SubtitleCreatorPage() {
             <input
               type="number"
               className="form-input"
+              aria-label="日本語最大同時表示行数"
               min={1}
               max={4}
-              value={maxConcurrentLines}
-              onChange={(e) => setMaxConcurrentLines(Math.min(4, Math.max(1, Number(e.target.value) || 3)))}
-              style={{ width: 120 }}
+              value={jpMaxLines}
+              onChange={(e) => setJpMaxLines(Math.min(4, Math.max(1, Number(e.target.value) || 3)))}
+              style={{ width: "100%", height: 36, boxSizing: "border-box" }}
             />
           </label>
+
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-secondary btn-sm"
+            style={{ width: "100%", height: 36, boxSizing: "border-box", justifyContent: "center" }}
             disabled={cues.length === 0}
-            onClick={() => void handleExport("srt")}
+            onClick={() => void handleExport("srt", "source")}
           >
             <Download size={14} aria-hidden="true" />
-            {translatedCues.length > 0 ? "日本語 SRT 保存" : "原語 SRT 保存"}
+            原語 SRT 保存
           </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
+            style={{ width: "100%", height: 36, boxSizing: "border-box", justifyContent: "center" }}
             disabled={cues.length === 0}
-            onClick={() => void handleExport("ass")}
+            onClick={() => void handleExport("ass", "source")}
           >
             <Download size={14} aria-hidden="true" />
-            {translatedCues.length > 0 ? "日本語 ASS 保存" : "原語 ASS 保存"}
+            原語 ASS 保存
           </button>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
+            1キューの最大文字数
+            <input
+              type="number"
+              className="form-input"
+              aria-label="原語1キューの最大文字数"
+              min={8}
+              max={60}
+              value={srcMaxChars}
+              onChange={(e) => setSrcMaxChars(Number(e.target.value) || 24)}
+              style={{ width: "100%", height: 36, boxSizing: "border-box" }}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
+            最大同時表示行数
+            <input
+              type="number"
+              className="form-input"
+              aria-label="原語最大同時表示行数"
+              min={1}
+              max={4}
+              value={srcMaxLines}
+              onChange={(e) => setSrcMaxLines(Math.min(4, Math.max(1, Number(e.target.value) || 3)))}
+              style={{ width: "100%", height: 36, boxSizing: "border-box" }}
+            />
+          </label>
         </div>
 
         {notice && (

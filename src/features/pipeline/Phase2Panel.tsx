@@ -115,6 +115,14 @@ function countSubtitleChars(text: string): number {
   return count;
 }
 
+function normalizeJapaneseSubtitlePunct(text: string): string {
+  return text
+    .replace(/、+/g, " ")
+    .replace(/。+/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
 function parseTranslatedItemsJson(raw: string): Record<string, string> {
   const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
   const out: Record<string, string> = {};
@@ -252,6 +260,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         projectName ? `作品名: ${projectName}` : "",
         "同じ場面・会話の流れに属するセリフをまとめて渡します。話者ID（speaker）が同じ人物は、場面を通じて一人称・口調（常体/敬体）を統一してください。",
         "不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は避け、自然なドラマ字幕の日本語に訳してください。",
+        "日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。",
         '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "ja": "日本語字幕訳"}]}',
       ]
         .filter(Boolean)
@@ -335,6 +344,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
           "意味・重要情報・話者の口調（常体/敬体・一人称）・固有名詞の統一を維持し、指定の max_chars 以内に収めてください。",
           "前後のセリフと重複する主語や説明を自然に省くなど、ドラマ字幕として読みやすい日本語にしてください。",
           "不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は使わないでください。",
+          "日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。",
           '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "ja": "コンパクト化した日本語"}]}',
         ].join("\n");
 
@@ -411,7 +421,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         startMs: c.startMs,
         endMs: c.endMs,
         speakerId: c.speakerId,
-        text: translatedMap[c.id] || c.text,
+        text: translatedMap[c.id] ? normalizeJapaneseSubtitlePunct(translatedMap[c.id]) : c.text,
         sourceText: c.text,
       }));
       setTranslatedCues(cues);
@@ -450,34 +460,22 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         </span>
       </div>
 
-      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>翻訳モデル</span>
-          <EngineSelector
-            labelPrefix="翻訳"
-            value={translationSel}
-            onChange={setTranslationSel}
-            ollamaOptions={ollamaTranslationOptions}
-            disabled={busy}
-          />
-        </div>
+      <div style={{ display: "grid", gridTemplateColumns: "140px 1fr", rowGap: 10, columnGap: 10, alignItems: "center" }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
+          翻訳モデル
+        </span>
+        <EngineSelector
+          labelPrefix="翻訳"
+          value={translationSel}
+          onChange={setTranslationSel}
+          ollamaOptions={ollamaTranslationOptions}
+          disabled={busy}
+        />
 
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={busy || !lastResult1.trim() || (translationBackend === "ollama" && !selectedPreset)}
-          onClick={() => void handleTranslateJa()}
-        >
-          <Languages size={15} aria-hidden="true" />
-          {busy ? "日本語翻訳中..." : "日本語に翻訳"}
-        </button>
-      </div>
-
-      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>
-            コンパクト化エンジン（必須・意味と口調を維持）
-          </span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
+          コンパクト化エンジン
+        </span>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
           <EngineSelector
             labelPrefix="コンパクト化"
             value={compactSel}
@@ -485,25 +483,41 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
             ollamaOptions={OLLAMA_COMPACT_OPTIONS}
             disabled={busy}
           />
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              color: "var(--on-surface-variant)",
+              whiteSpace: "nowrap",
+            }}
+          >
+            <span>上限文字数/秒</span>
+            <input
+              type="number"
+              className="form-input"
+              aria-label="1秒あたりの上限文字数"
+              min={2}
+              max={10}
+              step={0.5}
+              value={effectiveMaxCps}
+              disabled={busy}
+              onChange={(e) => updateMaxCps(Number(e.target.value))}
+              style={{ width: 72 }}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ marginLeft: "auto" }}
+            disabled={busy || !lastResult1.trim() || (translationBackend === "ollama" && !selectedPreset)}
+            onClick={() => void handleTranslateJa()}
+          >
+            <Languages size={15} aria-hidden="true" />
+            {busy ? "日本語翻訳中..." : "日本語に翻訳"}
+          </button>
         </div>
-
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
-          <span style={{ fontWeight: 600, color: "var(--on-surface-variant)" }}>
-            1秒あたりの上限文字数
-          </span>
-          <input
-            type="number"
-            className="form-input"
-            aria-label="1秒あたりの上限文字数"
-            min={2}
-            max={10}
-            step={0.5}
-            value={effectiveMaxCps}
-            disabled={busy}
-            onChange={(e) => updateMaxCps(Number(e.target.value))}
-            style={{ width: 110 }}
-          />
-        </label>
       </div>
 
       {notice && (

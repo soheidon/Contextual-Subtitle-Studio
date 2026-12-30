@@ -27,10 +27,10 @@ interface ProviderCapabilities {
 }
 
 const DEFAULT_EFFORTS: EngineOption[] = [
-  { id: "low", label: "Effort: low" },
-  { id: "medium", label: "Effort: medium" },
-  { id: "high", label: "Effort: high" },
-  { id: "xhigh", label: "Effort: xhigh" },
+  { id: "low", label: "low" },
+  { id: "medium", label: "medium" },
+  { id: "high", label: "high" },
+  { id: "xhigh", label: "xhigh" },
 ];
 
 const PROVIDER_CAPABILITIES: Record<string, ProviderCapabilities> = {
@@ -314,7 +314,7 @@ export function EngineSelector({
   })();
 
   return (
-    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "flex-end" }}>
       <select
         className="form-input"
         aria-label={`${labelPrefix}バックエンド`}
@@ -408,34 +408,40 @@ export function EngineSelector({
           </select>
 
           {caps?.efforts && caps.efforts.length > 0 && (
-            <select
-              className="form-input"
-              aria-label={`${labelPrefix}エフォート`}
-              value={value.effort}
-              disabled={disabled}
-              onChange={(e) => onChange({ ...value, effort: e.target.value })}
-              style={{ width: "auto", minWidth: 118 }}
-            >
-              {caps.efforts.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+            <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11, color: "var(--on-surface-variant)" }}>
+              <span>Effort</span>
+              <select
+                className="form-input"
+                aria-label={`${labelPrefix}エフォート`}
+                value={value.effort}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...value, effort: e.target.value })}
+                style={{ width: "auto", minWidth: 84 }}
+              >
+                {caps.efforts.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
 
           {caps?.supportsReasoningToggle && (
-            <select
-              className="form-input"
-              aria-label={`${labelPrefix}リーズニング`}
-              value={value.reasoning}
-              disabled={disabled}
-              onChange={(e) => onChange({ ...value, reasoning: e.target.value as ReasoningToggle })}
-              style={{ width: "auto", minWidth: 120 }}
-            >
-              <option value="off">推論: なし</option>
-              <option value="on">推論: あり</option>
-            </select>
+            <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11, color: "var(--on-surface-variant)" }}>
+              <span>推論</span>
+              <select
+                className="form-input"
+                aria-label={`${labelPrefix}リーズニング`}
+                value={value.reasoning}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...value, reasoning: e.target.value as ReasoningToggle })}
+                style={{ width: "auto", minWidth: 68 }}
+              >
+                <option value="off">なし</option>
+                <option value="on">あり</option>
+              </select>
+            </label>
           )}
         </>
       )}
