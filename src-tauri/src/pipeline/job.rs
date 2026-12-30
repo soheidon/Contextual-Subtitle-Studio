@@ -377,6 +377,455 @@ pub fn build_or_load_shared_chunks(
     Ok((chunks_path, chunks, total_duration_ms))
 }
 
+// ===========================================================================
+// Persistent Project State, Dependency DAG, Generation History & Recovery
+// ===========================================================================
+
+pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageId {
+    AudioExtract,
+    Diarization,
+    Chunks,
+    Asr1,
+    Asr2,
+    Alignment,
+    AsrMerge,
+    Canonical,
+    Correction,
+    Translation,
+    Subtitles,
+}
+
+impl StageId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AudioExtract => "audio_extract",
+            Self::Diarization => "diarization",
+            Self::Chunks => "chunks",
+            Self::Asr1 => "asr_1",
+            Self::Asr2 => "asr_2",
+            Self::Alignment => "alignment",
+            Self::AsrMerge => "asr_merge",
+            Self::Canonical => "canonical",
+            Self::Correction => "correction",
+            Self::Translation => "translation",
+            Self::Subtitles => "subtitles",
+        }
+    }
+
+    pub fn all_ordered() -> &'static [StageId] {
+        &[
+            Self::AudioExtract,
+            Self::Diarization,
+            Self::Chunks,
+            Self::Asr1,
+            Self::Asr2,
+            Self::Alignment,
+            Self::AsrMerge,
+            Self::Canonical,
+            Self::Correction,
+            Self::Translation,
+            Self::Subtitles,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    Cancelled,
+    Stale,
+    AwaitingReview,
+}
+
+/// Exact downstream invalidation DAG.
+/// Critically, `Asr1` and `Asr2` are independent siblings: changing/re-running `Asr2`
+/// NEVER marks `Asr1` stale, and vice versa.
+pub fn compute_downstream_stale(changed: StageId) -> Vec<StageId> {
+    match changed {
+        StageId::AudioExtract => vec![
+            StageId::Diarization,
+            StageId::Chunks,
+            StageId::Asr1,
+            StageId::Asr2,
+            StageId::Alignment,
+            StageId::AsrMerge,
+            StageId::Canonical,
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::Diarization => vec![
+            StageId::Chunks,
+            StageId::Asr1,
+            StageId::Asr2,
+            StageId::Alignment,
+            StageId::AsrMerge,
+            StageId::Canonical,
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::Chunks => vec![
+            StageId::Asr1,
+            StageId::Asr2,
+            StageId::Alignment,
+            StageId::AsrMerge,
+            StageId::Canonical,
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::Asr1 | StageId::Asr2 => vec![
+            StageId::Alignment,
+            StageId::AsrMerge,
+            StageId::Canonical,
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::Alignment => vec![
+            StageId::AsrMerge,
+            StageId::Canonical,
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::AsrMerge => vec![
+            StageId::Canonical,
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::Canonical => vec![
+            StageId::Correction,
+            StageId::Translation,
+            StageId::Subtitles,
+        ],
+        StageId::Correction => vec![StageId::Translation, StageId::Subtitles],
+        StageId::Translation => vec![StageId::Subtitles],
+        StageId::Subtitles => vec![],
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageRecord {
+    pub stage_id: StageId,
+    pub run_id: String,
+    pub status: StageStatus,
+    pub started_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub model_id: Option<String>,
+    pub model_revision: Option<String>,
+    pub input_hash: Option<String>,
+    pub output_path: Option<String>,
+    pub output_hash: Option<String>,
+    pub completed_chunks: Option<usize>,
+    pub total_chunks: Option<usize>,
+    pub error: Option<String>,
+    pub app_version: String,
+    pub schema_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectState {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub source_audio_path: String,
+    pub active_runs: std::collections::BTreeMap<String, String>,
+    pub stages: std::collections::BTreeMap<String, StageRecord>,
+    pub runs: Vec<StageRecord>,
+    pub updated_at_ms: u64,
+}
+
+pub fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Write bytes atomically via a temp file in the same directory + `sync_all()` + rename.
+pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("保存先ディレクトリ作成失敗 ({}): {e}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact"),
+        std::process::id()
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("一時ファイル作成失敗 ({}): {e}", tmp_path.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("一時ファイル書込失敗 ({}): {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("一時ファイル同期失敗 ({}): {e}", tmp_path.display()))?;
+    }
+    if target.exists() {
+        let _ = std::fs::remove_file(target);
+    }
+    std::fs::rename(&tmp_path, target)
+        .map_err(|e| format!("アトミック置換失敗 ({}): {e}", target.display()))
+}
+
+pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| format!("JSON シリアライズ失敗: {e}"))?;
+    // Verify round-trip parse before committing to disk.
+    let _: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("JSON 整合性検証失敗: {e}"))?;
+    write_bytes_atomic(target, &bytes)
+}
+
+pub fn hash_file_short(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(hex::encode(&hasher.finalize()[..8]))
+}
+
+pub fn project_json_path(project_dir: &Path) -> PathBuf {
+    project_dir.join("project.json")
+}
+
+pub fn load_or_init_project_state(
+    project_id: &str,
+    project_dir: &Path,
+    source_audio_path: &Path,
+) -> ProjectState {
+    let p_path = project_json_path(project_dir);
+    if p_path.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&p_path) {
+            if let Ok(state) = serde_json::from_str::<ProjectState>(&raw) {
+                return state;
+            }
+        }
+    }
+    let mut stages = std::collections::BTreeMap::new();
+    for sid in StageId::all_ordered() {
+        stages.insert(
+            sid.as_str().to_string(),
+            StageRecord {
+                stage_id: *sid,
+                run_id: String::new(),
+                status: StageStatus::Pending,
+                started_at_ms: 0,
+                finished_at_ms: None,
+                model_id: None,
+                model_revision: None,
+                input_hash: None,
+                output_path: None,
+                output_hash: None,
+                completed_chunks: None,
+                total_chunks: None,
+                error: None,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                schema_version: PROJECT_SCHEMA_VERSION,
+            },
+        );
+    }
+    ProjectState {
+        schema_version: PROJECT_SCHEMA_VERSION,
+        project_id: project_id.to_string(),
+        source_audio_path: source_audio_path.to_string_lossy().to_string(),
+        active_runs: std::collections::BTreeMap::new(),
+        stages,
+        runs: Vec::new(),
+        updated_at_ms: now_unix_ms(),
+    }
+}
+
+pub fn load_existing_project_state(project_dir: &Path) -> Option<ProjectState> {
+    let p_path = project_json_path(project_dir);
+    if !p_path.exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&p_path).ok()?;
+    serde_json::from_str::<ProjectState>(&raw).ok()
+}
+
+pub fn save_project_state(project_dir: &Path, state: &mut ProjectState) -> Result<(), String> {
+    state.updated_at_ms = now_unix_ms();
+    write_json_atomic(&project_json_path(project_dir), state)
+}
+
+/// Convert any stage stuck in `Running` (e.g. after app crash/PC reboot) into `Interrupted`
+/// when no matching Docker container is currently alive. Never removes completed artifacts.
+pub fn recover_interrupted_stages(state: &mut ProjectState, active_docker_active: bool) -> bool {
+    if active_docker_active {
+        return false;
+    }
+    let mut changed = false;
+    let now = now_unix_ms();
+    for rec in state.stages.values_mut() {
+        if rec.status == StageStatus::Running {
+            rec.status = StageStatus::Interrupted;
+            rec.finished_at_ms = Some(now);
+            if rec.error.is_none() {
+                rec.error = Some("前回の実行が異常終了または中断されました。続きから再開できます。".to_string());
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Record a stage run outcome while preserving all previous completed runs in `state.runs`.
+/// Only updates `active_runs` when the new run succeeds (or is the first run), so a failed
+/// retry NEVER destroys the previous good artifact.
+#[allow(clippy::too_many_arguments)]
+pub fn record_stage_run(
+    project_dir: &Path,
+    project_id: &str,
+    source_audio_path: &Path,
+    stage_id: StageId,
+    run_id: String,
+    status: StageStatus,
+    model_id: Option<String>,
+    output_path: Option<String>,
+    completed_chunks: Option<usize>,
+    total_chunks: Option<usize>,
+    error: Option<String>,
+    mark_downstream_stale: bool,
+) -> Result<ProjectState, String> {
+    let mut state = load_or_init_project_state(project_id, project_dir, source_audio_path);
+    let now = now_unix_ms();
+    let output_hash = output_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.exists())
+        .and_then(hash_file_short);
+    let key = stage_id.as_str().to_string();
+
+    let rec = StageRecord {
+        stage_id,
+        run_id: run_id.clone(),
+        status,
+        started_at_ms: state
+            .stages
+            .get(&key)
+            .filter(|r| r.run_id == run_id && r.started_at_ms > 0)
+            .map(|r| r.started_at_ms)
+            .unwrap_or(now),
+        finished_at_ms: if status == StageStatus::Running {
+            None
+        } else {
+            Some(now)
+        },
+        model_id,
+        model_revision: None,
+        input_hash: None,
+        output_path,
+        output_hash,
+        completed_chunks,
+        total_chunks,
+        error,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        schema_version: PROJECT_SCHEMA_VERSION,
+    };
+
+    let prev_completed = state
+        .stages
+        .get(&key)
+        .map(|r| r.status == StageStatus::Completed)
+        .unwrap_or(false);
+
+    // Keep generation history whenever a run completes, fails, cancels, or is interrupted.
+    if status != StageStatus::Running {
+        state.runs.push(rec.clone());
+    }
+
+    // Never overwrite a previously completed stage's active pointer with a failed retry.
+    if status == StageStatus::Completed {
+        state.active_runs.insert(key.clone(), run_id);
+        state.stages.insert(key, rec);
+        if mark_downstream_stale {
+            for dep in compute_downstream_stale(stage_id) {
+                let dkey = dep.as_str().to_string();
+                if let Some(drec) = state.stages.get_mut(&dkey) {
+                    if drec.status == StageStatus::Completed {
+                        drec.status = StageStatus::Stale;
+                    }
+                }
+            }
+        }
+    } else if !prev_completed || status == StageStatus::Running {
+        state.stages.insert(key, rec);
+    } else {
+        // Keep previous completed record as active, only store failure notice in runs[].
+        if let Some(cur) = state.stages.get_mut(&key) {
+            cur.error = rec.error.clone();
+        }
+    }
+
+    save_project_state(project_dir, &mut state)?;
+    Ok(state)
+}
+
+/// Switch the active run for a stage back to any previously completed run in `state.runs`.
+pub fn select_active_run(
+    project_dir: &Path,
+    stage_id: StageId,
+    run_id: &str,
+) -> Result<ProjectState, String> {
+    let mut state = load_existing_project_state(project_dir)
+        .ok_or_else(|| "プロジェクト状態ファイル (project.json) が見つかりません。".to_string())?;
+    let target = state
+        .runs
+        .iter()
+        .find(|r| r.stage_id == stage_id && r.run_id == run_id)
+        .cloned()
+        .ok_or_else(|| format!("指定された実行IDが見つかりません: {run_id}"))?;
+    let key = stage_id.as_str().to_string();
+    state.active_runs.insert(key.clone(), target.run_id.clone());
+    state.stages.insert(key, target);
+    for dep in compute_downstream_stale(stage_id) {
+        let dkey = dep.as_str().to_string();
+        if let Some(drec) = state.stages.get_mut(&dkey) {
+            if drec.status == StageStatus::Completed {
+                drec.status = StageStatus::Stale;
+            }
+        }
+    }
+    save_project_state(project_dir, &mut state)?;
+    Ok(state)
+}
+
+/// Save manual user edits in `canonical/manual_edits/` separate from automated artifacts.
+pub fn save_manual_edit(
+    project_dir: &Path,
+    kind: &str,
+    payload_json: &str,
+) -> Result<PathBuf, String> {
+    let safe_kind = sanitize_id_part(kind);
+    let target = project_dir
+        .join("canonical")
+        .join("manual_edits")
+        .join(format!("{safe_kind}.json"));
+    let parsed: serde_json::Value = serde_json::from_str(payload_json)
+        .map_err(|e| format!("手動編集データの JSON 解析に失敗しました: {e}"))?;
+    write_json_atomic(&target, &parsed)?;
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +885,66 @@ mod tests {
         let (_, reused, _) =
             build_or_load_shared_chunks(&job_id, &wav, &wav, &job_dir, None).unwrap();
         assert_eq!(reused, chunks);
+    }
+
+    #[test]
+    fn test_project_dag_generation_history_recovery_and_manual_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("drama_ep02.wav");
+        std::fs::write(&audio, b"dummy-audio").unwrap();
+        let (pid, pdir) = ensure_job_dir(tmp.path(), &audio).unwrap();
+
+        // ASR 1 and ASR 2 complete independently
+        let s1 = record_stage_run(
+            &pdir, &pid, &audio, StageId::Asr1, "run-asr1-a".to_string(),
+            StageStatus::Completed, Some("qwen3-asr".to_string()),
+            None, Some(10), Some(10), None, false,
+        ).unwrap();
+        assert_eq!(s1.active_runs.get("asr_1").map(String::as_str), Some("run-asr1-a"));
+
+        record_stage_run(
+            &pdir, &pid, &audio, StageId::Asr2, "run-asr2-firered".to_string(),
+            StageStatus::Completed, Some("firered-asr2-aed".to_string()),
+            None, Some(10), Some(10), None, false,
+        ).unwrap();
+
+        // Re-running ASR 2 with a new model marks downstream stale, NEVER ASR 1!
+        let s2 = record_stage_run(
+            &pdir, &pid, &audio, StageId::Asr2, "run-asr2-glm".to_string(),
+            StageStatus::Completed, Some("glm-asr-nano".to_string()),
+            None, Some(10), Some(10), None, true,
+        ).unwrap();
+        assert_eq!(s2.stages.get("asr_1").unwrap().status, StageStatus::Completed);
+        assert_eq!(s2.active_runs.get("asr_2").map(String::as_str), Some("run-asr2-glm"));
+        assert!(!compute_downstream_stale(StageId::Asr2).contains(&StageId::Asr1));
+        assert!(compute_downstream_stale(StageId::Asr2).contains(&StageId::Alignment));
+
+        // Failed retry on ASR 2 MUST NOT overwrite previous good active run
+        let s3 = record_stage_run(
+            &pdir, &pid, &audio, StageId::Asr2, "run-asr2-fail".to_string(),
+            StageStatus::Failed, Some("cohere-transcribe2".to_string()),
+            None, Some(3), Some(10), Some("OOM".to_string()), false,
+        ).unwrap();
+        assert_eq!(s3.active_runs.get("asr_2").map(String::as_str), Some("run-asr2-glm"));
+        assert_eq!(s3.stages.get("asr_2").unwrap().status, StageStatus::Completed);
+
+        // Switching active run back to FireRed works and preserves history
+        let s4 = select_active_run(&pdir, StageId::Asr2, "run-asr2-firered").unwrap();
+        assert_eq!(s4.active_runs.get("asr_2").map(String::as_str), Some("run-asr2-firered"));
+        assert_eq!(s4.runs.len(), 4);
+
+        // Crash recovery turns Running -> Interrupted
+        let mut s5 = record_stage_run(
+            &pdir, &pid, &audio, StageId::Alignment, "run-align-1".to_string(),
+            StageStatus::Running, Some("forced-aligner".to_string()),
+            None, None, None, None, false,
+        ).unwrap();
+        assert!(recover_interrupted_stages(&mut s5, false));
+        assert_eq!(s5.stages.get("alignment").unwrap().status, StageStatus::Interrupted);
+
+        // Manual edit saved separately
+        let edit_path = save_manual_edit(&pdir, "canonical_overrides", r#"{"seg-1":"修正済み"}"#).unwrap();
+        assert!(edit_path.exists());
+        assert!(edit_path.to_string_lossy().contains("manual_edits"));
     }
 }

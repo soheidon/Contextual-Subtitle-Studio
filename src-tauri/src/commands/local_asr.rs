@@ -1148,6 +1148,7 @@ pub async fn local_asr_transcribe(
     work_dir: Option<String>,
     batch_size: Option<usize>,
     resume: Option<bool>,
+    stage_slot: Option<String>,
 ) -> Result<LocalAsrTranscribeResult, String> {
     TRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
     let local_work_dir = validate_local_work_dir_for_unc(&audio_path, work_dir.as_deref())?;
@@ -1282,6 +1283,26 @@ pub async fn local_asr_transcribe(
         hf_token.is_some(),
         &options,
     )?;
+    // Track persistent stage state (`asr_1` or `asr_2`) in project.json.
+    let stage_id = match stage_slot.as_deref().map(str::trim) {
+        Some("asr_2") | Some("2") => crate::pipeline::job::StageId::Asr2,
+        _ => crate::pipeline::job::StageId::Asr1,
+    };
+    let run_id = format!("{}-{}", engine_safe, crate::pipeline::job::now_unix_ms());
+    let _ = crate::pipeline::job::record_stage_run(
+        &job_dir,
+        &job_id,
+        audio,
+        stage_id,
+        run_id.clone(),
+        crate::pipeline::job::StageStatus::Running,
+        Some(engine.clone()),
+        None,
+        None,
+        None,
+        None,
+        false,
+    );
     // Mount persistent job dir at `/job` for shared chunks.json, chunk persistence, and resume.
     if let Some(img_idx) = args.iter().position(|a| a == &image) {
         let mount_arg = format!("{}:/job", job_dir.display());
@@ -1311,15 +1332,47 @@ pub async fn local_asr_transcribe(
         .as_deref()
         .map(|t| vec![(HF_TOKEN_ENV_VAR, t)])
         .unwrap_or_default();
-    run_docker_command_with_progress(&app, &engine, &args, &extra_env).await?;
+    let run_res = run_docker_command_with_progress(&app, &engine, &args, &extra_env).await;
+    if let Err(err) = run_res {
+        let _ = crate::pipeline::job::record_stage_run(
+            &job_dir,
+            &job_id,
+            audio,
+            stage_id,
+            run_id,
+            crate::pipeline::job::StageStatus::Failed,
+            Some(engine.clone()),
+            None,
+            None,
+            None,
+            Some(err.clone()),
+            false,
+        );
+        return Err(err);
+    }
 
     // Copy merged result into job directory for audit/inspection
     let merged_src = output_dir.join(format!("{per_engine_stem}.json"));
+    let job_merged_dst = engine_asr_dir.join("merged.json");
     if merged_src.exists() {
-        let _ = std::fs::copy(&merged_src, engine_asr_dir.join("merged.json"));
+        let _ = std::fs::copy(&merged_src, &job_merged_dst);
     }
 
     if TRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        let _ = crate::pipeline::job::record_stage_run(
+            &job_dir,
+            &job_id,
+            audio,
+            stage_id,
+            run_id,
+            crate::pipeline::job::StageStatus::Cancelled,
+            Some(engine.clone()),
+            None,
+            None,
+            None,
+            Some("ユーザー操作によりキャンセルされました。".to_string()),
+            false,
+        );
         return Ok(LocalAsrTranscribeResult {
             ok: false,
             engine,
@@ -1327,6 +1380,21 @@ pub async fn local_asr_transcribe(
             transcript_path: None,
         });
     }
+
+    let _ = crate::pipeline::job::record_stage_run(
+        &job_dir,
+        &job_id,
+        audio,
+        stage_id,
+        run_id,
+        crate::pipeline::job::StageStatus::Completed,
+        Some(engine.clone()),
+        Some(job_merged_dst.to_string_lossy().to_string()),
+        None,
+        None,
+        None,
+        true,
+    );
 
     let transcript_path = Some(merged_src.to_string_lossy().to_string());
 

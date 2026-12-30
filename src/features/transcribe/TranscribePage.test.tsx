@@ -118,6 +118,8 @@ describe("InputFileCard & TranscribePage", () => {
       enableDiarization: false,
       numSpeakers: "auto",
       outputFormats: ["txt"],
+      workDir: undefined,
+      stageSlot: "asr_1",
     });
   });
 

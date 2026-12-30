@@ -1436,3 +1436,149 @@ pub async fn pipeline_cli_chat(
     }
     Ok(cleaned)
 }
+
+// ---------------------------------------------------------------------------
+// Persistent Project State / Resume / Stage Re-run IPC Commands
+// ---------------------------------------------------------------------------
+
+fn parse_stage_id(raw: &str) -> Result<crate::pipeline::job::StageId, String> {
+    use crate::pipeline::job::StageId;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "audio_extract" => Ok(StageId::AudioExtract),
+        "diarization" => Ok(StageId::Diarization),
+        "chunks" => Ok(StageId::Chunks),
+        "asr_1" => Ok(StageId::Asr1),
+        "asr_2" => Ok(StageId::Asr2),
+        "alignment" => Ok(StageId::Alignment),
+        "asr_merge" => Ok(StageId::AsrMerge),
+        "canonical" => Ok(StageId::Canonical),
+        "correction" => Ok(StageId::Correction),
+        "translation" => Ok(StageId::Translation),
+        "subtitles" => Ok(StageId::Subtitles),
+        other => Err(format!("未知の工程IDです: {other}")),
+    }
+}
+
+fn parse_stage_status(raw: &str) -> Result<crate::pipeline::job::StageStatus, String> {
+    use crate::pipeline::job::StageStatus;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending" => Ok(StageStatus::Pending),
+        "running" => Ok(StageStatus::Running),
+        "completed" => Ok(StageStatus::Completed),
+        "failed" => Ok(StageStatus::Failed),
+        "interrupted" => Ok(StageStatus::Interrupted),
+        "cancelled" => Ok(StageStatus::Cancelled),
+        "stale" => Ok(StageStatus::Stale),
+        "awaiting_review" => Ok(StageStatus::AwaitingReview),
+        other => Err(format!("未知の工程状態です: {other}")),
+    }
+}
+
+fn has_active_css_asr_docker_container() -> bool {
+    let mut cmd = std::process::Command::new("docker");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.args(["ps", "--format", "{{.Image}}"]).output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.trim().starts_with("css-asr-")),
+        _ => false,
+    }
+}
+
+#[tauri::command]
+pub fn project_get_state(
+    work_dir: String,
+    audio_path: String,
+) -> Result<Option<crate::pipeline::job::ProjectState>, String> {
+    let wd = work_dir.trim();
+    if wd.is_empty() || audio_path.trim().is_empty() {
+        return Ok(None);
+    }
+    let audio = std::path::Path::new(audio_path.trim());
+    let project_id = crate::pipeline::job::compute_job_id(audio);
+    let project_dir = std::path::Path::new(wd).join("_work").join(&project_id);
+    let Some(mut state) = crate::pipeline::job::load_existing_project_state(&project_dir) else {
+        return Ok(None);
+    };
+    let docker_alive = has_active_css_asr_docker_container();
+    if crate::pipeline::job::recover_interrupted_stages(&mut state, docker_alive) {
+        let _ = crate::pipeline::job::save_project_state(&project_dir, &mut state);
+    }
+    Ok(Some(state))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn project_record_stage(
+    work_dir: String,
+    audio_path: String,
+    stage_id: String,
+    status: String,
+    model_id: Option<String>,
+    output_path: Option<String>,
+    completed_chunks: Option<usize>,
+    total_chunks: Option<usize>,
+    error: Option<String>,
+    mark_downstream_stale: Option<bool>,
+) -> Result<crate::pipeline::job::ProjectState, String> {
+    let sid = parse_stage_id(&stage_id)?;
+    let st = parse_stage_status(&status)?;
+    let audio = std::path::Path::new(audio_path.trim());
+    let (project_id, project_dir) =
+        crate::pipeline::job::ensure_job_dir(std::path::Path::new(work_dir.trim()), audio)?;
+    let run_id = format!(
+        "{}-{}",
+        sid.as_str(),
+        crate::pipeline::job::now_unix_ms()
+    );
+    crate::pipeline::job::record_stage_run(
+        &project_dir,
+        &project_id,
+        audio,
+        sid,
+        run_id,
+        st,
+        model_id,
+        output_path,
+        completed_chunks,
+        total_chunks,
+        error,
+        mark_downstream_stale.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn project_select_active_run(
+    work_dir: String,
+    audio_path: String,
+    stage_id: String,
+    run_id: String,
+) -> Result<crate::pipeline::job::ProjectState, String> {
+    let sid = parse_stage_id(&stage_id)?;
+    let audio = std::path::Path::new(audio_path.trim());
+    let project_id = crate::pipeline::job::compute_job_id(audio);
+    let project_dir = std::path::Path::new(work_dir.trim())
+        .join("_work")
+        .join(&project_id);
+    crate::pipeline::job::select_active_run(&project_dir, sid, &run_id)
+}
+
+#[tauri::command]
+pub fn project_save_manual_edit(
+    work_dir: String,
+    audio_path: String,
+    kind: String,
+    payload_json: String,
+) -> Result<String, String> {
+    let audio = std::path::Path::new(audio_path.trim());
+    let (_pid, project_dir) =
+        crate::pipeline::job::ensure_job_dir(std::path::Path::new(work_dir.trim()), audio)?;
+    let path = crate::pipeline::job::save_manual_edit(&project_dir, &kind, &payload_json)?;
+    Ok(path.to_string_lossy().to_string())
+}

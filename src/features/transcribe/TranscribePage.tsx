@@ -9,6 +9,7 @@ import { useProjectStore } from "../../stores/useProjectStore";
 import { getServiceSettings } from "../../lib/tauri";
 import { isUncPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
 import { InputFileCard } from "./InputFileCard";
+import { ProjectPipelinePanel } from "./ProjectPipelinePanel";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import {
   buildOutputBaseName,
@@ -91,6 +92,7 @@ interface EngineRunOptions {
   prompt: string;
   outputFormats: OutputFormat[];
   workDir?: string;
+  stageSlot?: "asr_1" | "asr_2";
 }
 
 interface EngineRunResult {
@@ -116,6 +118,7 @@ async function runSingleEngine(
         numSpeakers: "auto",
         outputFormats: opts.outputFormats,
         workDir: opts.workDir,
+        stageSlot: opts.stageSlot,
       },
     );
     if (!res.ok) throw new Error(res.message || "ローカルASRに失敗しました");
@@ -362,7 +365,7 @@ export function TranscribePage() {
     return parts.join("\n\n");
   };
 
-  const handleStart = async () => {
+  const handleStart = async (onlySlot?: "asr_1" | "asr_2") => {
     if (!audioPath.trim()) {
       setError("先に音声または動画ファイルを選択してください。");
       return;
@@ -418,7 +421,21 @@ export function TranscribePage() {
       let text2 = "";
       let segs1: TranscriptDocument["segments"] = [];
       let segs2: TranscriptDocument["segments"] = [];
-      if (mode === "single") {
+      if (onlySlot === "asr_1") {
+        setStatusMessage(`ASR 1 のみ再実行中: ${opt1.label}`);
+        const res1 = await runSingleEngine(opt1, audioPath, { ...runOpts, stageSlot: "asr_1" });
+        text1 = res1.text;
+        segs1 = res1.segments;
+        setResult1(text1);
+        setSegments(segs1);
+      } else if (onlySlot === "asr_2") {
+        setStatusMessage(`ASR 2 のみ再実行中: ${opt2.label}`);
+        const res2 = await runSingleEngine(opt2, audioPath, { ...runOpts, stageSlot: "asr_2" });
+        text2 = res2.text;
+        segs2 = res2.segments;
+        setResult2(text2);
+        setSegments(anchorEngine === "2" ? segs2 : segs1);
+      } else if (mode === "single") {
         const res1 = await runSingleEngine(opt1, audioPath, runOpts);
         text1 = res1.text;
         segs1 = res1.segments;
@@ -427,13 +444,13 @@ export function TranscribePage() {
       } else {
         // VRAM 16GB 制約対応: 並列実行 (Promise.all) を避け、ASR 1 → ASR 2 の順に逐次実行する。
         setStatusMessage(`デュアル文字起こし実行中 (1/2): ${opt1.label}`);
-        const res1 = await runSingleEngine(opt1, audioPath, runOpts);
+        const res1 = await runSingleEngine(opt1, audioPath, { ...runOpts, stageSlot: "asr_1" });
         text1 = res1.text;
         segs1 = res1.segments;
         setResult1(text1);
 
         setStatusMessage(`デュアル文字起こし実行中 (2/2): ${opt2.label}`);
-        const res2 = await runSingleEngine(opt2, audioPath, runOpts);
+        const res2 = await runSingleEngine(opt2, audioPath, { ...runOpts, stageSlot: "asr_2" });
         text2 = res2.text;
         segs2 = res2.segments;
         setResult2(text2);
@@ -584,6 +601,21 @@ export function TranscribePage() {
     <div className="transcribe-single-col">
       <WorkDirCard disabled={running} />
       <InputFileCard disabled={running} />
+      <ProjectPipelinePanel
+        workDir={workDir}
+        audioPath={audioPath}
+        running={running}
+        onResumeStage={(stageId, cascade) => {
+          if (stageId === "alignment") {
+            navigate("/editor");
+            return;
+          }
+          if (stageId === "asr_1" || stageId === "asr_2") {
+            addLog("info", "文字起こし", `工程別再実行を開始: ${stageId} (cascade=${cascade})`);
+            void handleStart(stageId);
+          }
+        }}
+      />
       <section className="section-card">
           <h3 className="section-header">
             <span className="section-title">音声認識設定</span>
