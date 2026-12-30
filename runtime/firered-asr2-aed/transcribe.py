@@ -1,22 +1,46 @@
 #!/usr/bin/env python3
 """Drama ASR runner for FireRedTeam/FireRedASR2-AED (no built-in diarization).
 
-Outputs structured JSON preserving word timestamps and confidence scores when provided.
-Verify exact upstream FireRedASR2S Python API revision before production benchmark runs.
+Converts any input audio/video to 16kHz mono 16-bit PCM WAV via ffmpeg before inference,
+and outputs structured JSON preserving word timestamps when provided.
 """
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, "/opt/FireRedASR2S")
 
 
+def ensure_wav_16k_mono(input_path: Path, tmp_dir: Path) -> Path:
+    wav_path = tmp_dir / "input_16k_mono.wav"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        str(wav_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not wav_path.exists():
+        raise RuntimeError(f"ffmpeg failed converting {input_path}: {proc.stderr.strip()}")
+    return wav_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True, help="Path to 16kHz mono PCM WAV")
-    parser.add_argument("--output", required=True, help="Path to output JSON file")
+    parser.add_argument("--input", required=True, help="Path to audio or video file")
+    parser.add_argument("--output", required=True, help="Path to output JSON file or directory")
     parser.add_argument("--language", default=os.environ.get("ASR_LANGUAGE", "zh"))
     parser.add_argument("--model-dir", default="/models/FireRedASR2-AED")
     parser.add_argument("--prompt", default="", help="Optional context/glossary prompt")
@@ -42,8 +66,17 @@ def main() -> None:
         return_timestamp=True,
     )
     model = FireRedAsr2.from_pretrained("aed", str(model_dir), asr_config)
-    results = model.transcribe([Path(args.input).stem], [args.input])
-    text = results[0].get("text", "") if results else ""
+
+    input_path = Path(args.input)
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = ensure_wav_16k_mono(input_path, Path(tmp))
+        results = model.transcribe([input_path.stem], [str(wav_path)])
+
+    print(f"FireRedASR2-AED raw results count={len(results) if results else 0}", file=sys.stderr)
+    first = results[0] if results else {}
+    text = first.get("text", "") if isinstance(first, dict) else ""
+    segments = first.get("words", []) if isinstance(first, dict) else []
+
     payload = {
         "version": 1,
         "sourceAudioPath": args.input,
@@ -51,12 +84,12 @@ def main() -> None:
         "modelId": "FireRedTeam/FireRedASR2-AED",
         "language": args.language,
         "text": text,
-        "segments": results[0].get("words", []) if results else [],
+        "segments": segments,
         "builtinDiarization": False,
     }
     out_path = Path(args.output)
     if out_path.is_dir():
-        out_path = out_path / f"{Path(args.input).stem}.json"
+        out_path = out_path / f"{input_path.stem}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 

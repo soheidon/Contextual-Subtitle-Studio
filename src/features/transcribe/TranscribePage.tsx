@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { FolderOpen, Info, PlayCircle } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { InputFileCard } from "./InputFileCard";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
@@ -154,7 +154,6 @@ export function TranscribePage() {
   const addLog = useAppLogStore((s) => s.addLog);
 
   const audioPath = useTranscribeInputStore((s) => s.audioPath);
-  const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
   const mode = useTranscribeInputStore((s) => s.mode);
   const engine1 = useTranscribeInputStore((s) => s.engine1);
   const engine2 = useTranscribeInputStore((s) => s.engine2);
@@ -191,8 +190,7 @@ export function TranscribePage() {
   const result2 = useTranscribeInputStore((s) => s.lastResult2);
   const setResult1 = useTranscribeInputStore((s) => s.setLastResult1);
   const setResult2 = useTranscribeInputStore((s) => s.setLastResult2);
-  const [segments, setSegments] = useState<TranscriptDocument["segments"]>([]);
-  const [copyNotice, setCopyNotice] = useState<string | null>(null);
+  const [, setSegments] = useState<TranscriptDocument["segments"]>([]);
 
   useEffect(() => {
     if (!pendingLoadedDoc) return;
@@ -362,66 +360,6 @@ export function TranscribePage() {
       await invoke("cancel_transcription");
       setStatusMessage("キャンセルを要求しました。");
       addLog("warning", "文字起こし", "キャンセル要求を送信しました");
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-
-  const handleCopy = async () => {
-    const combined =
-      mode === "dual" && result2
-        ? `[${engine1}]\n${result1}\n\n[${engine2}]\n${result2}`
-        : result1;
-    try {
-      await navigator.clipboard.writeText(combined);
-      setCopyNotice("コピーしました。");
-      setTimeout(() => setCopyNotice(null), 2000);
-    } catch {
-      setCopyNotice("クリップボードへのコピーに失敗しました。");
-    }
-  };
-
-  const handleSaveText = async (ext: "txt" | "srt") => {
-    try {
-      const dest = await save({
-        defaultPath: `${previewBaseName}.${ext}`,
-        filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
-      });
-      if (!dest) return;
-      const anchorText = mode === "dual" && anchorEngine === "2" && result2 ? result2 : result1;
-      const content =
-        ext === "srt"
-          ? buildSrtContent(anchorText, segments, durationSecs)
-          : mode === "dual" && result2
-            ? `[${engine1}]\n${result1}\n\n[${engine2}]\n${result2}\n`
-            : result1;
-      await invoke("save_text_file", { path: dest, content });
-      setStatusMessage(`${ext.toUpperCase()} を保存しました: ${dest}`);
-      addLog("success", "文字起こし", `${ext.toUpperCase()} 保存完了: ${dest}`);
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-
-  const handleSaveJson = async () => {
-    try {
-      const dest = await save({
-        defaultPath: `${previewBaseName}.json`,
-        filters: [{ name: "JSON", extensions: ["json"] }],
-      });
-      if (!dest) return;
-      const document: TranscriptDocument = {
-        version: 1,
-        sourceAudioPath: audioPath,
-        engine: mode === "dual" && anchorEngine === "2" ? engine2 : engine1,
-        language,
-        text: mode === "dual" && anchorEngine === "2" && result2 ? result2 : result1,
-        segments,
-        ...(mode === "dual" ? { secondaryEngine: engine2, secondaryText: result2 } : {}),
-      };
-      await invoke("save_transcript_document", { path: dest, document });
-      setStatusMessage(`JSON を保存しました: ${dest}`);
-      addLog("success", "文字起こし", `JSON 保存完了: ${dest}`);
     } catch (e) {
       setError(String(e));
     }
@@ -736,60 +674,30 @@ export function TranscribePage() {
           )}
         </div>
 
-        {statusMessage && <p className="transcribe-status-msg">{statusMessage}</p>}
-        {error && <p className="transcribe-error-msg">{error}</p>}
-
-        {(result1 || result2) && (
-          <section className="section-card">
-            <div className="section-header">
-              <h3 className="section-title">文字起こし結果</h3>
-              <div className="transcribe-result-toolbar">
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => navigate("/editor")}>
-                  正本編集で開く
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleCopy()}>
-                  コピー
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleSaveText("txt")}>
-                  TXT 保存
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleSaveText("srt")}>
-                  SRT 保存
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleSaveJson()}>
-                  JSON 保存
-                </button>
-              </div>
-            </div>
-            {copyNotice && (
-              <p style={{ fontSize: 12, color: "var(--success, #15803d)", marginBottom: 8 }}>{copyNotice}</p>
+        {statusMessage && (
+          <div
+            className="transcribe-status-msg"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <span>{statusMessage}</span>
+            {!running && (result1 || result2) && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => navigate("/editor")}
+              >
+                正本編集で開く
+              </button>
             )}
-            <div style={{ display: "grid", gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4, color: "var(--on-surface-variant)" }}>{engine1}</div>
-                <textarea
-                  className="form-input"
-                  rows={8}
-                  readOnly
-                  value={result1}
-                  style={{ width: "100%", fontFamily: "var(--font-code)", fontSize: 12 }}
-                />
-              </div>
-              {mode === "dual" && (
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4, color: "var(--on-surface-variant)" }}>{engine2}</div>
-                  <textarea
-                    className="form-input"
-                    rows={8}
-                    readOnly
-                    value={result2}
-                    style={{ width: "100%", fontFamily: "var(--font-code)", fontSize: 12 }}
-                  />
-                </div>
-              )}
-            </div>
-          </section>
+          </div>
         )}
+        {error && <p className="transcribe-error-msg">{error}</p>}
 
     </div>
   );

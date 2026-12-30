@@ -37,33 +37,38 @@ function Init() {
 function AppShell() {
   const location = useLocation();
   const isSettings = location.pathname.startsWith("/settings");
+  const isTranscribe = location.pathname.startsWith("/transcribe");
 
   return (
     <div className="app-container">
       <TopBar />
       <div className="app-body">
         <main className={`main-content${isSettings ? " settings-mode" : ""}`}>
-          <Routes>
-            <Route path="/scrape" element={<DramaCharacterScraper />} />
-            <Route path="/" element={<CharacterDictBuilder />} />
-            <Route path="/transcribe" element={<TranscribePage />} />
-            <Route path="/editor" element={<CanonicalEditorPage />} />
-            <Route path="/subtitles" element={<SubtitleCreatorPage />} />
-            <Route path="/srt" element={<SrtPage />} />
-            <Route
-              path="/dictionaries"
-              element={
-                <div>
-                  <CharacterDict />
-                  <div style={{ marginTop: 16 }}><GlossaryTable /></div>
-                </div>
-              }
-            />
-            <Route path="/llm" element={<ProviderConfig />} />
-            <Route path="/translate" element={<TranslatePanel />} />
-            <Route path="/review" element={<IssueList />} />
-            <Route path="/settings" element={<SettingsPanel />} />
-          </Routes>
+          <div style={{ display: isTranscribe ? undefined : "none" }}>
+            <TranscribePage />
+          </div>
+          {!isTranscribe && (
+            <Routes>
+              <Route path="/scrape" element={<DramaCharacterScraper />} />
+              <Route path="/" element={<CharacterDictBuilder />} />
+              <Route path="/editor" element={<CanonicalEditorPage />} />
+              <Route path="/subtitles" element={<SubtitleCreatorPage />} />
+              <Route path="/srt" element={<SrtPage />} />
+              <Route
+                path="/dictionaries"
+                element={
+                  <div>
+                    <CharacterDict />
+                    <div style={{ marginTop: 16 }}><GlossaryTable /></div>
+                  </div>
+                }
+              />
+              <Route path="/llm" element={<ProviderConfig />} />
+              <Route path="/translate" element={<TranslatePanel />} />
+              <Route path="/review" element={<IssueList />} />
+              <Route path="/settings" element={<SettingsPanel />} />
+            </Routes>
+          )}
         </main>
       </div>
       {!isSettings && <AppLogPanel />}

@@ -107,7 +107,7 @@ describe("InputFileCard & TranscribePage", () => {
     await waitFor(() => expect(screen.getByDisplayValue("C:/ctx/background.txt")).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: "文字起こしを開始" }));
-    expect((await screen.findAllByDisplayValue("文字起こし結果テスト")).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByRole("button", { name: "正本編集で開く" })).toBeInTheDocument();
     expect(invoke).toHaveBeenCalledWith("read_context_text_file", { path: "C:/ctx/glossary.csv" });
     expect(invoke).toHaveBeenCalledWith("read_context_text_file", { path: "C:/ctx/background.txt" });
     expect(invoke).toHaveBeenCalledWith("local_asr_transcribe", {
@@ -119,14 +119,6 @@ describe("InputFileCard & TranscribePage", () => {
       numSpeakers: "auto",
       outputFormats: ["txt"],
     });
-
-    fireEvent.click(screen.getByRole("button", { name: "TXT 保存" }));
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("save_text_file", {
-        path: "C:/out/ep01.txt",
-        content: "文字起こし結果テスト",
-      }),
-    );
   });
 
   it("builds SRT from actual segments and falls back to real audio duration", () => {
