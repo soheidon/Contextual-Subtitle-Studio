@@ -63,7 +63,7 @@ export interface ProjectPipelinePanelProps {
   workDir: string | null | undefined;
   audioPath: string;
   running: boolean;
-  onResumeStage: (stageId: string, cascade: boolean) => void;
+  onResumeStage: (stageId: string, cascade: boolean, state: ProjectStateDto) => void;
 }
 
 export function ProjectPipelinePanel({
@@ -284,7 +284,7 @@ export function ProjectPipelinePanel({
           type="button"
           className="btn btn-primary btn-sm"
           disabled={running}
-          onClick={() => onResumeStage(selectedStage, cascade)}
+          onClick={() => onResumeStage(selectedStage, cascade, state)}
         >
           <Play size={14} aria-hidden="true" />
           選択工程から再開 / 再実行

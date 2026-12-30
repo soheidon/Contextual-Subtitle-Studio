@@ -739,7 +739,15 @@ fn split_long_sentence_at_comma(sentence: String, max_chars: usize) -> Vec<Strin
         clauses.push(tail);
     }
     if clauses.len() <= 1 {
-        return vec![sentence];
+        // Fallback for unpunctuated ASR text (e.g. FireRedASR2-AED): split into fixed-size chunks
+        // so an entire episode never collapses into a single multi-minute subtitle cue.
+        let chars: Vec<char> = sentence.chars().collect();
+        let hard_max = max_chars.max(12);
+        return chars
+            .chunks(hard_max)
+            .map(|c| c.iter().collect::<String>().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     let mut chunks: Vec<String> = Vec::new();
     let mut buf = String::new();
@@ -943,6 +951,130 @@ fn find_reusable_wav(work_dir: &std::path::Path, audio_path: &str) -> Option<std
     None
 }
 
+fn load_saved_asr_segments(
+    work_dir: &std::path::Path,
+    audio_path: &str,
+) -> Option<Vec<AlignInputSegment>> {
+    let entries = std::fs::read_dir(work_dir.join("_work")).ok()?;
+    let target_norm = audio_path.replace('\\', "/").to_ascii_lowercase();
+    let stem_lower = std::path::Path::new(audio_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut matched_dirs: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let job_json = dir.join("job.json");
+        let is_match = if job_json.is_file() {
+            std::fs::read_to_string(&job_json)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("sourceAudioPath")
+                        .and_then(|p| p.as_str())
+                        .map(|p| p.replace('\\', "/").to_ascii_lowercase() == target_norm)
+                })
+                .unwrap_or(false)
+        } else {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            !stem_lower.is_empty() && name.starts_with(&stem_lower)
+        };
+        if !is_match {
+            continue;
+        }
+        let asr_dir = dir.join("asr");
+        if !asr_dir.is_dir() {
+            continue;
+        }
+        let mtime = std::fs::metadata(&dir)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        matched_dirs.push((mtime, asr_dir));
+    }
+    matched_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, asr_dir) in matched_dirs {
+        // Respect active `stages.asr_1.outputPath` from project.json when available.
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(proj_dir) = asr_dir.parent() {
+            let proj_json = proj_dir.join("project.json");
+            if let Ok(raw) = std::fs::read_to_string(&proj_json) {
+                if let Ok(pv) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(out_p) = pv
+                        .get("stages")
+                        .and_then(|s| s.get("asr_1"))
+                        .and_then(|a| a.get("outputPath"))
+                        .and_then(|p| p.as_str())
+                    {
+                        let pb = std::path::PathBuf::from(out_p);
+                        if pb.is_file() {
+                            candidates.push(pb);
+                        }
+                    }
+                }
+            }
+        }
+        let preferred = asr_dir.join("qwen3-asr").join("merged.json");
+        if preferred.is_file() && !candidates.contains(&preferred) {
+            candidates.push(preferred);
+        }
+        if let Ok(sub_entries) = std::fs::read_dir(&asr_dir) {
+            for se in sub_entries.flatten() {
+                let p = se.path().join("merged.json");
+                if p.is_file() && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+        }
+        for cand in candidates {
+            let Ok(raw) = std::fs::read_to_string(&cand) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(arr) = v.get("segments").and_then(|s| s.as_array()) else {
+                continue;
+            };
+            let segs: Vec<AlignInputSegment> = arr
+                .iter()
+                .filter_map(|item| {
+                    let start_secs = item.get("startSecs")?.as_f64()?;
+                    let end_secs = item.get("endSecs")?.as_f64()?;
+                    let text = item
+                        .get("text")
+                        .or_else(|| item.get("rawText"))
+                        .and_then(|t| t.as_str())?
+                        .trim()
+                        .to_string();
+                    if text.is_empty() || end_secs <= start_secs {
+                        return None;
+                    }
+                    let chunk_id = item
+                        .get("chunkId")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_string());
+                    Some(AlignInputSegment {
+                        start_secs,
+                        end_secs,
+                        text,
+                        chunk_id,
+                    })
+                })
+                .collect();
+            if !segs.is_empty() {
+                return Some(segs);
+            }
+        }
+    }
+    None
+}
+
 fn is_unc_windows_path(raw: &str) -> bool {
     let t = raw.trim();
     t.starts_with("\\\\") || t.starts_with("//")
@@ -978,6 +1110,7 @@ pub async fn pipeline_align_and_diarize(
     text: String,
     language: String,
     work_dir: Option<String>,
+    project_id: Option<String>,
     segments: Option<Vec<AlignInputSegment>>,
     resume: Option<bool>,
 ) -> Result<AlignedPipelineResult, String> {
@@ -1011,16 +1144,15 @@ pub async fn pipeline_align_and_diarize(
         .filter(|s| !s.is_empty() && !is_unc_windows_path(s))
         .map(|base| {
             let base_p = std::path::PathBuf::from(base);
-            let stem = std::path::Path::new(&audio_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("job");
-            let safe_stem: String = stem
-                .chars()
-                .map(|c| if c.is_ascii_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
-                .collect();
-            let key = format!("{}_{}", safe_stem, fnv1a_hex8(&audio_path));
+            let explicit_id = project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'));
+            let key = if let Some(pid) = explicit_id {
+                pid.to_string()
+            } else {
+                crate::pipeline::job::compute_job_id(std::path::Path::new(&audio_path))
+            };
             base_p.join("_work").join(key).join("alignment")
         });
 
@@ -1052,12 +1184,16 @@ pub async fn pipeline_align_and_diarize(
         _ => "zh",
     };
 
-    let transcript_payload = if let Some(ref segs) = segments {
-        if !segs.is_empty() {
-            serde_json::json!({ "text": trimmed_text, "segments": segs })
-        } else {
-            serde_json::json!({ "text": trimmed_text })
-        }
+    let effective_segments: Option<Vec<AlignInputSegment>> = match segments {
+        Some(segs) if !segs.is_empty() => Some(segs),
+        _ => work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_unc_windows_path(s))
+            .and_then(|base| load_saved_asr_segments(std::path::Path::new(base), &audio_path)),
+    };
+    let transcript_payload = if let Some(ref segs) = effective_segments {
+        serde_json::json!({ "text": trimmed_text, "segments": segs })
     } else {
         serde_json::json!({ "text": trimmed_text })
     };
@@ -1723,7 +1859,33 @@ pub fn project_get_state(
         return Ok(None);
     };
     let docker_alive = has_active_css_asr_docker_container();
-    if crate::pipeline::job::recover_interrupted_stages(&mut state, docker_alive) {
+    let mut dirty = crate::pipeline::job::recover_interrupted_stages(&mut state, docker_alive);
+
+    // Sync pending stage indicators with real verified artifact files on disk
+    let mut mark_if_file = |stage_key: &str, path: std::path::PathBuf| {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() && meta.len() > 0 {
+                if let Some(rec) = state.stages.get_mut(stage_key) {
+                    if rec.status == crate::pipeline::job::StageStatus::Pending {
+                        rec.status = crate::pipeline::job::StageStatus::Completed;
+                        rec.output_path = Some(path.to_string_lossy().to_string());
+                        dirty = true;
+                    }
+                }
+            }
+        }
+    };
+    let align_wav = project_dir.join("alignment").join("input_16k.wav");
+    if align_wav.is_file() {
+        mark_if_file("audio_extract", align_wav);
+    } else if audio.is_file() && audio.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+        mark_if_file("audio_extract", audio.to_path_buf());
+    }
+    mark_if_file("diarization", project_dir.join("alignment").join("speakers.rttm"));
+    mark_if_file("chunks", project_dir.join("chunks.json"));
+    mark_if_file("alignment", project_dir.join("alignment").join("alignment.json"));
+
+    if dirty {
         let _ = crate::pipeline::job::save_project_state(&project_dir, &mut state);
     }
     Ok(Some(state))

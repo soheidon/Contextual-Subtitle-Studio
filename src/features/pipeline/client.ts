@@ -180,6 +180,7 @@ export function pipelineAlignAndDiarize(args: {
   text: string;
   language: string;
   workDir?: string;
+  projectId?: string;
   segments?: Array<{ startSecs: number; endSecs: number; text: string; chunkId?: string }>;
   resume?: boolean;
 }): Promise<AlignedPipelineResult> {

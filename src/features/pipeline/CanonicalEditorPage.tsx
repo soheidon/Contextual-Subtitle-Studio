@@ -615,8 +615,9 @@ export function CanonicalEditorPage() {
           } catch (e) {
             setNotice({
               type: "err",
-              text: `自動時刻合わせに失敗したため、暫定時刻で補正を続行します: ${String(e)}`,
+              text: `自動時刻合わせ（Forced Aligner）に失敗したため、自動処理を停止しました。暫定時刻での字幕生成は行いません。再試行するか、手動で補正してください: ${String(e)}`,
             });
+            return;
           } finally {
             setAligning(false);
           }

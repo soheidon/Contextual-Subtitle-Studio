@@ -429,6 +429,7 @@ export function TranscribePage() {
         text1 = res1.text;
         segs1 = res1.segments;
         setResult1(text1);
+        text2 = useTranscribeInputStore.getState().lastResult2;
         setSegments(segs1);
       } else if (onlySlot === "asr_2") {
         setStatusMessage(`ASR 2 のみ再実行中: ${opt2.label}`);
@@ -436,6 +437,26 @@ export function TranscribePage() {
         text2 = res2.text;
         segs2 = res2.segments;
         setResult2(text2);
+        text1 = useTranscribeInputStore.getState().lastResult1;
+        if (!text1.trim() && trimmedWorkDir) {
+          try {
+            const pState = await invoke<{ stages?: Record<string, { outputPath?: string | null }> } | null>(
+              "project_get_state",
+              { workDir: trimmedWorkDir, audioPath },
+            );
+            const asr1Path = pState?.stages?.asr_1?.outputPath;
+            if (asr1Path) {
+              const raw1 = await invoke<string>("read_context_text_file", { path: asr1Path });
+              const parsed1 = JSON.parse(raw1) as { text?: string };
+              if (typeof parsed1.text === "string" && parsed1.text.trim()) {
+                text1 = parsed1.text.trim();
+                setResult1(text1);
+              }
+            }
+          } catch {
+            // Keep existing empty fallback if saved asr_1 artifact cannot be read.
+          }
+        }
         setSegments(anchorEngine === "2" ? segs2 : segs1);
       } else if (mode === "single") {
         const res1 = await runSingleEngine(opt1, audioPath, runOpts);
@@ -607,9 +628,38 @@ export function TranscribePage() {
         workDir={workDir}
         audioPath={audioPath}
         running={running}
-        onResumeStage={(stageId, cascade) => {
+        onResumeStage={(stageId, cascade, projState) => {
           if (stageId === "alignment") {
-            navigate("/editor");
+            void (async () => {
+              try {
+                const asr1Path = projState.stages["asr_1"]?.outputPath;
+                const asr2Path = projState.stages["asr_2"]?.outputPath;
+                if (asr1Path) {
+                  const raw1 = await invoke<string>("read_context_text_file", { path: asr1Path });
+                  const parsed1 = JSON.parse(raw1) as { text?: string; language?: string };
+                  if (typeof parsed1.text === "string" && parsed1.text.trim()) {
+                    setResult1(parsed1.text.trim());
+                  }
+                  if (typeof parsed1.language === "string" && parsed1.language.trim()) {
+                    setLanguage(parsed1.language.trim());
+                  }
+                }
+                if (asr2Path) {
+                  const raw2 = await invoke<string>("read_context_text_file", { path: asr2Path });
+                  const parsed2 = JSON.parse(raw2) as { text?: string };
+                  if (typeof parsed2.text === "string" && parsed2.text.trim()) {
+                    setResult2(parsed2.text.trim());
+                  }
+                }
+                addLog("info", "文字起こし", `保存済み ASR 結果を読み込みました (project=${projState.projectId})`);
+                if (cascade) {
+                  setAutoCorrectPending(true);
+                }
+              } catch (e) {
+                addLog("error", "文字起こし", `保存済み ASR 結果の読み込みに失敗: ${String(e)}`);
+              }
+              navigate("/editor");
+            })();
             return;
           }
           if (stageId === "asr_1" || stageId === "asr_2") {
