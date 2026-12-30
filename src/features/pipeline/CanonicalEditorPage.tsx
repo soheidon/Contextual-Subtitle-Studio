@@ -105,13 +105,38 @@ function stripPunct(s: string): string {
   return s.replace(/[\s，。！？；：、,.!?;:"'「」『』（）()—\-…·]+/g, "");
 }
 
+function splitLongUtteranceAtComma(sentence: string, maxChars = 22): string[] {
+  if (sentence.length <= maxChars) return [sentence];
+  const clauses = sentence.split(/(?<=[，,、])/).map((c) => c.trim()).filter(Boolean);
+  if (clauses.length <= 1) return [sentence];
+  const chunks: string[] = [];
+  let buf = "";
+  for (const clause of clauses) {
+    if (buf && buf.length + clause.length > maxChars) {
+      chunks.push(buf);
+      buf = clause;
+    } else {
+      buf += clause;
+    }
+  }
+  if (buf) {
+    if (chunks.length > 0 && buf.length <= 4) {
+      chunks[chunks.length - 1] += buf;
+    } else {
+      chunks.push(buf);
+    }
+  }
+  return chunks.length > 0 ? chunks : [sentence];
+}
+
 function splitUtterances(text: string): string[] {
   const normalized = text.replace(/\r\n/g, "\n").trim();
   if (!normalized) return [];
   const parts = normalized
     .split(/(?<=[。！？!?；;])\s*|\n+/)
     .map((p) => p.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .flatMap((p) => splitLongUtteranceAtComma(p, 22));
   return parts.length > 0 ? parts : [normalized];
 }
 
@@ -212,6 +237,7 @@ export function CanonicalEditorPage() {
   const clearCorrectionHistoryEntry = useTranscribeInputStore((s) => s.clearCorrectionHistoryEntry);
   const clearAllCorrectionHistory = useTranscribeInputStore((s) => s.clearAllCorrectionHistory);
   const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
+  const setAutoTranslatePending = useTranscribeInputStore((s) => s.setAutoTranslatePending);
 
   const [editedMap, setEditedMap] = useState<Record<string, string>>({});
   const [aligning, setAligning] = useState(false);
@@ -500,6 +526,7 @@ export function CanonicalEditorPage() {
         text: `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`,
       });
       if (autoNavigateOnComplete) {
+        setAutoTranslatePending(true);
         navigate("/subtitles");
       }
     } catch (e) {
@@ -524,10 +551,55 @@ export function CanonicalEditorPage() {
   const totalCount = canonicalDoc.segments.length;
 
   useEffect(() => {
-    if (!autoCorrectPending || !hasContent || batchCorrecting || scenes.length === 0) return;
+    if (!autoCorrectPending || !hasContent || batchCorrecting || aligning || scenes.length === 0) return;
     setAutoCorrectPending(false);
-    void runSceneBatchCorrection(scenes, "自動LLM補正", true);
-  }, [autoCorrectPending, batchCorrecting, hasContent, scenes, setAutoCorrectPending]);
+
+    const runAutoPipeline = async () => {
+      let targetScenes = scenes;
+      if (audioPath && alignedSegments.length === 0) {
+        setAligning(true);
+        setNotice({ type: "ok", text: "話者分離＋実測時刻合わせ（Forced Aligner）を実行中..." });
+        try {
+          const res = await pipelineAlignAndDiarize({
+            audioPath,
+            text: canonicalDoc.segments.map((s) => s.text).join(""),
+            language: lastLanguage || "zh-CN",
+          });
+          setAlignedSegments(res.segments);
+          const freshSegs: TranscriptSegment[] = res.segments.map((a, idx) => ({
+            id: a.id,
+            start: a.startMs / 1000,
+            end: Math.max(a.startMs / 1000 + 0.2, a.endMs / 1000),
+            speaker: a.speakerId,
+            originalSpeaker: a.speakerId,
+            text: a.text,
+            originalText: a.text,
+            sourceEngine: engine1,
+            sourceSegmentId: String(idx + 1),
+            sourceRunId: null,
+            status: "raw",
+          }));
+          if (freshSegs.length > 0) {
+            targetScenes = groupSegmentsIntoScenes(freshSegs);
+          }
+          setNotice({
+            type: "ok",
+            text: `実測時刻を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。続いて自動LLM補正を開始します...`,
+          });
+        } catch (e) {
+          setNotice({
+            type: "err",
+            text: `自動時刻合わせに失敗したため、暫定時刻で補正を続行します: ${String(e)}`,
+          });
+        } finally {
+          setAligning(false);
+        }
+      }
+      await runSceneBatchCorrection(targetScenes, "自動LLM補正", true);
+    };
+
+    void runAutoPipeline();
+  }, [alignedSegments.length, aligning, audioPath, autoCorrectPending, batchCorrecting, canonicalDoc.segments, engine1, hasContent, lastLanguage, scenes, setAlignedSegments, setAutoCorrectPending]);
   const handleLoadJson = async () => {
     setNotice(null);
     try {

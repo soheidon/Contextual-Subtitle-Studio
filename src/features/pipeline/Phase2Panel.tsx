@@ -28,12 +28,37 @@ export interface Phase2PanelProps {
   onMaxCpsChange?: (next: number) => void;
 }
 
+function splitLongLineAtComma(sentence: string, maxChars = 22): string[] {
+  if (sentence.length <= maxChars) return [sentence];
+  const clauses = sentence.split(/(?<=[，,、])/).map((c) => c.trim()).filter(Boolean);
+  if (clauses.length <= 1) return [sentence];
+  const chunks: string[] = [];
+  let buf = "";
+  for (const clause of clauses) {
+    if (buf && buf.length + clause.length > maxChars) {
+      chunks.push(buf);
+      buf = clause;
+    } else {
+      buf += clause;
+    }
+  }
+  if (buf) {
+    if (chunks.length > 0 && buf.length <= 4) {
+      chunks[chunks.length - 1] += buf;
+    } else {
+      chunks.push(buf);
+    }
+  }
+  return chunks.length > 0 ? chunks : [sentence];
+}
+
 function splitLinesForTranslation(text: string): string[] {
   return text
     .replace(/\r\n/g, "\n")
     .split(/(?<=[。！？!?；;])\s*|\n+/)
     .map((l) => l.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .flatMap((l) => splitLongLineAtComma(l, 22));
 }
 
 function buildCharactersHint(characters: Character[]): string {
@@ -146,9 +171,12 @@ function parseTranslatedItemsJson(raw: string): Record<string, string> {
  */
 export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) {
   const lastLanguage = useTranscribeInputStore((s) => s.lastLanguage);
+  const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
   const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
   const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
   const correctionHistory = useTranscribeInputStore((s) => s.correctionHistory);
+  const autoTranslatePending = useTranscribeInputStore((s) => s.autoTranslatePending);
+  const setAutoTranslatePending = useTranscribeInputStore((s) => s.setAutoTranslatePending);
   const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
 
   const characters = useDictionaryStore((s) => s.characters);
@@ -226,12 +254,22 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
       }));
     }
     const lines = splitLinesForTranslation(lastResult1);
+    const totalChars = lines.reduce((sum, l) => sum + Math.max(1, l.length), 0);
+    const effectiveDuration = durationSecs && durationSecs > 0 ? durationSecs : Math.max(lines.length * 3, 1);
+    let cursor = 0;
     return lines.map((line, i) => {
       const id = `seg-${String(i + 1).padStart(6, "0")}`;
+      const share = (Math.max(1, line.length) / Math.max(1, totalChars)) * effectiveDuration;
+      const startSecs = cursor;
+      const endSecs =
+        i === lines.length - 1
+          ? effectiveDuration
+          : Math.min(effectiveDuration, cursor + Math.max(0.8, share));
+      cursor = endSecs;
       return {
         id,
-        startMs: i * 3000,
-        endMs: (i + 1) * 3000,
+        startMs: Math.round(startSecs * 1000),
+        endMs: Math.round(Math.max(startSecs + 0.2, endSecs) * 1000),
         speakerId: null,
         text: correctionHistory[id]?.afterText ?? line,
       };
@@ -447,6 +485,13 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
     }
   };
 
+  useEffect(() => {
+    if (!autoTranslatePending || busy || !lastResult1.trim()) return;
+    if (translationBackend === "ollama" && !selectedPreset) return;
+    setAutoTranslatePending(false);
+    void handleTranslateJa();
+  }, [autoTranslatePending, busy, lastResult1, selectedPreset, setAutoTranslatePending, translationBackend]);
+
   return (
     <section
       className="section-card"
@@ -475,7 +520,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         <span style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
           コンパクト化エンジン
         </span>
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
           <EngineSelector
             labelPrefix="コンパクト化"
             value={compactSel}
@@ -485,10 +530,10 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
           />
           <label
             style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 12,
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+              fontSize: 11,
               color: "var(--on-surface-variant)",
               whiteSpace: "nowrap",
             }}
@@ -504,7 +549,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
               value={effectiveMaxCps}
               disabled={busy}
               onChange={(e) => updateMaxCps(Number(e.target.value))}
-              style={{ width: 72 }}
+              style={{ width: 82 }}
             />
           </label>
           <button

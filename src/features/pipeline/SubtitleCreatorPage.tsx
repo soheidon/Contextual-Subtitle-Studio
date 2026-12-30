@@ -203,14 +203,18 @@ export function SubtitleCreatorPage() {
     const safeJpMaxLines = Math.max(1, jpMaxLines);
     const safeSrcMaxChars = Math.max(8, srcMaxChars);
     if (translatedCues.length > 0) {
-      return translatedCues.map((c, idx) => ({
-        index: idx + 1,
-        startSecs: c.startMs / 1000,
-        endSecs: c.endMs / 1000,
-        speakerId: c.speakerId,
-        text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
-        sourceText: c.sourceText,
-      }));
+      const hasMatchingAligned = alignedSegments.length === translatedCues.length;
+      return translatedCues.map((c, idx) => {
+        const a = hasMatchingAligned ? alignedSegments[idx] : undefined;
+        return {
+          index: idx + 1,
+          startSecs: (a ? a.startMs : c.startMs) / 1000,
+          endSecs: (a ? a.endMs : c.endMs) / 1000,
+          speakerId: a ? a.speakerId : c.speakerId,
+          text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
+          sourceText: c.sourceText,
+        };
+      });
     }
     if (alignedSegments.length > 0) {
       return alignedSegments.map((s, idx) => ({

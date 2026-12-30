@@ -103,6 +103,7 @@ interface TranscribeInputState {
   translatedCues: TranslatedCueItem[];
   correctionHistory: Record<string, CorrectionHistoryEntry>;
   autoCorrectPending: boolean;
+  autoTranslatePending: boolean;
   isTranscribing: boolean;
   transcribeStatusMessage: string | null;
   transcribeError: string | null;
@@ -128,6 +129,7 @@ interface TranscribeInputState {
   clearCorrectionHistoryEntry: (segmentId: string) => void;
   clearAllCorrectionHistory: () => void;
   setAutoCorrectPending: (pending: boolean) => void;
+  setAutoTranslatePending: (pending: boolean) => void;
   setIsTranscribing: (running: boolean) => void;
   setTranscribeStatusMessage: (msg: string | null) => void;
   setTranscribeError: (err: string | null) => void;
@@ -155,6 +157,7 @@ const INITIAL_STATE = {
   translatedCues: [] as TranslatedCueItem[],
   correctionHistory: {} as Record<string, CorrectionHistoryEntry>,
   autoCorrectPending: false,
+  autoTranslatePending: false,
   isTranscribing: false,
   transcribeStatusMessage: null as string | null,
   transcribeError: null as string | null,
@@ -198,6 +201,7 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
     }),
   clearAllCorrectionHistory: () => set({ correctionHistory: {} }),
   setAutoCorrectPending: (autoCorrectPending) => set({ autoCorrectPending }),
+  setAutoTranslatePending: (autoTranslatePending) => set({ autoTranslatePending }),
   setIsTranscribing: (isTranscribing) => set({ isTranscribing }),
   setTranscribeStatusMessage: (transcribeStatusMessage) => set({ transcribeStatusMessage }),
   setTranscribeError: (transcribeError) => set({ transcribeError }),
@@ -209,6 +213,7 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
       translatedCues: [],
       correctionHistory: {},
       autoCorrectPending: false,
+      autoTranslatePending: false,
       isTranscribing: false,
       transcribeStatusMessage: null,
       transcribeError: null,

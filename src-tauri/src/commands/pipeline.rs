@@ -702,6 +702,53 @@ pub struct AlignedPipelineResult {
     pub interpolated_tokens: usize,
 }
 
+fn split_long_sentence_at_comma(sentence: String, max_chars: usize) -> Vec<String> {
+    if sentence.chars().count() <= max_chars {
+        return vec![sentence];
+    }
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    for ch in sentence.chars() {
+        cur.push(ch);
+        if matches!(ch, '，' | ',' | '、') {
+            let t = cur.trim().to_string();
+            if !t.is_empty() {
+                clauses.push(t);
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        clauses.push(tail);
+    }
+    if clauses.len() <= 1 {
+        return vec![sentence];
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut buf = String::new();
+    for clause in clauses {
+        if !buf.is_empty() && buf.chars().count() + clause.chars().count() > max_chars {
+            chunks.push(buf);
+            buf = clause;
+        } else {
+            buf.push_str(&clause);
+        }
+    }
+    if !buf.is_empty() {
+        if let Some(last) = chunks.last_mut() {
+            if buf.chars().count() <= 4 {
+                last.push_str(&buf);
+            } else {
+                chunks.push(buf);
+            }
+        } else {
+            chunks.push(buf);
+        }
+    }
+    if chunks.is_empty() { vec![sentence] } else { chunks }
+}
+
 fn split_sentences_for_align(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut buf = String::new();
@@ -709,7 +756,7 @@ fn split_sentences_for_align(text: &str) -> Vec<String> {
         if ch == '\n' {
             let t = buf.trim().to_string();
             if !t.is_empty() {
-                out.push(t);
+                out.extend(split_long_sentence_at_comma(t, 22));
             }
             buf.clear();
             continue;
@@ -718,14 +765,14 @@ fn split_sentences_for_align(text: &str) -> Vec<String> {
         if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';') {
             let t = buf.trim().to_string();
             if !t.is_empty() {
-                out.push(t);
+                out.extend(split_long_sentence_at_comma(t, 22));
             }
             buf.clear();
         }
     }
     let tail = buf.trim().to_string();
     if !tail.is_empty() {
-        out.push(tail);
+        out.extend(split_long_sentence_at_comma(tail, 22));
     }
     out
 }
