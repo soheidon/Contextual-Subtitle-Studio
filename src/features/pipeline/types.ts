@@ -224,12 +224,20 @@ export interface ComplementaryErrorReport {
   overCorrectionRate: number | null;
 }
 
+export type TimestampSource =
+  | "forced_alignment"
+  | "native_asr"
+  | "manual"
+  | "estimated"
+  | "unresolved";
+
 export interface AlignedUtterance {
   id: string;
   startMs: number;
   endMs: number;
   speakerId: string | null;
   text: string;
+  timestampSource?: TimestampSource;
 }
 
 export interface AlignedPipelineResult {

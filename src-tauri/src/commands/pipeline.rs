@@ -691,6 +691,12 @@ pub struct AlignedUtterance {
     pub end_ms: u64,
     pub speaker_id: Option<String>,
     pub text: String,
+    #[serde(default = "default_timestamp_source")]
+    pub timestamp_source: String,
+}
+
+fn default_timestamp_source() -> String {
+    "forced_alignment".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -835,6 +841,12 @@ fn align_sentences_with_tokens_and_speakers(
                 tok_idx += 1;
             }
 
+            let timestamp_source = if start_ms.is_some() {
+                "forced_alignment"
+            } else {
+                "unresolved"
+            }
+            .to_string();
             let s = start_ms.unwrap_or(last_end);
             let e = end_ms.unwrap_or(s + 1500).max(s + 200);
             last_end = e;
@@ -845,6 +857,7 @@ fn align_sentences_with_tokens_and_speakers(
                 end_ms: e,
                 speaker_id,
                 text: sent,
+                timestamp_source,
             }
         })
         .collect()

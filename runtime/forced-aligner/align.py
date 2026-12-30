@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
 """Forced alignment runner for Qwen/Qwen3-ForcedAligner-0.6B.
 
-Preserves all characters by interpolating timestamps for occasional 0ms boundary/initial
-tokens returned by the model instead of dropping them.
+Features:
+- Aligns per-chunk using paired ASR chunks (`segments[]`: startSecs/endSecs/text)
+  so audio and transcript NEVER drift by character-proportional splitting.
+- Fails closed on >150s audio without paired chunk transcripts.
+- GPU-forced (`cuda:0`, bf16/fp16; no silent CPU fallback).
+- Single model load reused across all chunks.
+- Per-chunk atomic persistence (`--chunk-dir`) and crash-safe resume (`--resume`).
+- Explicit timestamp provenance (`forced_alignment` / `estimated` / `unresolved`).
+- Preserves all characters by interpolating 0ms tokens instead of dropping them.
 """
 import argparse
 import json
+import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+import soundfile as sf
+
+MAX_SINGLE_PASS_SECS = 150.0
 
 
 def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -27,6 +42,7 @@ def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]
     for i, tok in enumerate(out):
         if is_valid(tok):
             tok["interpolated"] = False
+            tok["timestampSource"] = "forced_alignment"
             continue
 
         prev_idx = next((idx for idx in reversed(valid_indices) if idx < i), None)
@@ -43,7 +59,6 @@ def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]
             tok["startMs"] = max(0, s)
             tok["endMs"] = max(tok["startMs"] + 1, e)
         elif next_idx is not None:
-            # Leading 0ms token(s): anchor right before the first valid token.
             first_start = out[next_idx]["startMs"]
             dist = next_idx - i
             est_dur = 120
@@ -52,7 +67,6 @@ def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]
             tok["startMs"] = s
             tok["endMs"] = max(s + 1, e)
         elif prev_idx is not None:
-            # Trailing 0ms token(s): anchor right after the last valid token.
             last_end = out[prev_idx]["endMs"]
             dist = i - prev_idx
             est_dur = 120
@@ -62,27 +76,26 @@ def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]
             tok["endMs"] = e
 
         tok["interpolated"] = True
+        tok["timestampSource"] = "estimated"
 
     return out
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True, help="Path to 16kHz mono PCM WAV")
-    parser.add_argument("--transcript", required=True, help="Path to JSON containing text/segments")
-    parser.add_argument("--output", required=True, help="Path to output AlignmentResult JSON")
-    parser.add_argument("--language", default="zh")
-    parser.add_argument("--model", default="Qwen/Qwen3-ForcedAligner-0.6B")
-    args = parser.parse_args()
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
-    from qwen_asr import Qwen3ForcedAligner
 
-    src = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
-    text = src.get("text", "")
-    lang_map = {"zh": "Chinese", "yue": "Cantonese", "ko": "Korean", "ja": "Japanese"}
-    aligner = Qwen3ForcedAligner.from_pretrained(args.model, device_map="auto")
-    aligned = aligner.align(audio=args.input, text=text, language=lang_map.get(args.language, "Chinese"))
-
+def align_one_segment(
+    aligner,
+    wav_path: str,
+    text: str,
+    lang_label: str,
+    offset_ms: int,
+) -> tuple[list[dict[str, Any]], int]:
+    aligned = aligner.align(audio=wav_path, text=text, language=lang_label)
     raw_tokens: list[dict[str, Any]] = []
     if aligned and len(aligned) > 0:
         for item in aligned[0]:
@@ -94,19 +107,177 @@ def main() -> None:
                     "confidence": None,
                 }
             )
-
     tokens = interpolate_zero_tokens(raw_tokens)
     interpolated_count = sum(1 for t in tokens if t.get("interpolated"))
+    # Shift relative chunk times to absolute episode timeline.
+    for tok in tokens:
+        tok["startMs"] += offset_ms
+        tok["endMs"] += offset_ms
+    return tokens, interpolated_count
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True, help="Path to 16kHz mono PCM WAV")
+    parser.add_argument("--transcript", required=True, help="Path to JSON containing segments[] or short text")
+    parser.add_argument("--output", required=True, help="Path to output AlignmentResult JSON")
+    parser.add_argument("--language", default="zh")
+    parser.add_argument("--model", default="Qwen/Qwen3-ForcedAligner-0.6B")
+    parser.add_argument("--chunk-dir", default="", help="Optional per-chunk persistence directory")
+    parser.add_argument("--resume", action="store_true", help="Skip completed chunks in --chunk-dir")
+    args = parser.parse_args()
+
+    import torch
+    from qwen_asr import Qwen3ForcedAligner
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU が利用できません。CPU フォールバックは禁止されています。")
+
+    src = json.loads(Path(args.transcript).read_text(encoding="utf-8"))
+    segments = [
+        s for s in (src.get("segments") or [])
+        if isinstance(s, dict) and "startSecs" in s and "endSecs" in s
+    ]
+    out_path = Path(args.output)
+    chunk_dir = Path(args.chunk_dir) if args.chunk_dir else out_path.parent / f"{out_path.stem}_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+
+    audio, sr = sf.read(str(args.input), dtype="float32")
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+    total_dur_secs = len(audio) / max(1, sr)
+
+    if not segments and total_dur_secs > MAX_SINGLE_PASS_SECS:
+        raise RuntimeError(
+            f"長尺音声（{total_dur_secs:.1f}s > {MAX_SINGLE_PASS_SECS:.0f}s）に対してチャンク対応テキスト（segments[]）がありません。"
+            "文字数比例による分割は禁止されています。"
+        )
+
+    lang_map = {"zh": "Chinese", "yue": "Cantonese", "ko": "Korean", "ja": "Japanese"}
+    lang_label = lang_map.get(args.language, "Chinese")
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    t_load0 = time.monotonic()
+    print(f"[INFO] Loading {args.model} on cuda:0 ({dtype})...", file=sys.stderr, flush=True)
+    aligner = Qwen3ForcedAligner.from_pretrained(args.model, dtype=dtype, device_map="cuda:0")
+    load_secs = time.monotonic() - t_load0
+    print(f"[INFO] Loaded in {load_secs:.2f}s", file=sys.stderr, flush=True)
+
+    all_tokens: list[dict[str, Any]] = []
+    total_interpolated = 0
+    unresolved_chunks = 0
+    resumed_count = 0
+
+    if not segments:
+        text = (src.get("text") or "").strip()
+        if text:
+            all_tokens, total_interpolated = align_one_segment(
+                aligner, args.input, text, lang_label, 0
+            )
+    else:
+        total = len(segments)
+        start_wall = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for idx, seg in enumerate(segments, start=1):
+                cid = seg.get("chunkId") or f"chunk-{idx:04d}"
+                start_sec = max(0.0, float(seg["startSecs"]))
+                end_sec = min(total_dur_secs, float(seg["endSecs"]))
+                text = (seg.get("rawText") or seg.get("text") or "").strip()
+                c_path = chunk_dir / f"{cid}.json"
+
+                if args.resume and c_path.exists():
+                    try:
+                        existing = json.loads(c_path.read_text(encoding="utf-8"))
+                        if existing.get("status") == "ok":
+                            all_tokens.extend(existing.get("tokens") or [])
+                            total_interpolated += int(existing.get("interpolatedCount", 0))
+                            resumed_count += 1
+                            continue
+                    except Exception:
+                        pass
+
+                if not text or end_sec <= start_sec:
+                    write_json_atomic(c_path, {
+                        "chunkId": cid,
+                        "status": "ok",
+                        "interpolatedCount": 0,
+                        "tokens": [],
+                    })
+                    continue
+
+                s0 = max(0, int(round(start_sec * sr)))
+                s1 = min(len(audio), int(round(end_sec * sr)))
+                chunk_wav = tmp_dir / f"{cid}.wav"
+                sf.write(str(chunk_wav), audio[s0:s1], sr, subtype="PCM_16")
+                offset_ms = int(round(start_sec * 1000))
+
+                try:
+                    toks, interp = align_one_segment(
+                        aligner, str(chunk_wav), text, lang_label, offset_ms
+                    )
+                    if not toks:
+                        unresolved_chunks += 1
+                        rec = {
+                            "chunkId": cid,
+                            "status": "unresolved",
+                            "timestampSource": "unresolved",
+                            "text": text,
+                            "startSecs": round(start_sec, 3),
+                            "endSecs": round(end_sec, 3),
+                            "interpolatedCount": 0,
+                            "tokens": [],
+                        }
+                    else:
+                        rec = {
+                            "chunkId": cid,
+                            "status": "ok",
+                            "timestampSource": "forced_alignment",
+                            "startSecs": round(start_sec, 3),
+                            "endSecs": round(end_sec, 3),
+                            "interpolatedCount": interp,
+                            "tokens": toks,
+                        }
+                        all_tokens.extend(toks)
+                        total_interpolated += interp
+                except Exception as exc:
+                    unresolved_chunks += 1
+                    print(f"[WARN] Align failed for {cid}: {exc}", file=sys.stderr, flush=True)
+                    rec = {
+                        "chunkId": cid,
+                        "status": "unresolved",
+                        "timestampSource": "unresolved",
+                        "text": text,
+                        "startSecs": round(start_sec, 3),
+                        "endSecs": round(end_sec, 3),
+                        "error": str(exc),
+                        "interpolatedCount": 0,
+                        "tokens": [],
+                    }
+                write_json_atomic(c_path, rec)
+                elapsed = time.monotonic() - start_wall
+                eta = (elapsed / idx) * max(0, total - idx)
+                print(
+                    f"[PROGRESS] engine=forced-aligner chunk={idx}/{total} "
+                    f"elapsed={elapsed:.1f} eta={eta:.1f} resumed={resumed_count}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    # Sort tokens stably by startMs to guard against tiny overlap inversions across chunks.
+    all_tokens.sort(key=lambda t: (t["startMs"], t["endMs"]))
 
     payload = {
         "modelId": args.model,
         "language": args.language,
-        "interpolatedCount": interpolated_count,
-        "tokens": tokens,
+        "timestampSource": "forced_alignment",
+        "loadSecs": round(load_secs, 3),
+        "chunkCount": len(segments),
+        "resumedCount": resumed_count,
+        "unresolvedChunks": unresolved_chunks,
+        "interpolatedCount": total_interpolated,
+        "tokens": all_tokens,
     }
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json_atomic(out_path, payload)
 
 
 if __name__ == "__main__":

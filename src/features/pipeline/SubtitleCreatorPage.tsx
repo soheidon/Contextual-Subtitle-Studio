@@ -249,6 +249,21 @@ export function SubtitleCreatorPage() {
   const handleExport = async (fmt: "srt" | "ass", targetLang: "source" | "jp") => {
     if (cues.length === 0) return;
     if (targetLang === "jp" && translatedCues.length === 0) return;
+    const isProvisional =
+      alignedSegments.length === 0 ||
+      alignedSegments.some((s) => s.timestampSource === "estimated" || s.timestampSource === "unresolved");
+    if (isProvisional) {
+      const ok = window.confirm(
+        "実測タイムスタンプ（Forced Aligner）が未取得または暫定時刻を含みます。\n動画と大きくズレる可能性がありますが、参考用の暫定字幕として書き出しますか？",
+      );
+      if (!ok) {
+        setNotice({
+          type: "err",
+          text: "暫定タイムスタンプのため正式字幕の出力を中止しました。正本編集画面で Forced Aligner を実行してください。",
+        });
+        return;
+      }
+    }
     setNotice(null);
     const stem = (audioPath.split(/[/\\]/).pop() || "subtitles").replace(/\.[^.]+$/, "");
     const rawLang = (lastLanguage || "zh").trim().toLowerCase();
