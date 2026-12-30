@@ -35,8 +35,6 @@ const ASR_ENGINE_OPTIONS: AsrEngineOption[] = [
   { id: "firered-asr2-aed", label: "FireRedASR2-AED", kind: "local", languages: ["zh-CN", "yue-Hant-HK"] },
   { id: "cohere-transcribe2", label: "Cohere Transcribe 2 (2B)", kind: "local", languages: ["zh-CN", "ko-KR"] },
   { id: "glm-asr-nano", label: "GLM-ASR-Nano-2512 (1.5B)", kind: "local", languages: ["zh-CN", "yue-Hant-HK"] },
-  { id: "cohere-transcribe2-nano", label: "Cohere Transcribe 2 Nano (0.45B)", kind: "local", languages: ["zh-CN", "ko-KR"] },
-  { id: "sensevoice", label: "SenseVoiceSmall (0.23B)", kind: "local", languages: ["zh-CN", "yue-Hant-HK", "ko-KR"] },
   { id: "qwen3-asr-ko", label: "TeamUNIVA Qwen3-ASR-1.7B-Ko", kind: "local", languages: ["ko-KR"] },
   { id: "whisper-medium-komixv2", label: "Whisper-medium-komixv2", kind: "local", languages: ["ko-KR"] },
   { id: "google-stt", label: "Google Cloud STT", kind: "google", defaultModel: "chirp_2" },
@@ -209,7 +207,26 @@ export function TranscribePage() {
   const clearAllCorrectionHistory = useTranscribeInputStore((s) => s.clearAllCorrectionHistory);
   const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
   const setResult2 = useTranscribeInputStore((s) => s.setLastResult2);
-  const [, setSegments] = useState<TranscriptDocument["segments"]>([]);
+  const [segments, setSegments] = useState<TranscriptDocument["segments"]>([]);
+  void segments;
+
+  useEffect(() => {
+    const deprecated = new Set(["cohere-transcribe2-nano", "sensevoice"]);
+    const fallbackFor = (lang: string, slot: 1 | 2) => {
+      if (slot === 1) return "qwen3-asr";
+      return lang === "yue-Hant-HK" ? "glm-asr-nano" : "cohere-transcribe2";
+    };
+    if (deprecated.has(engine1)) {
+      const next = fallbackFor(language, 1);
+      setEngine1(next);
+      addLog("info", "文字起こし", `サポート終了モデル (${engine1}) を ${next} へ移行しました`);
+    }
+    if (deprecated.has(engine2)) {
+      const next = fallbackFor(language, 2);
+      setEngine2(next);
+      addLog("info", "文字起こし", `サポート終了モデル (${engine2}) を ${next} へ移行しました`);
+    }
+  }, [addLog, engine1, engine2, language, setEngine1, setEngine2]);
   const [chunkProgress, setChunkProgress] = useState<{
     engine: string;
     chunk: number;

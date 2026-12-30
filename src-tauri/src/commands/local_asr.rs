@@ -141,18 +141,6 @@ fn default_engine_defs() -> Vec<(&'static str, &'static str, &'static str, &'sta
             "zai-org/GLM-ASR-Nano-2512",
             "1.0.0",
         ),
-        (
-            "cohere-transcribe2-nano",
-            "Cohere Transcribe 2 Nano (0.45B)",
-            "CohereLabs/cohere-transcribe-2.0-nano",
-            "1.0.0",
-        ),
-        (
-            "sensevoice",
-            "SenseVoiceSmall (0.23B)",
-            "iic/SenseVoiceSmall",
-            "1.0.0",
-        ),
     ]
 }
 
@@ -1246,8 +1234,6 @@ pub async fn local_asr_transcribe(
         .unwrap_or_else(|| engine.clone());
     let default_batch = if engine == "qwen3-asr" || engine == "qwen3-asr-ko" {
         8
-    } else if engine == "cohere-transcribe2-nano" || engine == "sensevoice" {
-        4
     } else {
         1
     };
@@ -1383,7 +1369,7 @@ mod tests {
     #[test]
     fn test_default_engine_defs_contains_three_engines() {
         let defs = default_engine_defs();
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 7);
         assert!(defs.iter().any(|(id, _, _, _)| *id == "qwen3-asr"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "firered-asr2-aed"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "forced-aligner"));
@@ -1391,8 +1377,8 @@ mod tests {
         assert!(defs.iter().any(|(id, _, _, _)| *id == "whisper-medium-komixv2"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "cohere-transcribe2"));
         assert!(defs.iter().any(|(id, _, _, _)| *id == "glm-asr-nano"));
-        assert!(defs.iter().any(|(id, _, _, _)| *id == "cohere-transcribe2-nano"));
-        assert!(defs.iter().any(|(id, _, _, _)| *id == "sensevoice"));
+        assert!(!defs.iter().any(|(id, _, _, _)| *id == "cohere-transcribe2-nano"));
+        assert!(!defs.iter().any(|(id, _, _, _)| *id == "sensevoice"));
     }
 
     #[test]

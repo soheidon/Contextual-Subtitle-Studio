@@ -54,15 +54,19 @@ function getComputeBadge(imageName: string): { label: string; variantLabel: stri
 function getEngineSubtitle(engineId: string): string {
   switch (engineId) {
     case "qwen3-asr":
-      return "標準中国語・広東語・韓国語 音声認識";
+      return "普通話・広東語・韓国語 / 最速・高安定（45分約0.9分・batch=8）";
     case "firered-asr2-aed":
-      return "標準中国語・広東語（単語時刻・信頼度）";
+      return "普通話・広東語 / 高精度・固有名詞に強い（45分約6.2分）";
     case "forced-aligner":
-      return "タイムスタンプ再アライメント";
+      return "タイムスタンプ再アライメント（Qwen3-ForcedAligner-0.6B）";
     case "qwen3-asr-ko":
-      return "韓国語特化 Qwen3-ASR";
+      return "韓国語特化 Qwen3-ASR-1.7B";
     case "whisper-medium-komixv2":
       return "韓国語特化 Whisper medium";
+    case "cohere-transcribe2":
+      return "普通話・韓国語 / 高精度・高速（45分約1.3分）・Verbatim・10ms時刻対応";
+    case "glm-asr-nano":
+      return "普通話・広東語 / 小声・ささやき声・方言に強い・高速（45分約1.4分）";
     default:
       return "ドラマ音声認識";
   }

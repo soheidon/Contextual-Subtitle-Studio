@@ -68,7 +68,7 @@ describe("LocalAsrSettingsPanel", () => {
     expect(screen.queryByRole("button", { name: "Docker Desktop を起動" })).toBeNull();
     expect(screen.getByText("HF_TOKENは設定済みです")).toBeInTheDocument();
     expect(screen.getByText("Qwen3-ASR-1.7B")).toBeInTheDocument();
-    expect(screen.getByText("標準中国語・広東語・韓国語 音声認識")).toBeInTheDocument();
+    expect(screen.getByText("普通話・広東語・韓国語 / 最速・高安定（45分約0.9分・batch=8）")).toBeInTheDocument();
     expect(screen.getByText("インストール済み（GPU / CUDA）")).toBeInTheDocument();
     expect(screen.getByText("環境バージョン: 1.0.0")).toBeInTheDocument();
     expect(screen.getByText("CUDA 版イメージ（css-asr-*:cu126）を使用します。")).toBeInTheDocument();

@@ -81,26 +81,6 @@ pub fn drama_engine_defs() -> Vec<DramaAsrEngineDef> {
             supports_confidence: false,
             license_note: "MIT".to_string(),
         },
-        DramaAsrEngineDef {
-            engine_id: "cohere-transcribe2-nano".to_string(),
-            display_name: "Cohere Transcribe 2 Nano (0.45B)".to_string(),
-            model_repo: "CohereLabs/cohere-transcribe-2.0-nano".to_string(),
-            phase: PipelinePhase::Phase1A,
-            languages: vec!["zh".to_string(), "ko".to_string()],
-            supports_word_timestamps: true,
-            supports_confidence: false,
-            license_note: "Apache 2.0".to_string(),
-        },
-        DramaAsrEngineDef {
-            engine_id: "sensevoice".to_string(),
-            display_name: "SenseVoiceSmall (0.23B)".to_string(),
-            model_repo: "iic/SenseVoiceSmall".to_string(),
-            phase: PipelinePhase::Phase1A,
-            languages: vec!["zh".to_string(), "yue".to_string(), "ko".to_string()],
-            supports_word_timestamps: true,
-            supports_confidence: false,
-            license_note: "要確認（モデルカード規約）".to_string(),
-        },
     ]
 }
 
