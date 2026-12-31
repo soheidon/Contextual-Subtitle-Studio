@@ -12,6 +12,7 @@ import TranslatePanel from "./components/translation/TranslatePanel";
 import IssueList from "./components/review/IssueList";
 import SettingsPanel from "./components/settings/SettingsPanel";
 import { TranscribePage } from "./features/transcribe";
+import { AutoBatchPage } from "./features/auto-batch";
 import { CanonicalEditorPage, SubtitleCreatorPage } from "./features/pipeline";
 import { useLlmStore } from "./stores/useLlmStore";
 import { useAppLogStore } from "./stores/useAppLogStore";
@@ -50,7 +51,8 @@ function AppShell() {
           {!isTranscribe && (
             <Routes>
               <Route path="/scrape" element={<DramaCharacterScraper />} />
-              <Route path="/" element={<CharacterDictBuilder />} />
+              <Route path="/" element={<AutoBatchPage />} />
+              <Route path="/dict-builder" element={<CharacterDictBuilder />} />
               <Route path="/editor" element={<CanonicalEditorPage />} />
               <Route path="/subtitles" element={<SubtitleCreatorPage />} />
               <Route path="/srt" element={<SrtPage />} />

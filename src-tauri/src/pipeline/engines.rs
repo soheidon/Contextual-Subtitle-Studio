@@ -114,6 +114,27 @@ pub struct Phase1PrerequisitesReport {
     pub docker: ToolAvailability,
 }
 
+fn windows_extra_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            dirs.push(base.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(base.join("Microsoft").join("WindowsApps"));
+            dirs.push(base.join("Programs").join("NeMoSpeech").join("bin"));
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\Docker\Docker\resources\bin"));
+        dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+    }
+    dirs
+}
+
+pub fn resolve_winget_bin() -> String {
+    let found = find_on_path("winget");
+    found.path.unwrap_or_else(|| "winget".to_string())
+}
+
 fn find_on_path(binary_stem: &str) -> ToolAvailability {
     let candidates: Vec<String> = if cfg!(windows) {
         vec![format!("{binary_stem}.exe"), binary_stem.to_string()]
@@ -132,6 +153,19 @@ fn find_on_path(binary_stem: &str) -> ToolAvailability {
                         path: Some(p.to_string_lossy().to_string()),
                     };
                 }
+            }
+        }
+    }
+
+    for dir in windows_extra_bin_dirs() {
+        for cand in &candidates {
+            let p = dir.join(cand);
+            if p.is_file() {
+                return ToolAvailability {
+                    name: binary_stem.to_string(),
+                    found: true,
+                    path: Some(p.to_string_lossy().to_string()),
+                };
             }
         }
     }

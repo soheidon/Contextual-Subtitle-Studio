@@ -17,6 +17,7 @@ pub mod media;
 pub mod metrics;
 pub mod runner;
 pub mod runtime_exec;
+pub mod scene_pipeline;
 pub mod subtitle_export;
 pub mod translation_ext;
 pub mod types;

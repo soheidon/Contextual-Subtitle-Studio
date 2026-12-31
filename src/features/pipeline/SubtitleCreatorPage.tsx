@@ -7,8 +7,9 @@ import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { canApplyCorrectionEntry } from "./CanonicalEditorPage";
 import { getServiceSettings } from "../../lib/tauri";
-import { isUncPath, joinDirPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
+import { joinDirPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
 import { Phase2Panel } from "./Phase2Panel";
+import { renderSharedSubtitles } from "./sharedScenePipeline";
 
 interface PreviewCue {
   index: number;
@@ -77,16 +78,6 @@ function formatSrtTime(secs: number): string {
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
 }
 
-function formatAssTime(secs: number): string {
-  const clamped = Math.max(0, Number.isFinite(secs) ? secs : 0);
-  const totalCs = Math.round(clamped * 100);
-  const h = Math.floor(totalCs / 360_000);
-  const m = Math.floor((totalCs % 360_000) / 6_000);
-  const s = Math.floor((totalCs % 6_000) / 100);
-  const cs = totalCs % 100;
-  return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
-}
-
 function splitIntoCues(text: string, maxChars: number, totalDurationSecs: number): PreviewCue[] {
   const normalized = text.replace(/\r\n/g, "\n").trim();
   if (!normalized) return [];
@@ -122,34 +113,6 @@ function splitIntoCues(text: string, maxChars: number, totalDurationSecs: number
       text: chunk,
     };
   });
-}
-
-function buildSrtFromCues(cues: PreviewCue[]): string {
-  return cues
-    .map((cue) => `${cue.index}\n${formatSrtTime(cue.startSecs)} --> ${formatSrtTime(cue.endSecs)}\n${cue.text}`)
-    .join("\n\n");
-}
-
-function buildAssFromCues(cues: PreviewCue[]): string {
-  const header = [
-    "[Script Info]",
-    "Title: Contextual Subtitle Studio",
-    "ScriptType: v4.00+",
-    "PlayResX: 1920",
-    "PlayResY: 1080",
-    "",
-    "[V4+ Styles]",
-    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    "Style: Default,Noto Sans CJK JP,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1",
-    "",
-    "[Events]",
-    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-  ].join("\n");
-  const lines = cues.map((cue) => {
-    const safeText = cue.text.replace(/\n/g, "\\N");
-    return `Dialogue: 0,${formatAssTime(cue.startSecs)},${formatAssTime(cue.endSecs)},Default,,0,0,0,,${safeText}`;
-  });
-  return `${header}\n${lines.join("\n")}\n`;
 }
 
 function groupCuesIntoScenes(
@@ -321,17 +284,30 @@ export function SubtitleCreatorPage() {
             ? "en"
             : "zh";
     const suffix = targetLang === "jp" ? "_jp" : `_${srcLangTag}`;
-    const defaultName = `${stem}${suffix}.${fmt}`;
-    const exportCues = cues.map((c) => ({
-      ...c,
-      text:
-        targetLang === "jp"
-          ? c.text || c.sourceText || ""
-          : wrapSubtitleText(c.sourceText || c.text || "", Math.max(8, srcMaxChars), Math.max(1, srcMaxLines)),
-    }));
-    const content = fmt === "srt" ? buildSrtFromCues(exportCues) : buildAssFromCues(exportCues);
+    const defaultName = `${stem}${suffix}${isProvisional ? "_provisional" : ""}.${fmt}`;
+    // Single-point linger: always feed ACTUAL speech timestamps to Rust and let Rust apply endLingerSecs once.
+    const sourceUtts = cues.map((c, idx) => {
+      const seg = alignedSegments[idx];
+      return {
+        id: `cue-${String(idx + 1).padStart(4, "0")}`,
+        startMs: seg ? seg.startMs : Math.round(c.startSecs * 1000),
+        endMs: seg ? seg.endMs : Math.round(c.endSecs * 1000),
+        speakerId: c.speakerId ?? null,
+        text: targetLang === "jp" ? c.text || c.sourceText || "" : c.sourceText || c.text || "",
+        timestampSource: seg?.timestampSource ?? "estimated",
+      };
+    });
     const label = targetLang === "jp" ? "日本語" : "原語";
     try {
+      const content = await renderSharedSubtitles({
+        utterances: sourceUtts,
+        format: fmt,
+        maxChars: targetLang === "jp" ? Math.max(8, jpMaxChars) : Math.max(8, srcMaxChars),
+        maxLines: targetLang === "jp" ? Math.max(1, Math.min(3, jpMaxLines)) : Math.max(1, Math.min(3, srcMaxLines)),
+        endLingerSecs: Math.max(0, Math.min(2, endLingerSecs)),
+        durationSecs,
+        allowProvisional: isProvisional,
+      });
       let finalOutputDest: "both" | "work_dir" | "source_dir" = "both";
       let tempFileCleanup: "keep" | "after_transcribe" | "after_export" = "keep";
       try {
@@ -344,6 +320,7 @@ export function SubtitleCreatorPage() {
 
       const trimmedWorkDir = (workDir ?? "").trim();
       const targetDirs = resolveFinalOutputDirs(finalOutputDest, audioPath, trimmedWorkDir);
+      let allExportsOk = false;
       if (targetDirs.length > 0) {
         const savedPaths: string[] = [];
         const errors: string[] = [];
@@ -357,7 +334,15 @@ export function SubtitleCreatorPage() {
           }
         }
         if (savedPaths.length > 0 && errors.length === 0) {
-          setNotice({ type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${savedPaths.join(" / ")}` });
+          allExportsOk = true;
+          setNotice(
+            isProvisional
+              ? {
+                  type: "err",
+                  text: `【参考用・暫定字幕】${label} ${fmt.toUpperCase()} を保存しました（正式字幕ではありません）: ${savedPaths.join(" / ")}`,
+                }
+              : { type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${savedPaths.join(" / ")}` },
+          );
         } else if (savedPaths.length > 0) {
           setNotice({
             type: "err",
@@ -374,10 +359,20 @@ export function SubtitleCreatorPage() {
         });
         if (!target) return;
         await invoke("save_text_file", { path: target, content });
-        setNotice({ type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${target}` });
+        allExportsOk = true;
+        setNotice(
+          isProvisional
+            ? {
+                type: "err",
+                text: `【参考用・暫定字幕】${label} ${fmt.toUpperCase()} を保存しました（正式字幕ではありません）: ${target}`,
+              }
+            : { type: "ok", text: `${label} ${fmt.toUpperCase()} を保存しました: ${target}` },
+        );
       }
 
-      if (tempFileCleanup === "after_export" && isUncPath(audioPath) && trimmedWorkDir) {
+      // Unified cleanup_policy: runs for both local & UNC only after 100% export success.
+      // Rust `cleanup_work_job` deletes ONLY `*.tmp`; `audio_16k.wav` and all persistent artifacts are preserved.
+      if (allExportsOk && tempFileCleanup === "after_export" && trimmedWorkDir) {
         try {
           await invoke("cleanup_work_job", { workDir: trimmedWorkDir, audioPath });
         } catch {

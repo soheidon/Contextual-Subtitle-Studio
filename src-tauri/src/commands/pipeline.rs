@@ -199,7 +199,7 @@ pub fn build_prerequisite_install_command(tool: &str) -> Result<(String, Vec<Str
             #[cfg(windows)]
             {
                 Ok((
-                    "winget".to_string(),
+                    crate::pipeline::engines::resolve_winget_bin(),
                     vec![
                         "install".to_string(),
                         "--id".to_string(),
@@ -1620,9 +1620,9 @@ fn file_signature(path: &str) -> (u64, u64) {
     (m.len(), mtime)
 }
 
-#[tauri::command]
-pub async fn pipeline_align_and_diarize(
-    app: tauri::AppHandle,
+/// AppHandle-independent alignment and diarization core shared by GUI IPC and `css-cli`.
+pub async fn pipeline_align_and_diarize_core(
+    app: Option<&tauri::AppHandle>,
     audio_path: String,
     text: String,
     language: String,
@@ -1632,7 +1632,7 @@ pub async fn pipeline_align_and_diarize(
     resume: Option<bool>,
 ) -> Result<AlignedPipelineResult, String> {
     let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(
-        Some(&app),
+        app,
         "align_and_diarize",
         "forced-aligner",
     )
@@ -1926,8 +1926,32 @@ pub async fn pipeline_align_and_diarize(
 }
 
 #[tauri::command]
-pub async fn pipeline_ollama_chat(
+pub async fn pipeline_align_and_diarize(
     app: tauri::AppHandle,
+    audio_path: String,
+    text: String,
+    language: String,
+    work_dir: Option<String>,
+    project_id: Option<String>,
+    segments: Option<Vec<AlignInputSegment>>,
+    resume: Option<bool>,
+) -> Result<AlignedPipelineResult, String> {
+    pipeline_align_and_diarize_core(
+        Some(&app),
+        audio_path,
+        text,
+        language,
+        work_dir,
+        project_id,
+        segments,
+        resume,
+    )
+    .await
+}
+
+/// AppHandle-independent Ollama chat core shared by GUI IPC and `css-cli`.
+pub async fn pipeline_ollama_chat_core(
+    app: Option<&tauri::AppHandle>,
     model: String,
     system_prompt: String,
     user_prompt: String,
@@ -1936,7 +1960,7 @@ pub async fn pipeline_ollama_chat(
     temperature: Option<f32>,
 ) -> Result<String, String> {
     let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(
-        Some(&app),
+        app,
         "ollama_chat",
         model.trim(),
     )
@@ -2020,6 +2044,28 @@ pub async fn pipeline_ollama_chat(
         return Err("Ollama から空の応答が返りました（思考トークン超過または出力中断の可能性があります）。".to_string());
     }
     Ok(cleaned)
+}
+
+#[tauri::command]
+pub async fn pipeline_ollama_chat(
+    app: tauri::AppHandle,
+    model: String,
+    system_prompt: String,
+    user_prompt: String,
+    format_json: Option<bool>,
+    num_ctx: Option<u32>,
+    temperature: Option<f32>,
+) -> Result<String, String> {
+    pipeline_ollama_chat_core(
+        Some(&app),
+        model,
+        system_prompt,
+        user_prompt,
+        format_json,
+        num_ctx,
+        temperature,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2485,4 +2531,262 @@ pub fn project_save_manual_edit(
         crate::pipeline::job::ensure_job_dir(std::path::Path::new(work_dir.trim()), audio)?;
     let path = crate::pipeline::job::save_manual_edit(&project_dir, &kind, &payload_json)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Section 21: Unified Scene-based LLM Correction / Translation / Export IPC
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneLlmBackendConfig {
+    pub backend: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub effort: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+async fn invoke_scene_llm_backend(
+    app: Option<&tauri::AppHandle>,
+    cfg: &SceneLlmBackendConfig,
+    system_prompt: String,
+    user_prompt: String,
+) -> Result<String, String> {
+    match cfg.backend.trim().to_ascii_lowercase().as_str() {
+        "ollama" => {
+            pipeline_ollama_chat_core(
+                app,
+                cfg.model.clone(),
+                system_prompt,
+                user_prompt,
+                Some(true),
+                None,
+                Some(0.1),
+            )
+            .await
+        }
+        "api" => {
+            pipeline_api_chat(
+                cfg.provider.clone().unwrap_or_else(|| "deepseek".to_string()),
+                cfg.model.clone(),
+                system_prompt,
+                user_prompt,
+                Some(true),
+                Some(0.1),
+            )
+            .await
+        }
+        "cli" => {
+            pipeline_cli_chat(
+                cfg.provider.clone().unwrap_or_else(|| "codex".to_string()),
+                cfg.model.clone(),
+                cfg.effort.clone(),
+                cfg.reasoning.clone(),
+                system_prompt,
+                user_prompt,
+            )
+            .await
+        }
+        other => Err(format!("未対応の LLM バックエンドです: {other}")),
+    }
+}
+
+#[tauri::command]
+pub async fn pipeline_run_scene_correction(
+    app: tauri::AppHandle,
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    asr2_segments: Option<Vec<crate::pipeline::scene_pipeline::Asr2SegmentRef>>,
+    llm: SceneLlmBackendConfig,
+    work_dir: Option<String>,
+    audio_path: Option<String>,
+    correction_mode: Option<String>,
+    gap_threshold_ms: Option<u64>,
+    max_items: Option<usize>,
+    resume: Option<bool>,
+) -> Result<crate::pipeline::scene_pipeline::ScenePipelineSummary, String> {
+    use tauri::Emitter;
+    let mut mapped = utterances;
+    if let Some(ref a2) = asr2_segments {
+        crate::pipeline::scene_pipeline::map_asr2_to_utterances(&mut mapped, a2);
+    }
+    let job_dir = match (work_dir.as_deref(), audio_path.as_deref()) {
+        (Some(wd), Some(ap)) if !wd.trim().is_empty() && !ap.trim().is_empty() && !is_unc_windows_path(wd) => {
+            let pid = crate::pipeline::job::compute_job_id(std::path::Path::new(ap.trim()));
+            Some(std::path::Path::new(wd.trim()).join("_work").join(pid))
+        }
+        _ => None,
+    };
+    let app_ref = app.clone();
+    let app_evt = app.clone();
+    let mode = correction_mode.unwrap_or_else(|| "standard".to_string());
+    crate::pipeline::scene_pipeline::run_scene_llm_pipeline(
+        "correction",
+        &mapped,
+        job_dir.as_deref(),
+        resume.unwrap_or(true),
+        gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
+        max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
+        &mode,
+        |sys, usr| {
+            let a = app_ref.clone();
+            let c = llm.clone();
+            async move { invoke_scene_llm_backend(Some(&a), &c, sys, usr).await }
+        },
+        |evt| {
+            let _ = app_evt.emit("scene-pipeline-progress", evt);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pipeline_run_scene_translation(
+    app: tauri::AppHandle,
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    llm: SceneLlmBackendConfig,
+    work_dir: Option<String>,
+    audio_path: Option<String>,
+    gap_threshold_ms: Option<u64>,
+    max_items: Option<usize>,
+    resume: Option<bool>,
+) -> Result<crate::pipeline::scene_pipeline::ScenePipelineSummary, String> {
+    use tauri::Emitter;
+    let job_dir = match (work_dir.as_deref(), audio_path.as_deref()) {
+        (Some(wd), Some(ap)) if !wd.trim().is_empty() && !ap.trim().is_empty() && !is_unc_windows_path(wd) => {
+            let pid = crate::pipeline::job::compute_job_id(std::path::Path::new(ap.trim()));
+            Some(std::path::Path::new(wd.trim()).join("_work").join(pid))
+        }
+        _ => None,
+    };
+    let app_ref = app.clone();
+    let app_evt = app.clone();
+    crate::pipeline::scene_pipeline::run_scene_llm_pipeline(
+        "translation",
+        &utterances,
+        job_dir.as_deref(),
+        resume.unwrap_or(true),
+        gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
+        max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
+        "standard",
+        |sys, usr| {
+            let a = app_ref.clone();
+            let c = llm.clone();
+            async move { invoke_scene_llm_backend(Some(&a), &c, sys, usr).await }
+        },
+        |evt| {
+            let _ = app_evt.emit("scene-pipeline-progress", evt);
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneCompactionResult {
+    pub utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    pub compacted_count: usize,
+}
+
+#[tauri::command]
+pub async fn pipeline_run_scene_compaction(
+    app: tauri::AppHandle,
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    source_texts: Option<std::collections::BTreeMap<String, String>>,
+    llm: SceneLlmBackendConfig,
+    max_cps: Option<f64>,
+    gap_threshold_ms: Option<u64>,
+    max_items: Option<usize>,
+) -> Result<SceneCompactionResult, String> {
+    use tauri::Emitter;
+    let app_ref = app.clone();
+    let app_evt = app.clone();
+    let (out, compacted_count) = crate::pipeline::scene_pipeline::run_scene_compaction_pipeline(
+        &utterances,
+        source_texts.as_ref(),
+        max_cps.unwrap_or(4.0),
+        gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
+        max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
+        |sys, usr| {
+            let a = app_ref.clone();
+            let c = llm.clone();
+            async move { invoke_scene_llm_backend(Some(&a), &c, sys, usr).await }
+        },
+        |evt| {
+            let _ = app_evt.emit("scene-pipeline-progress", evt);
+        },
+    )
+    .await?;
+    Ok(SceneCompactionResult {
+        utterances: out,
+        compacted_count,
+    })
+}
+
+#[tauri::command]
+pub fn pipeline_detect_changed_chunks(
+    before: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    outputs: std::collections::BTreeMap<String, crate::pipeline::scene_pipeline::SceneItemOutput>,
+) -> Vec<String> {
+    crate::pipeline::scene_pipeline::detect_changed_chunks_for_realign(&before, &outputs)
+}
+
+#[tauri::command]
+pub fn pipeline_get_shared_config_defaults() -> crate::pipeline::scene_pipeline::SharedPipelineConfig {
+    crate::pipeline::scene_pipeline::SharedPipelineConfig::default()
+}
+
+#[tauri::command]
+pub fn pipeline_apply_display_linger(
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    end_linger_secs: Option<f64>,
+) -> Vec<crate::pipeline::scene_pipeline::SceneUtterance> {
+    let linger_ms = (end_linger_secs.unwrap_or(0.7).clamp(0.0, 2.0) * 1000.0).round() as u64;
+    crate::pipeline::scene_pipeline::apply_display_linger_ms(&utterances, linger_ms)
+}
+
+#[tauri::command]
+pub fn pipeline_detect_screen_line_overflows(
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    max_chars: Option<usize>,
+    max_lines: Option<usize>,
+    screen_max_lines: Option<usize>,
+) -> Vec<crate::pipeline::scene_pipeline::ScreenLineOverflow> {
+    crate::pipeline::scene_pipeline::detect_screen_line_overflows(
+        &utterances,
+        max_chars.unwrap_or(24),
+        max_lines.unwrap_or(3),
+        screen_max_lines.unwrap_or(3),
+    )
+}
+
+#[tauri::command]
+pub fn pipeline_render_subtitles(
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    format: String,
+    max_chars: Option<usize>,
+    max_lines: Option<usize>,
+    end_linger_secs: Option<f64>,
+    duration_secs: Option<f64>,
+    allow_provisional: Option<bool>,
+) -> Result<String, String> {
+    crate::pipeline::scene_pipeline::validate_render_utterances(
+        &utterances,
+        duration_secs,
+        allow_provisional.unwrap_or(false),
+    )?;
+    let linger_ms = (end_linger_secs.unwrap_or(0.7).clamp(0.0, 2.0) * 1000.0).round() as u64;
+    let mc = max_chars.unwrap_or(24);
+    let ml = max_lines.unwrap_or(3);
+    if mc < 8 {
+        return Err("max_chars は 8 以上を指定してください。".to_string());
+    }
+    if !(1..=3).contains(&ml) {
+        return Err("max_lines は 1〜3 の範囲で指定してください。".to_string());
+    }
+    match format.trim().to_ascii_lowercase().as_str() {
+        "srt" => Ok(crate::pipeline::scene_pipeline::render_srt_unified(&utterances, mc, ml, linger_ms)),
+        "ass" => Ok(crate::pipeline::scene_pipeline::render_ass_unified(&utterances, mc, ml, linger_ms)),
+        other => Err(format!("未対応の字幕形式です: {other}")),
+    }
 }

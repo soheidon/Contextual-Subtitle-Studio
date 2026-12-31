@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { Languages } from "lucide-react";
 import { useAppLogStore } from "../../stores/useAppLogStore";
-import { useDictionaryStore, type Character, type GlossaryEntry } from "../../stores/useDictionaryStore";
+import { useDictionaryStore } from "../../stores/useDictionaryStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useTranscribeInputStore, type TranslatedCueItem } from "../../stores/useTranscribeInputStore";
-import {
-  pipelineApiChat,
-  pipelineBuildTranslationPrompt,
-  pipelineCliChat,
-  pipelineGetTranslationPresets,
-  pipelineOllamaChat,
-} from "./client";
+import { pipelineGetTranslationPresets } from "./client";
 import { EngineSelector, type EngineOption, type EngineSelection } from "./EngineSelector";
+import {
+  DEFAULT_CLI_ENGINE_SELECTION,
+  ENGINE_SELECTION_KEYS,
+  loadEngineSelection,
+  saveEngineSelection,
+} from "./engineSelectionStore";
+import { runSharedSceneCompaction, runSharedSceneTranslation } from "./sharedScenePipeline";
 import type { TranslationModelPreset } from "./types";
 
 const OLLAMA_COMPACT_OPTIONS: EngineOption[] = [
@@ -62,31 +63,6 @@ function splitLinesForTranslation(text: string): string[] {
     .flatMap((l) => splitLongLineAtComma(l, 22));
 }
 
-function buildCharactersHint(characters: Character[]): string {
-  if (characters.length === 0) return "";
-  return characters
-    .map((c) => {
-      const names = [c.japanese_name, c.chinese_name, c.english_name].filter(Boolean).join(" / ");
-      const details = [
-        c.role ? `役割:${c.role}` : "",
-        c.default_register ? `口調:${c.default_register}` : "",
-        c.speech_style ? `話し方:${c.speech_style}` : "",
-        c.notes ? `備考:${c.notes}` : "",
-      ]
-        .filter(Boolean)
-        .join(", ");
-      return details ? `- ${names}（${details}）` : `- ${names}`;
-    })
-    .join("\n");
-}
-
-function buildGlossaryHint(glossary: GlossaryEntry[]): string {
-  if (glossary.length === 0) return "";
-  return glossary
-    .map((g) => (g.notes ? `- ${g.source} → ${g.target}（${g.notes}）` : `- ${g.source} → ${g.target}`))
-    .join("\n");
-}
-
 interface SourceCue {
   id: string;
   startMs: number;
@@ -124,23 +100,6 @@ function groupSourceCuesIntoScenes(
   return scenes;
 }
 
-function countSubtitleChars(text: string): number {
-  let count = 0;
-  for (const ch of Array.from(text.replace(/\r?\n/g, ""))) {
-    const code = ch.codePointAt(0) ?? 0;
-    // Half-width ASCII, spaces, and common Japanese/Latin punctuation count as 0.5.
-    if (
-      code <= 0x7f ||
-      "、。！？「」『』・…—―（）().,!?;: ".includes(ch)
-    ) {
-      count += 0.5;
-    } else {
-      count += 1;
-    }
-  }
-  return count;
-}
-
 function normalizeJapaneseSubtitlePunct(text: string): string {
   return text
     .replace(/、+/g, " ")
@@ -149,29 +108,12 @@ function normalizeJapaneseSubtitlePunct(text: string): string {
     .trim();
 }
 
-function parseTranslatedItemsJson(raw: string): Record<string, string> {
-  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-  const out: Record<string, string> = {};
-  try {
-    const parsed = JSON.parse(cleaned) as { items?: Array<{ id?: unknown; ja?: unknown; text?: unknown }> };
-    const items = Array.isArray(parsed.items) ? parsed.items : [];
-    for (const item of items) {
-      if (typeof item.id !== "string" || !item.id.trim()) continue;
-      const ja = typeof item.ja === "string" ? item.ja : typeof item.text === "string" ? item.text : "";
-      if (ja.trim()) out[item.id.trim()] = ja.trim();
-    }
-  } catch {
-    // Caller falls back to numbered lines parser.
-  }
-  return out;
-}
-
 /**
  * Step 1 card inside SubtitleCreatorPage: contextual scene-grouped Japanese translation
  * using corrected canonical text, speaker IDs, and dictionary/character context.
  */
 export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) {
-  const lastLanguage = useTranscribeInputStore((s) => s.lastLanguage);
+  const audioPath = useTranscribeInputStore((s) => s.audioPath);
   const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
   const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
   const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
@@ -183,23 +125,22 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
 
   const characters = useDictionaryStore((s) => s.characters);
   const glossary = useDictionaryStore((s) => s.glossary);
-  const projectName = useProjectStore((s) => s.projectName);
 
   const [translationPresets, setTranslationPresets] = useState<TranslationModelPreset[]>([]);
-  const [translationSel, setTranslationSel] = useState<EngineSelection>({
-    backend: "cli",
-    provider: "agy",
-    model: "gemini-helium",
-    effort: "medium",
-    reasoning: "on",
-  });
-  const [compactSel, setCompactSel] = useState<EngineSelection>({
-    backend: "cli",
-    provider: "agy",
-    model: "gemini-helium",
-    effort: "medium",
-    reasoning: "on",
-  });
+  const [translationSel, setTranslationSel] = useState<EngineSelection>(() =>
+    loadEngineSelection(ENGINE_SELECTION_KEYS.translation, DEFAULT_CLI_ENGINE_SELECTION),
+  );
+  const [compactSel, setCompactSel] = useState<EngineSelection>(() =>
+    loadEngineSelection(ENGINE_SELECTION_KEYS.compact, DEFAULT_CLI_ENGINE_SELECTION),
+  );
+  const handleTranslationSelChange = (next: EngineSelection) => {
+    setTranslationSel(next);
+    saveEngineSelection(ENGINE_SELECTION_KEYS.translation, next);
+  };
+  const handleCompactSelChange = (next: EngineSelection) => {
+    setCompactSel(next);
+    saveEngineSelection(ENGINE_SELECTION_KEYS.compact, next);
+  };
   const [localMaxCps, setLocalMaxCps] = useState(maxCps);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
@@ -223,7 +164,11 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         if (active && Array.isArray(list)) {
           setTranslationPresets(list);
           if (list.length > 0 && !list.some((p) => p.id === translationPresetId) && translationBackend === "ollama") {
-            setTranslationSel((prev) => ({ ...prev, model: list[0].id }));
+            setTranslationSel((prev) => {
+              const next = { ...prev, model: list[0].id };
+              saveEngineSelection(ENGINE_SELECTION_KEYS.translation, next);
+              return next;
+            });
           }
         }
       })
@@ -283,83 +228,39 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
     if (sourceCues.length === 0 || (translationBackend === "ollama" && !selectedPreset)) return;
 
     const scenes = groupSourceCuesIntoScenes(sourceCues);
-    const dictionaryHint = buildGlossaryHint(glossary);
-    const charactersHint = buildCharactersHint(characters);
-
     const addLog = useAppLogStore.getState().addLog;
     setBusy(true);
     setNotice(null);
-    addLog("info", "日本語翻訳", `日本語翻訳を開始しました（${scenes.length} 場面 / ${sourceCues.length} 件）`);
+    addLog("info", "日本語翻訳", `日本語翻訳を開始しました（共通 Rust 場面パイプライン / ${sourceCues.length} 件）`);
     try {
-      const basePrompt = await pipelineBuildTranslationPrompt({
-        sourceLang: lastLanguage || "zh-CN",
-        dictionaryHint,
-        charactersHint,
-        avoidGenderedSpeech: true,
+      const workDir = useProjectStore.getState().baseDir;
+      const effSel =
+        translationBackend === "ollama" && selectedPreset
+          ? { ...translationSel, model: selectedPreset.modelRef }
+          : translationSel;
+      const summary = await runSharedSceneTranslation({
+        utterances: sourceCues.map((c) => ({
+          id: c.id,
+          startMs: c.startMs,
+          endMs: c.endMs,
+          speakerId: c.speakerId ?? null,
+          text: c.text,
+        })),
+        llm: effSel,
+        workDir: workDir || undefined,
+        audioPath: audioPath || undefined,
+        resume: true,
+        onProgress: (evt) => {
+          const tMsg = `日本語翻訳中: 場面 ${evt.sceneIndex}/${evt.sceneTotal} (${evt.status}${evt.resumed ? "・再開" : ""}${evt.fallbackCount > 0 ? `・保持${evt.fallbackCount}件` : ""})...`;
+          setNotice({ type: "ok", text: tMsg });
+          setPipelineStatus(tMsg);
+        },
       });
-      const systemPrompt = [
-        basePrompt,
-        projectName ? `作品名: ${projectName}` : "",
-        "同じ場面・会話の流れに属するセリフをまとめて渡します。話者ID（speaker）が同じ人物は、場面を通じて一人称・口調（常体/敬体）を統一してください。",
-        "不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は避け、自然なドラマ字幕の日本語に訳してください。",
-        "日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。",
-        '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "ja": "日本語字幕訳"}]}',
-      ]
-        .filter(Boolean)
-        .join("\n");
-
       const translatedMap: Record<string, string> = {};
-      for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
-        const scene = scenes[sIdx];
-        const tMsg = `日本語翻訳中: 場面 ${sIdx + 1}/${scenes.length}（${scene.length}件）...`;
-        setNotice({ type: "ok", text: tMsg });
-        setPipelineStatus(tMsg);
-        const payload = {
-          scene_index: sIdx + 1,
-          items: scene.map((c) => ({
-            id: c.id,
-            speaker: c.speakerId ?? "unknown",
-            text: c.text,
-          })),
-        };
-        const raw =
-          translationBackend === "api"
-            ? await pipelineApiChat({
-                providerId: translationSel.provider,
-                model: translationSel.model,
-                systemPrompt,
-                userPrompt: JSON.stringify(payload, null, 2),
-                formatJson: true,
-                temperature: 0.1,
-              })
-            : translationBackend === "cli"
-              ? await pipelineCliChat({
-                  provider: translationSel.provider,
-                  model: translationSel.model,
-                  effort: translationSel.effort,
-                  reasoning: translationSel.reasoning,
-                  systemPrompt,
-                  userPrompt: JSON.stringify(payload, null, 2),
-                })
-              : await pipelineOllamaChat({
-                  model: selectedPreset!.modelRef,
-                  systemPrompt,
-                  userPrompt: JSON.stringify(payload, null, 2),
-                  formatJson: true,
-                  numCtx: 4096,
-                  temperature: 0.1,
-                });
-        const parsedJson = parseTranslatedItemsJson(raw);
-        if (Object.keys(parsedJson).length > 0) {
-          Object.assign(translatedMap, parsedJson);
-        } else {
-          const lines = raw
-            .split(/\r?\n/)
-            .map((line) => line.replace(/^\s*\d+[\.\):：、]\s*/, "").trim())
-            .filter(Boolean);
-          scene.forEach((c, idx) => {
-            if (lines[idx]) translatedMap[c.id] = lines[idx];
-          });
+      for (const c of sourceCues) {
+        const out = summary.outputs[c.id];
+        if (out && out.text.trim()) {
+          translatedMap[c.id] = out.text.trim();
         }
       }
 
@@ -368,91 +269,40 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         throw new Error("翻訳結果が空でした。別モデルを試すか再度実行してください。");
       }
 
-      // Mandatory scene-aware CPS compaction pass: tighten lines that exceed effectiveMaxCps
-      // using the full surrounding scene dialogue so tone, pronouns, and flow stay coherent.
+      // Unified scene-aware CPS compaction pass (Phase C) via Rust `pipeline_run_scene_compaction`.
       let compactedCount = 0;
-      const totalOverLimit = sourceCues.filter((c) => {
-        const ja = translatedMap[c.id];
-        if (!ja) return false;
-        const dur = Math.max(0.5, (c.endMs - c.startMs) / 1000);
-        return countSubtitleChars(ja) > dur * effectiveMaxCps;
-      }).length;
-
-      if (totalOverLimit > 0) {
-        const compactSystemPrompt = [
-          "あなたはプロの日本語映像字幕ライターです。",
-          "同じ場面（full_scene）の全セリフと会話の流れ・話者関係を総合的に踏まえて、targets に挙げたセリフのみを自然な日本語字幕へ整え直してください。",
-          "意味・重要情報・話者の口調（常体/敬体・一人称）・固有名詞の統一を維持し、指定の max_chars 以内に収めてください。",
-          "前後のセリフと重複する主語や説明を自然に省くなど、ドラマ字幕として読みやすい日本語にしてください。",
-          "不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は使わないでください。",
-          "日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。",
-          '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "ja": "コンパクト化した日本語"}]}',
-        ].join("\n");
-
-        for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
-          const scene = scenes[sIdx];
-          const targets = scene
-            .map((c) => {
-              const ja = translatedMap[c.id];
-              if (!ja) return null;
-              const dur = Math.max(0.5, (c.endMs - c.startMs) / 1000);
-              const chars = countSubtitleChars(ja);
-              const maxChars = Math.max(4, Math.floor(dur * effectiveMaxCps));
-              if (chars <= dur * effectiveMaxCps) return null;
-              return { id: c.id, speaker: c.speakerId ?? "unknown", max_chars: maxChars, current_ja: ja, source: c.text };
-            })
-            .filter((item): item is NonNullable<typeof item> => item !== null);
-          if (targets.length === 0) continue;
-
-          setNotice({
-            type: "ok",
-            text: `場面 ${sIdx + 1}/${scenes.length} の流れを踏まえて超過 ${targets.length} 件をコンパクト化中...`,
-          });
-          const fullScene = scene.map((c) => ({
+      if (effectiveMaxCps > 0 && translatedCount > 0) {
+        const effCompactSel =
+          compactBackend === "ollama" && compactModel
+            ? { ...compactSel, model: compactModel }
+            : compactSel;
+        const sourceTextMap: Record<string, string> = {};
+        const jpInputUtts = sourceCues.map((c) => {
+          sourceTextMap[c.id] = c.text;
+          return {
             id: c.id,
-            speaker: c.speakerId ?? "unknown",
-            source: c.text,
-            current_ja: translatedMap[c.id] ?? "",
-          }));
-          const compactUserPrompt = JSON.stringify(
-            { scene_index: sIdx + 1, full_scene: fullScene, targets },
-            null,
-            2,
-          );
-          const rawCompact =
-            compactBackend === "api"
-              ? await pipelineApiChat({
-                  providerId: compactSel.provider,
-                  model: compactModel,
-                  systemPrompt: compactSystemPrompt,
-                  userPrompt: compactUserPrompt,
-                  formatJson: true,
-                  temperature: 0.1,
-                })
-              : compactBackend === "cli"
-                ? await pipelineCliChat({
-                    provider: compactSel.provider,
-                    model: compactModel,
-                    effort: compactSel.effort,
-                    reasoning: compactSel.reasoning,
-                    systemPrompt: compactSystemPrompt,
-                    userPrompt: compactUserPrompt,
-                  })
-                : await pipelineOllamaChat({
-                    model: compactModel,
-                    systemPrompt: compactSystemPrompt,
-                    userPrompt: compactUserPrompt,
-                    formatJson: true,
-                    numCtx: 4096,
-                    temperature: 0.1,
-                  });
-          const compactMap = parseTranslatedItemsJson(rawCompact);
-          for (const item of targets) {
-            const nextJa = compactMap[item.id];
-            if (nextJa && countSubtitleChars(nextJa) < countSubtitleChars(item.current_ja)) {
-              translatedMap[item.id] = nextJa;
-              compactedCount++;
-            }
+            startMs: c.startMs,
+            endMs: c.endMs,
+            speakerId: c.speakerId ?? null,
+            text: translatedMap[c.id] ?? "",
+          };
+        });
+        const compRes = await runSharedSceneCompaction({
+          utterances: jpInputUtts,
+          sourceTexts: sourceTextMap,
+          llm: effCompactSel,
+          maxCps: effectiveMaxCps,
+          onProgress: (evt) => {
+            setNotice({
+              type: "ok",
+              text: `場面 ${evt.sceneIndex}/${evt.sceneTotal} の流れを踏まえて超過セリフをコンパクト化中...`,
+            });
+          },
+        });
+        compactedCount = compRes.compactedCount;
+        for (const u of compRes.utterances) {
+          if (u.text.trim()) {
+            translatedMap[u.id] = u.text;
           }
         }
       }
@@ -522,7 +372,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         <EngineSelector
           labelPrefix="翻訳"
           value={translationSel}
-          onChange={setTranslationSel}
+          onChange={handleTranslationSelChange}
           ollamaOptions={ollamaTranslationOptions}
           disabled={busy}
         />
@@ -534,7 +384,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
           <EngineSelector
             labelPrefix="コンパクト化"
             value={compactSel}
-            onChange={setCompactSel}
+            onChange={handleCompactSelChange}
             ollamaOptions={OLLAMA_COMPACT_OPTIONS}
             disabled={busy}
           />

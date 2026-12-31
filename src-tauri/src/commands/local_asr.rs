@@ -369,7 +369,8 @@ pub fn parse_asr_progress_line(line: &str, fallback_engine: &str) -> Option<Loca
 }
 
 async fn run_docker_command_with_progress(
-    app: &tauri::AppHandle,
+    app: Option<&tauri::AppHandle>,
+    on_progress: Option<&(dyn Fn(LocalAsrProgressEvent) + Send + Sync)>,
     engine: &str,
     args: &[String],
     extra_env: &[(&str, &str)],
@@ -390,7 +391,12 @@ async fn run_docker_command_with_progress(
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(evt) = parse_asr_progress_line(&line, engine) {
-                let _ = app.emit("local-asr-progress", evt);
+                if let Some(cb) = on_progress {
+                    cb(evt.clone());
+                }
+                if let Some(app_ref) = app {
+                    let _ = app_ref.emit("local-asr-progress", evt);
+                }
             }
             if recent_stderr.len() >= 20 {
                 recent_stderr.pop_front();
@@ -1122,38 +1128,130 @@ pub fn cleanup_work_job(work_dir: String, audio_path: String) -> Result<bool, St
         return Ok(false);
     }
     let work_root = Path::new(wd).join("_work");
+    if !work_root.exists() {
+        return Ok(false);
+    }
     let job_dir = work_root.join(sanitize_job_name(stem));
     if !job_dir.exists() {
         return Ok(false);
     }
-    // Safety guard: ensure target is strictly inside `<work_dir>\_work`.
-    if job_dir.parent() != Some(work_root.as_path()) {
+    // Reject symlinks/junctions on `_work` root AND target directory before canonicalization.
+    if std::fs::symlink_metadata(&work_root)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return Err("シンボリックリンク/ジャンクションの作業ルートは許可されていません。".to_string());
+    }
+    if std::fs::symlink_metadata(&job_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return Err("シンボリックリンク/ジャンクションの削除は禁止されています。".to_string());
+    }
+    let canon_root = std::fs::canonicalize(&work_root)
+        .map_err(|e| format!("作業ルートの検証に失敗しました: {e}"))?;
+    let canon_target = std::fs::canonicalize(&job_dir)
+        .map_err(|e| format!("一時作業パスの検証に失敗しました: {e}"))?;
+    if canon_target.parent() != Some(canon_root.as_path()) {
         return Err("不正な一時作業パスが指定されました。".to_string());
     }
-    std::fs::remove_dir_all(&job_dir)
-        .map_err(|e| format!("一時ファイルの削除に失敗しました ({}): {e}", job_dir.display()))?;
-    Ok(true)
+    // Allowlist-only transient file deletion (`*.tmp` only).
+    // Persistent artifacts (`audio_16k.wav`, `chunks.json`, `project.json`, `asr`,
+    // `alignment`, `correction`, `translation`, `canonical`) are ALWAYS preserved.
+    let mut removed_any = false;
+    let entries = std::fs::read_dir(&canon_target)
+        .map_err(|e| format!("一時フォルダ読込失敗: {e}"))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_symlink = std::fs::symlink_metadata(&p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if is_symlink || p.is_dir() {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let is_allowed = name.ends_with(".tmp");
+        if is_allowed {
+            std::fs::remove_file(&p)
+                .map_err(|e| format!("一時ファイル削除失敗 ({}): {e}", p.display()))?;
+            removed_any = true;
+        }
+    }
+    // Remove directory ONLY if it is now completely empty.
+    let is_empty = std::fs::read_dir(&canon_target)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        let _ = std::fs::remove_dir(&canon_target);
+    }
+    Ok(removed_any)
 }
 
-#[tauri::command]
-pub async fn local_asr_transcribe(
-    app: tauri::AppHandle,
-    engine: String,
-    audio_path: String,
-    prompt: Option<String>,
-    language: Option<String>,
-    enable_diarization: Option<bool>,
-    num_speakers: Option<String>,
-    output_formats: Option<Vec<String>>,
-    work_dir: Option<String>,
-    batch_size: Option<usize>,
-    resume: Option<bool>,
-    stage_slot: Option<String>,
+/// AppHandle-independent engine status query shared by GUI and `css-cli`.
+pub async fn local_asr_get_engine_status_core(
+    engine: &str,
+    compute_mode: &str,
+) -> Result<LocalAsrEngineStatus, String> {
+    let docker = check_docker_status_internal().await;
+    let mut statuses = build_engine_statuses(&docker, compute_mode);
+    if docker.daemon_running {
+        for s in statuses.iter_mut() {
+            if s.engine == engine {
+                s.installed = inspect_docker_image_id(&s.image_name).await.is_some();
+            }
+        }
+    }
+    statuses
+        .into_iter()
+        .find(|s| s.engine == engine)
+        .ok_or_else(|| format!("未知のローカルASRエンジンです: {engine}"))
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalAsrTranscribeCoreParams {
+    pub engine: String,
+    pub audio_path: String,
+    pub prompt: Option<String>,
+    pub language: Option<String>,
+    pub enable_diarization: Option<bool>,
+    pub num_speakers: Option<String>,
+    pub output_formats: Option<Vec<String>>,
+    pub work_dir: Option<String>,
+    pub batch_size: Option<usize>,
+    pub resume: Option<bool>,
+    pub stage_slot: Option<String>,
+    pub compute_mode: String,
+    pub default_output_dir: PathBuf,
+    pub default_jobs_dir: PathBuf,
+}
+
+/// AppHandle-independent local ASR execution core shared by Tauri IPC and `css-cli`.
+pub async fn local_asr_transcribe_core(
+    app: Option<&tauri::AppHandle>,
+    on_progress: Option<&(dyn Fn(LocalAsrProgressEvent) + Send + Sync)>,
+    params: LocalAsrTranscribeCoreParams,
 ) -> Result<LocalAsrTranscribeResult, String> {
     TRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
+    let LocalAsrTranscribeCoreParams {
+        engine,
+        audio_path,
+        prompt,
+        language,
+        enable_diarization,
+        num_speakers,
+        output_formats,
+        work_dir,
+        batch_size,
+        resume,
+        stage_slot,
+        compute_mode,
+        default_output_dir,
+        default_jobs_dir,
+    } = params;
+
     let local_work_dir = validate_local_work_dir_for_unc(&audio_path, work_dir.as_deref())?;
 
-    let status = local_asr_get_engine_status(app.clone(), engine.clone()).await?;
+    let status = local_asr_get_engine_status_core(&engine, &compute_mode).await?;
     crate::validate_engine_status_for_transcribe(&status)?;
     let image = status.image_name.clone();
 
@@ -1168,7 +1266,7 @@ pub async fn local_asr_transcribe(
         .to_string();
 
     // Acquire centralized GPU lock so ASR, diarization, Forced Aligner, and Ollama never collide.
-    let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(Some(&app), "local_asr", &engine).await;
+    let _gpu_guard = crate::gpu_lock::acquire_gpu_lock(app, "local_asr", &engine).await;
 
     let effective_audio_path = if let Some(ref wd) = local_work_dir {
         stage_unc_audio_to_work_dir(audio, wd, &original_stem).await?
@@ -1186,10 +1284,7 @@ pub async fn local_asr_transcribe(
     {
         PathBuf::from(wd)
     } else {
-        app.path()
-            .app_local_data_dir()
-            .map_err(|e| e.to_string())?
-            .join("local_asr_jobs")
+        default_jobs_dir
     };
     let (job_id, job_dir) = crate::pipeline::job::ensure_job_dir(&job_base_dir, audio)?;
     let engine_safe = sanitize_job_name(&engine);
@@ -1252,11 +1347,7 @@ pub async fn local_asr_transcribe(
     let allow_resume = resume.unwrap_or(true) && meta_matches;
     let _ = crate::pipeline::job::write_engine_meta(&engine_asr_dir, &current_meta);
 
-    let output_dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("local_asr_output");
+    let output_dir = default_output_dir;
     std::fs::create_dir_all(&output_dir).map_err(|e| e.to_string())?;
 
     if TRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
@@ -1332,7 +1423,7 @@ pub async fn local_asr_transcribe(
         .as_deref()
         .map(|t| vec![(HF_TOKEN_ENV_VAR, t)])
         .unwrap_or_default();
-    let run_res = run_docker_command_with_progress(&app, &engine, &args, &extra_env).await;
+    let run_res = run_docker_command_with_progress(app, on_progress, &engine, &args, &extra_env).await;
     if let Err(err) = run_res {
         let _ = crate::pipeline::job::record_stage_run(
             &job_dir,
@@ -1404,6 +1495,46 @@ pub async fn local_asr_transcribe(
         message: "文字起こしが完了しました。".to_string(),
         transcript_path,
     })
+}
+
+#[tauri::command]
+pub async fn local_asr_transcribe(
+    app: tauri::AppHandle,
+    engine: String,
+    audio_path: String,
+    prompt: Option<String>,
+    language: Option<String>,
+    enable_diarization: Option<bool>,
+    num_speakers: Option<String>,
+    output_formats: Option<Vec<String>>,
+    work_dir: Option<String>,
+    batch_size: Option<usize>,
+    resume: Option<bool>,
+    stage_slot: Option<String>,
+) -> Result<LocalAsrTranscribeResult, String> {
+    let local_data_dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    let compute_mode = read_compute_mode(&app);
+    local_asr_transcribe_core(
+        Some(&app),
+        None,
+        LocalAsrTranscribeCoreParams {
+            engine,
+            audio_path,
+            prompt,
+            language,
+            enable_diarization,
+            num_speakers,
+            output_formats,
+            work_dir,
+            batch_size,
+            resume,
+            stage_slot,
+            compute_mode,
+            default_output_dir: local_data_dir.join("local_asr_output"),
+            default_jobs_dir: local_data_dir.join("local_asr_jobs"),
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1564,5 +1695,43 @@ mod tests {
         assert_eq!(parsed.batch_size, 4);
         assert_eq!(parsed.resumed_count, 2);
         assert!(parse_asr_progress_line("[INFO] loading model", "qwen3-asr").is_none());
+    }
+
+    #[test]
+    fn test_cleanup_work_job_allowlist_and_persistent_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_root = dir.path().join("_work");
+        let staging_dir = work_root.join("ep01");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(staging_dir.join("audio_16k.wav"), b"wav").unwrap();
+        std::fs::write(staging_dir.join("chunks.json"), b"[]").unwrap();
+        std::fs::write(staging_dir.join("part.tmp"), b"tmp").unwrap();
+
+        let removed = cleanup_work_job(
+            dir.path().to_string_lossy().to_string(),
+            r"\\nas\videos\ep01.mp4".to_string(),
+        )
+        .unwrap();
+        assert!(removed);
+        assert!(!staging_dir.join("part.tmp").exists());
+        // Persistent artifacts including audio_16k.wav and chunks.json MUST be preserved.
+        assert!(staging_dir.join("audio_16k.wav").exists());
+        assert!(staging_dir.join("chunks.json").exists());
+
+        // Local path behaves identically: deletes only *.tmp, preserves project.json & audio_16k.wav.
+        let local_dir = work_root.join("ep02");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(local_dir.join("project.json"), b"{}").unwrap();
+        std::fs::write(local_dir.join("audio_16k.wav"), b"wav").unwrap();
+        std::fs::write(local_dir.join("stale.tmp"), b"tmp").unwrap();
+        let removed2 = cleanup_work_job(
+            dir.path().to_string_lossy().to_string(),
+            r"C:\videos\ep02.mp4".to_string(),
+        )
+        .unwrap();
+        assert!(removed2);
+        assert!(!local_dir.join("stale.tmp").exists());
+        assert!(local_dir.join("project.json").exists());
+        assert!(local_dir.join("audio_16k.wav").exists());
     }
 }

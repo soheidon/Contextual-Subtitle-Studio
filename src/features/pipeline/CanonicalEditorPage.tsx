@@ -10,6 +10,13 @@ import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../st
 import { pipelineAlignAndDiarize, pipelineApiChat, pipelineCliChat, pipelineOllamaChat } from "./client";
 import { computeCharacterDiff } from "./diff";
 import { EngineSelector, type EngineOption, type EngineSelection } from "./EngineSelector";
+import {
+  DEFAULT_CLI_ENGINE_SELECTION,
+  ENGINE_SELECTION_KEYS,
+  loadEngineSelection,
+  saveEngineSelection,
+} from "./engineSelectionStore";
+import { detectChangedChunksForRealign, runSharedSceneCorrection } from "./sharedScenePipeline";
 import { CanonicalEditorView, type CompareSegmentRow } from "./CanonicalEditorView";
 import type { TranscriptDocument as CanonicalTranscriptDocument, TranscriptSegment } from "./transcript";
 
@@ -75,33 +82,6 @@ export function groupSegmentsIntoScenes(
     scenes.push(current);
   }
   return scenes;
-}
-
-function parseSceneCorrectionResponse(
-  raw: string,
-): Record<string, { correctedText: string; reason: string }> {
-  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-  const out: Record<string, { correctedText: string; reason: string }> = {};
-  try {
-    const parsed = JSON.parse(cleaned) as {
-      items?: Array<{ id?: unknown; corrected_text?: unknown; reason?: unknown }>;
-    };
-    const items = Array.isArray(parsed.items) ? parsed.items : [];
-    for (const item of items) {
-      if (typeof item.id !== "string" || !item.id.trim()) continue;
-      if (typeof item.corrected_text !== "string" || !item.corrected_text.trim()) continue;
-      out[item.id.trim()] = {
-        correctedText: item.corrected_text.trim(),
-        reason:
-          typeof item.reason === "string" && item.reason.trim()
-            ? item.reason.trim()
-            : "会話の流れを踏まえたLLM補正",
-      };
-    }
-  } catch {
-    // Return empty map so callers fall back safely without corrupting text.
-  }
-  return out;
 }
 
 function stripPunct(s: string): string {
@@ -266,13 +246,13 @@ export function CanonicalEditorPage() {
 
   const [editedMap, setEditedMap] = useState<Record<string, string>>({});
   const [aligning, setAligning] = useState(false);
-  const [correctionSel, setCorrectionSel] = useState<EngineSelection>({
-    backend: "cli",
-    provider: "agy",
-    model: "gemini-helium",
-    effort: "medium",
-    reasoning: "on",
-  });
+  const [correctionSel, setCorrectionSel] = useState<EngineSelection>(() =>
+    loadEngineSelection(ENGINE_SELECTION_KEYS.correction, DEFAULT_CLI_ENGINE_SELECTION),
+  );
+  const handleCorrectionSelChange = (next: EngineSelection) => {
+    setCorrectionSel(next);
+    saveEngineSelection(ENGINE_SELECTION_KEYS.correction, next);
+  };
   const [correctingSegmentId, setCorrectingSegmentId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const correctionBackend = correctionSel.backend;
@@ -530,60 +510,75 @@ export function CanonicalEditorPage() {
     const addLog = useAppLogStore.getState().addLog;
     setBatchCorrecting(true);
     setNotice(null);
-    let updatedTotal = 0;
-    const totalItems = targetScenes.reduce((sum, sc) => sum + sc.length, 0);
-    addLog("info", "LLM補正", `${label}を開始しました（${targetScenes.length} 場面 / ${totalItems} 件）`);
-
-    const systemPrompt = [
-      "あなたはドラマ字幕の原語校正者です。",
-      "以下に同じ場面・会話の流れに属する連続したセリフをまとめて渡します。",
-      "会話・場面全体の流れ（話者交代・前後の問いかけ・固有名詞の一貫性）を踏まえて各セリフを校正してください。",
-      buildAsr2PunctNote(),
-      "発話ID（id）と件数を必ず維持し、原語のまま出力してください（日本語への翻訳は禁止）。",
-      '必ず次のJSON形式のみで返してください: {"items": [{"id": "seg-000001", "corrected_text": "修正後の原語テキスト", "reason": "修正した理由を日本語1文で簡潔に（変更がない場合はその旨）"}]}',
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const flatSegments = targetScenes.flat();
+    const totalItems = flatSegments.length;
+    addLog("info", "LLM補正", `${label}を開始しました（共通 Rust 場面パイプライン / ${totalItems} 件）`);
 
     try {
-      for (let sIdx = 0; sIdx < targetScenes.length; sIdx++) {
-        const scene = targetScenes[sIdx];
-        const stepMsg = `${label}: 場面 ${sIdx + 1}/${targetScenes.length}（${scene.length}件）を補正中...`;
-        setNotice({ type: "ok", text: stepMsg });
-        setPipelineStatus(stepMsg);
-        const scenePayload = scene.map((seg) => {
-          const cmp = compareRows[seg.id];
+      const workDir = useProjectStore.getState().baseDir;
+      const beforeUtts = flatSegments.map((seg, idx) => ({
+        id: seg.id,
+        startMs: Math.round(seg.start * 1000),
+        endMs: Math.round(seg.end * 1000),
+        speakerId: seg.speaker ?? null,
+        text: seg.text,
+        chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+        asr2Text: mode === "dual" ? (compareRows[seg.id]?.engine2Text || undefined) : undefined,
+      }));
+      const summary = await runSharedSceneCorrection({
+        utterances: beforeUtts,
+        llm: correctionSel,
+        workDir: workDir || undefined,
+        audioPath: audioPath || undefined,
+        correctionMode: useTranscribeInputStore.getState().correctionMode || "standard",
+        resume: true,
+        onProgress: (evt) => {
+          const stepMsg = `${label}: 場面 ${evt.sceneIndex}/${evt.sceneTotal} (${evt.status}${evt.resumed ? "・再開" : ""}${evt.fallbackCount > 0 ? `・保持${evt.fallbackCount}件` : ""})`;
+          setNotice({ type: "ok", text: stepMsg });
+          setPipelineStatus(stepMsg);
+        },
+      });
+      for (const seg of flatSegments) {
+        const res = summary.outputs[seg.id];
+        if (!res) continue;
+        setEditedMap((prev) => ({ ...prev, [seg.id]: res.text }));
+        upsertCorrectionHistory(seg.id, {
+          beforeText: seg.originalText,
+          afterText: res.text,
+          reason: res.reason ?? "LLM 補正",
+          model: correctionModel,
+          startMs: Math.round(seg.start * 1000),
+          endMs: Math.round(seg.end * 1000),
+          sourceAudioPath: audioPath,
+        });
+      }
+      // Phase B: Differential re-alignment for modified chunks only (when audioPath is available).
+      const changedChunks = await detectChangedChunksForRealign({
+        before: beforeUtts,
+        outputs: summary.outputs,
+      });
+      if (changedChunks.length > 0 && audioPath && alignedSegments.length > 0) {
+        addLog("info", "時刻合わせ", `補正変更 ${changedChunks.length} チャンクの差分再アラインメントを実行中...`);
+        const realignInput = canonicalDoc.segments.map((seg, idx) => {
+          const corr = summary.outputs[seg.id];
           return {
-            id: seg.id,
-            speaker: seg.speaker ?? "unknown",
-            asr1: cmp?.engine1Text ?? seg.originalText,
-            ...(mode === "dual" && cmp?.engine2Text ? { asr2: cmp.engine2Text } : {}),
-            current: seg.text,
+            chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+            startSecs: seg.start,
+            endSecs: seg.end,
+            text: corr ? corr.text : seg.text,
           };
         });
-        const raw = await callCorrectionChat(
-          systemPrompt,
-          JSON.stringify({ scene_index: sIdx + 1, items: scenePayload }, null, 2),
-        );
-        const mapped = parseSceneCorrectionResponse(raw);
-        for (const seg of scene) {
-          const res = mapped[seg.id];
-          if (!res) continue;
-          setEditedMap((prev) => ({ ...prev, [seg.id]: res.correctedText }));
-          upsertCorrectionHistory(seg.id, {
-            beforeText: seg.originalText,
-            afterText: res.correctedText,
-            reason: res.reason,
-            model: correctionModel,
-            startMs: Math.round(seg.start * 1000),
-            endMs: Math.round(seg.end * 1000),
-            sourceAudioPath: audioPath,
-          });
-          updatedTotal++;
-        }
-        addLog("info", "LLM補正", `${label}: 場面 ${sIdx + 1}/${targetScenes.length} 完了（累計更新 ${updatedTotal} 件）`);
+        const realigned = await pipelineAlignAndDiarize({
+          audioPath,
+          text: realignInput.map((s) => s.text).join(""),
+          language: lastLanguage || "zh-CN",
+          workDir: workDir || undefined,
+          segments: realignInput,
+          resume: true,
+        });
+        setAlignedSegments(realigned.segments);
       }
-      const doneMsg = `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`;
+      const doneMsg = `${label} が完了しました（${summary.completedScenes}/${summary.totalScenes} 場面完了 / 再開 ${summary.resumedScenes} / fallback ${summary.fallbackIds.length} 件 / 未知ID無視 ${summary.ignoredUnknownIds.length} 件 / 差分再アライン ${changedChunks.length} 件）。`;
       setNotice({ type: "ok", text: doneMsg });
       setPipelineStatus(doneMsg);
       addLog("success", "LLM補正", doneMsg);
@@ -833,7 +828,7 @@ export function CanonicalEditorPage() {
               <EngineSelector
                 labelPrefix="補正"
                 value={correctionSel}
-                onChange={setCorrectionSel}
+                onChange={handleCorrectionSelChange}
                 ollamaOptions={CANONICAL_CORRECTION_LLM_OPTIONS}
                 disabled={correctingSegmentId !== null || batchCorrecting}
               />

@@ -1,0 +1,1832 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use contextual_subtitle_studio_lib::commands::local_asr::{
+    cleanup_work_job, is_unc_path, local_asr_transcribe_core, LocalAsrTranscribeCoreParams,
+};
+use contextual_subtitle_studio_lib::commands::pipeline::{
+    pipeline_align_and_diarize_core, pipeline_api_chat, pipeline_check_prerequisites,
+    pipeline_cli_chat, pipeline_ollama_chat_core, AlignInputSegment, AlignedUtterance,
+};
+use contextual_subtitle_studio_lib::commands::transcribe::get_audio_duration_secs;
+use contextual_subtitle_studio_lib::pipeline::job::compute_job_id;
+use contextual_subtitle_studio_lib::pipeline::scene_pipeline::{
+    apply_outputs_non_mutating, detect_changed_chunks_for_realign, detect_screen_line_overflows,
+    map_asr2_to_utterances, render_ass_unified, render_srt_unified, run_scene_compaction_pipeline,
+    run_scene_llm_pipeline, validate_render_utterances, Asr2SegmentRef, CleanupPolicy,
+    SceneItemOutput, SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS,
+    DEFAULT_SCENE_MAX_ITEMS,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "css-cli",
+    version,
+    about = "Contextual Subtitle Studio CUI/CLI pipeline runner"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run the subtitle generation pipeline (full or selected stages)
+    Run(Box<RunArgs>),
+    /// Show saved project.json status and completed stages
+    Status(StatusArgs),
+    /// Evaluate generated SRT against a reference SRT using scripts/eval_asr.py
+    Benchmark(BenchmarkArgs),
+    /// Diagnose Docker, ffmpeg, nemo-speech, Ollama, and configured API key availability
+    Doctor(DoctorArgs),
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PipelineStageArg {
+    AudioExtract,
+    Diarization,
+    Chunks,
+    Asr1,
+    Asr2,
+    Alignment,
+    Correction,
+    Translation,
+    Export,
+}
+
+impl PipelineStageArg {
+    fn order(self) -> u8 {
+        match self {
+            Self::AudioExtract => 1,
+            Self::Diarization => 2,
+            Self::Chunks => 3,
+            Self::Asr1 => 4,
+            Self::Asr2 => 5,
+            Self::Alignment => 6,
+            Self::Correction => 7,
+            Self::Translation => 8,
+            Self::Export => 9,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AudioExtract => "audio_extract",
+            Self::Diarization => "diarization",
+            Self::Chunks => "chunks",
+            Self::Asr1 => "asr_1",
+            Self::Asr2 => "asr_2",
+            Self::Alignment => "alignment",
+            Self::Correction => "correction",
+            Self::Translation => "translation",
+            Self::Export => "export",
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ConfigFile {
+    input: Option<String>,
+    work_dir: Option<String>,
+    output_dir: Option<String>,
+    output_dest: Option<String>,
+    base_name: Option<String>,
+    formats: Option<String>,
+    lang: Option<String>,
+    mode: Option<String>,
+    engine1: Option<String>,
+    engine2: Option<String>,
+    anchor: Option<u8>,
+    batch1: Option<usize>,
+    batch2: Option<usize>,
+    num_speakers: Option<String>,
+    skip_correction: Option<bool>,
+    skip_translation: Option<bool>,
+    max_cue_chars: Option<usize>,
+    src_max_chars: Option<usize>,
+    src_max_lines: Option<usize>,
+    jp_max_chars: Option<usize>,
+    jp_max_lines: Option<usize>,
+    screen_max_lines: Option<usize>,
+    max_cps: Option<f64>,
+    end_linger_secs: Option<f64>,
+    cleanup: Option<String>,
+    allow_provisional: Option<bool>,
+    correction_backend: Option<String>,
+    correction_provider: Option<String>,
+    correction_model: Option<String>,
+    translation_backend: Option<String>,
+    translation_provider: Option<String>,
+    translation_model: Option<String>,
+    glossary: Option<String>,
+    background: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct RunArgs {
+    /// Optional JSON/YAML config file (CLI flags take precedence)
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// Input video or audio file (UNC paths supported with local --work-dir)
+    #[arg(long)]
+    input: Option<String>,
+
+    /// Local working directory (UNC paths are rejected)
+    #[arg(long)]
+    work_dir: Option<String>,
+
+    /// Final output directory override
+    #[arg(long)]
+    output_dir: Option<String>,
+
+    /// Output destination: both | work_dir | source_dir
+    #[arg(long, default_value = "both")]
+    output_dest: String,
+
+    /// Cleanup mode: never | after_export (keep is accepted as alias for never)
+    #[arg(long)]
+    cleanup: Option<String>,
+
+    /// Output file base name override
+    #[arg(long)]
+    base_name: Option<String>,
+
+    /// Comma-separated output formats (e.g. srt,ass,json,txt)
+    #[arg(long, default_value = "srt,ass")]
+    formats: String,
+
+    /// Run only a single stage (mutually exclusive with --from / --to)
+    #[arg(long)]
+    only_stage: Option<PipelineStageArg>,
+
+    /// Starting stage
+    #[arg(long)]
+    from: Option<PipelineStageArg>,
+
+    /// Ending stage
+    #[arg(long)]
+    to: Option<PipelineStageArg>,
+
+    /// Resume from saved chunks / stages
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    resume: bool,
+
+    /// Disable resuming from saved chunks / stages
+    #[arg(long, default_value_t = false)]
+    no_resume: bool,
+
+    /// Skip LLM source correction
+    #[arg(long, default_value_t = false)]
+    skip_correction: bool,
+
+    /// Skip Japanese translation
+    #[arg(long, default_value_t = false)]
+    skip_translation: bool,
+
+    /// Source language: zh-CN | yue-Hant-HK | ko-KR
+    #[arg(long, default_value = "zh-CN")]
+    lang: String,
+
+    /// ASR mode: single | dual
+    #[arg(long, default_value = "dual")]
+    mode: String,
+
+    /// Primary ASR engine ID
+    #[arg(long, default_value = "qwen3-asr")]
+    engine1: String,
+
+    /// Secondary ASR engine ID
+    #[arg(long, default_value = "firered-asr2-aed")]
+    engine2: String,
+
+    /// Timestamp anchor engine: 1 | 2
+    #[arg(long, default_value_t = 1)]
+    anchor: u8,
+
+    /// Batch size for ASR 1
+    #[arg(long)]
+    batch1: Option<usize>,
+
+    /// Batch size for ASR 2
+    #[arg(long)]
+    batch2: Option<usize>,
+
+    /// Speaker count hint
+    #[arg(long, default_value = "auto")]
+    num_speakers: String,
+
+    /// Pause threshold (ms) for subtitle splitting
+    #[arg(long, default_value_t = 450)]
+    pause_threshold_ms: u64,
+
+    /// [Deprecated] Legacy max chars per cue fallback (used only when --src-max-chars / --jp-max-chars are unset)
+    #[arg(long)]
+    max_cue_chars: Option<usize>,
+
+    /// Source subtitle max chars per cue (>= 8, default 24)
+    #[arg(long)]
+    src_max_chars: Option<usize>,
+
+    /// Source subtitle max lines per cue (1..=3, default 3)
+    #[arg(long)]
+    src_max_lines: Option<usize>,
+
+    /// Japanese subtitle max chars per cue (>= 8, default 24)
+    #[arg(long)]
+    jp_max_chars: Option<usize>,
+
+    /// Japanese subtitle max lines per cue (1..=3, default 3)
+    #[arg(long)]
+    jp_max_lines: Option<usize>,
+
+    /// Screen-wide simultaneous-speech max lines (1..=3, default 3)
+    #[arg(long)]
+    screen_max_lines: Option<usize>,
+
+    /// Display linger seconds after speech end (0.0..=2.0, default 0.7)
+    #[arg(long)]
+    end_linger_secs: Option<f64>,
+
+    /// Explicitly allow provisional/unresolved timestamps on export (writes *_provisional and exits 6)
+    #[arg(long, default_value_t = false)]
+    allow_provisional: bool,
+
+    /// Correction backend: ollama | cli | api
+    #[arg(long, default_value = "ollama")]
+    correction_backend: String,
+
+    /// Correction provider ID
+    #[arg(long)]
+    correction_provider: Option<String>,
+
+    /// Correction model ID
+    #[arg(long)]
+    correction_model: Option<String>,
+
+    /// Correction reasoning effort: low | medium | high
+    #[arg(long)]
+    correction_effort: Option<String>,
+
+    /// Correction reasoning toggle: on | off
+    #[arg(long)]
+    correction_reasoning: Option<String>,
+
+    /// Translation backend: ollama | cli | api
+    #[arg(long, default_value = "ollama")]
+    translation_backend: String,
+
+    /// Translation provider ID
+    #[arg(long)]
+    translation_provider: Option<String>,
+
+    /// Translation model ID
+    #[arg(long)]
+    translation_model: Option<String>,
+
+    /// Translation reasoning effort: low | medium | high
+    #[arg(long)]
+    translation_effort: Option<String>,
+
+    /// Translation reasoning toggle: on | off
+    #[arg(long)]
+    translation_reasoning: Option<String>,
+
+    /// Compactness backend: ollama | cli | api
+    #[arg(long)]
+    compact_backend: Option<String>,
+
+    /// Compactness provider ID
+    #[arg(long)]
+    compact_provider: Option<String>,
+
+    /// Compactness model ID
+    #[arg(long)]
+    compact_model: Option<String>,
+
+    /// Max CPS for compaction (0 disables compaction, default 4.0)
+    #[arg(long)]
+    max_cps: Option<f64>,
+
+    /// Media duration in seconds for overflow validation
+    #[arg(long)]
+    duration_secs: Option<f64>,
+
+    /// Optional glossary CSV/text path
+    #[arg(long)]
+    glossary: Option<String>,
+
+    /// Optional background info text path
+    #[arg(long)]
+    background: Option<String>,
+
+    /// Log output format on stderr
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
+    log_format: LogFormat,
+
+    /// Minimize progress logging
+    #[arg(long, default_value_t = false)]
+    quiet: bool,
+
+    /// Print execution plan without running Docker or LLMs
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+struct StatusArgs {
+    #[arg(long)]
+    input: String,
+
+    #[arg(long)]
+    work_dir: String,
+
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
+    log_format: LogFormat,
+}
+
+#[derive(Args, Debug)]
+struct BenchmarkArgs {
+    #[arg(long)]
+    hypothesis: PathBuf,
+
+    #[arg(long)]
+    reference: PathBuf,
+
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct DoctorArgs {
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
+    log_format: LogFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRunPlan {
+    input: PathBuf,
+    work_dir: PathBuf,
+    job_id: String,
+    job_dir: PathBuf,
+    stages: Vec<PipelineStageArg>,
+    resume: bool,
+    output_dir: PathBuf,
+    base_name: String,
+    formats: Vec<String>,
+}
+
+fn load_config_file(path: &Path) -> Result<ConfigFile, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("設定ファイル読込失敗 ({}): {e}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "yaml" || ext == "yml" {
+        serde_yaml::from_str(&raw).map_err(|e| format!("YAML 解析失敗: {e}"))
+    } else {
+        serde_json::from_str(&raw).map_err(|e| format!("JSON 解析失敗: {e}"))
+    }
+}
+
+fn resolve_stages(args: &RunArgs) -> Result<Vec<PipelineStageArg>, String> {
+    if args.only_stage.is_some() && (args.from.is_some() || args.to.is_some()) {
+        return Err("--only-stage は --from / --to と同時指定できません。".to_string());
+    }
+    let all = [
+        PipelineStageArg::AudioExtract,
+        PipelineStageArg::Diarization,
+        PipelineStageArg::Chunks,
+        PipelineStageArg::Asr1,
+        PipelineStageArg::Asr2,
+        PipelineStageArg::Alignment,
+        PipelineStageArg::Correction,
+        PipelineStageArg::Translation,
+        PipelineStageArg::Export,
+    ];
+    if let Some(only) = args.only_stage {
+        return Ok(vec![only]);
+    }
+    let start = args.from.map(|s| s.order()).unwrap_or(1);
+    let end = args.to.map(|s| s.order()).unwrap_or(9);
+    if start > end {
+        return Err("--from は --to 以前の工程を指定してください。".to_string());
+    }
+    let mut selected = Vec::new();
+    for s in all {
+        if s.order() < start || s.order() > end {
+            continue;
+        }
+        if s == PipelineStageArg::Asr2 && args.mode.trim().eq_ignore_ascii_case("single") {
+            continue;
+        }
+        if s == PipelineStageArg::Correction && args.skip_correction {
+            continue;
+        }
+        if s == PipelineStageArg::Translation && args.skip_translation {
+            continue;
+        }
+        selected.push(s);
+    }
+    Ok(selected)
+}
+
+fn parse_cleanup_policy(raw: &str) -> Result<CleanupPolicy, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "never" | "keep" => Ok(CleanupPolicy::Never),
+        "after_export" => Ok(CleanupPolicy::AfterExport),
+        other => Err(format!("不正な cleanup ポリシーです: {other}（never | after_export を指定してください）")),
+    }
+}
+
+/// Resolve `SharedPipelineConfig` with strict precedence:
+/// `CLI flags > config file > SharedPipelineConfig::default()`.
+/// Returns `(config, warnings)` including legacy `--max-cue-chars` conflict warnings.
+fn resolve_shared_config(
+    args: &RunArgs,
+    cfg: Option<&ConfigFile>,
+) -> Result<(SharedPipelineConfig, Vec<String>), String> {
+    let def = SharedPipelineConfig::default();
+    let mut warnings = Vec::new();
+    let legacy_chars = args
+        .max_cue_chars
+        .or_else(|| cfg.and_then(|c| c.max_cue_chars));
+
+    let explicit_src_chars = args
+        .src_max_chars
+        .or_else(|| cfg.and_then(|c| c.src_max_chars));
+    let explicit_jp_chars = args
+        .jp_max_chars
+        .or_else(|| cfg.and_then(|c| c.jp_max_chars));
+
+    let src_max_chars = match (explicit_src_chars, legacy_chars) {
+        (Some(new_val), Some(_)) => {
+            warnings.push("--src-max-chars と旧 --max-cue-chars が両方指定されたため、--src-max-chars を優先します。".to_string());
+            new_val
+        }
+        (Some(new_val), None) => new_val,
+        (None, Some(old_val)) => old_val,
+        (None, None) => def.src_max_chars,
+    };
+
+    let jp_max_chars = match (explicit_jp_chars, legacy_chars) {
+        (Some(new_val), Some(_)) => {
+            warnings.push("--jp-max-chars と旧 --max-cue-chars が両方指定されたため、--jp-max-chars を優先します。".to_string());
+            new_val
+        }
+        (Some(new_val), None) => new_val,
+        (None, Some(old_val)) => old_val,
+        (None, None) => def.jp_max_chars,
+    };
+
+    let cleanup_policy = if let Some(ref c) = args.cleanup {
+        parse_cleanup_policy(c)?
+    } else if let Some(ref c) = cfg.and_then(|c| c.cleanup.clone()) {
+        parse_cleanup_policy(c)?
+    } else {
+        def.cleanup_policy
+    };
+
+    let shared = SharedPipelineConfig {
+        src_max_chars,
+        src_max_lines: args
+            .src_max_lines
+            .or_else(|| cfg.and_then(|c| c.src_max_lines))
+            .unwrap_or(def.src_max_lines),
+        jp_max_chars,
+        jp_max_lines: args
+            .jp_max_lines
+            .or_else(|| cfg.and_then(|c| c.jp_max_lines))
+            .unwrap_or(def.jp_max_lines),
+        screen_max_lines: args
+            .screen_max_lines
+            .or_else(|| cfg.and_then(|c| c.screen_max_lines))
+            .unwrap_or(def.screen_max_lines),
+        max_cps: args
+            .max_cps
+            .or_else(|| cfg.and_then(|c| c.max_cps))
+            .unwrap_or(def.max_cps),
+        end_linger_secs: args
+            .end_linger_secs
+            .or_else(|| cfg.and_then(|c| c.end_linger_secs))
+            .unwrap_or(def.end_linger_secs),
+        cleanup_policy,
+        allow_provisional: args.allow_provisional
+            || cfg.and_then(|c| c.allow_provisional).unwrap_or(def.allow_provisional),
+    };
+    shared.validate()?;
+    Ok((shared, warnings))
+}
+
+fn validate_and_resolve_run(args: &RunArgs, cfg: Option<&ConfigFile>) -> Result<ResolvedRunPlan, String> {
+    let input_str = args
+        .input
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.input.clone()))
+        .ok_or_else(|| "--input を指定してください。".to_string())?;
+    let work_dir_str = args
+        .work_dir
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.work_dir.clone()))
+        .ok_or_else(|| "--work-dir を指定してください。".to_string())?;
+    if work_dir_str.trim().is_empty() {
+        return Err("--work-dir が空です。".to_string());
+    }
+    if is_unc_path(&work_dir_str) {
+        return Err("--work-dir に UNC パスは指定できません。ローカルディレクトリを指定してください。".to_string());
+    }
+
+    let stages = resolve_stages(args)?;
+    let input = PathBuf::from(input_str.trim());
+    let work_dir = PathBuf::from(work_dir_str.trim());
+    let job_id = compute_job_id(&input);
+    let job_dir = work_dir.join("_work").join(&job_id);
+    let base_name = args
+        .base_name
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.base_name.clone()))
+        .unwrap_or_else(|| {
+            input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("output")
+                .to_string()
+        });
+    let output_dir = args
+        .output_dir
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.output_dir.clone()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| job_dir.join("output"));
+    let formats_raw = args.formats.clone();
+    let formats = formats_raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let resume = if args.no_resume { false } else { args.resume };
+
+    Ok(ResolvedRunPlan {
+        input,
+        work_dir,
+        job_id,
+        job_dir,
+        stages,
+        resume,
+        output_dir,
+        base_name,
+        formats,
+    })
+}
+
+fn log_event(format: LogFormat, quiet: bool, level: &str, stage: &str, message: &str) {
+    if quiet && level == "info" {
+        return;
+    }
+    match format {
+        LogFormat::Text => eprintln!("[{level}] [{stage}] {message}"),
+        LogFormat::Json => {
+            let line = serde_json::json!({
+                "level": level,
+                "stage": stage,
+                "message": message,
+            });
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn normalize_local_lang(lang: &str) -> String {
+    match lang.trim() {
+        "zh-CN" | "zh" => "zh".to_string(),
+        "yue-Hant-HK" | "yue" => "yue".to_string(),
+        "ko-KR" | "ko" => "ko".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_srt_time(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1000;
+    let rem = ms % 1000;
+    format!("{h:02}:{m:02}:{s:02},{rem:03}")
+}
+
+fn format_ass_time(ms: u64) -> String {
+    let cs = ms / 10;
+    let h = cs / 360_000;
+    let m = (cs % 360_000) / 6_000;
+    let s = (cs % 6_000) / 100;
+    let rem = cs % 100;
+    format!("{h}:{m:02}:{s:02}.{rem:02}")
+}
+
+fn render_srt_from_utterances(utts: &[AlignedUtterance], linger_ms: u64) -> String {
+    let mut out = String::new();
+    for (idx, u) in utts.iter().enumerate() {
+        let mut end = u.end_ms.saturating_add(linger_ms);
+        if let Some(next) = utts.get(idx + 1) {
+            if u.end_ms <= next.start_ms && end > next.start_ms {
+                end = next.start_ms;
+            }
+        }
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_time(u.start_ms),
+            format_srt_time(end),
+            u.text.trim()
+        ));
+    }
+    out
+}
+
+fn render_ass_from_utterances(utts: &[AlignedUtterance], linger_ms: u64) -> String {
+    let mut out = String::from(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Yu Gothic UI,56,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    for (idx, u) in utts.iter().enumerate() {
+        let mut end = u.end_ms.saturating_add(linger_ms);
+        if let Some(next) = utts.get(idx + 1) {
+            if u.end_ms <= next.start_ms && end > next.start_ms {
+                end = next.start_ms;
+            }
+        }
+        let body = u.text.trim().replace('\n', "\\N");
+        out.push_str(&format!(
+            "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+            format_ass_time(u.start_ms),
+            format_ass_time(end),
+            body
+        ));
+    }
+    out
+}
+
+fn render_txt_from_utterances(utts: &[AlignedUtterance]) -> String {
+    utts.iter()
+        .map(|u| u.text.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn resolve_export_dirs(
+    output_dir_override: Option<&PathBuf>,
+    output_dest: &str,
+    input: &Path,
+    work_dir: &Path,
+) -> Vec<PathBuf> {
+    if let Some(explicit) = output_dir_override {
+        return vec![explicit.clone()];
+    }
+    let work_out = work_dir.join("output");
+    let source_dir = input.parent().map(|p| p.to_path_buf());
+    match output_dest.trim().to_ascii_lowercase().as_str() {
+        "work_dir" => vec![work_out],
+        "source_dir" => source_dir.into_iter().collect(),
+        _ => {
+            let mut dirs = vec![work_out];
+            if let Some(sd) = source_dir {
+                if dirs[0] != sd {
+                    dirs.push(sd);
+                }
+            }
+            dirs
+        }
+    }
+}
+
+fn parse_asr_json_file(path: &Path) -> (String, Vec<AlignInputSegment>) {
+    let mut text = String::new();
+    let mut segs = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            if let Some(arr) = v.get("segments").and_then(|s| s.as_array()) {
+                for s in arr {
+                    if let (Some(st), Some(en), Some(tx)) = (
+                        s.get("startSecs").or_else(|| s.get("start")).and_then(|x| x.as_f64()),
+                        s.get("endSecs").or_else(|| s.get("end")).and_then(|x| x.as_f64()),
+                        s.get("text").and_then(|x| x.as_str()),
+                    ) {
+                        segs.push(AlignInputSegment {
+                            start_secs: st,
+                            end_secs: en,
+                            text: tx.to_string(),
+                            chunk_id: s.get("chunkId").and_then(|c| c.as_str()).map(|c| c.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (text, segs)
+}
+
+async fn run_llm_chat(
+    backend: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    reasoning: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, String> {
+    let model_name = model.unwrap_or("default").to_string();
+    match backend.trim().to_ascii_lowercase().as_str() {
+        "ollama" => {
+            pipeline_ollama_chat_core(
+                None,
+                model_name,
+                system_prompt.to_string(),
+                user_prompt.to_string(),
+                Some(false),
+                None,
+                Some(0.1),
+            )
+            .await
+        }
+        "api" => {
+            pipeline_api_chat(
+                provider.unwrap_or("deepseek").to_string(),
+                model_name,
+                system_prompt.to_string(),
+                user_prompt.to_string(),
+                Some(false),
+                Some(0.1),
+            )
+            .await
+        }
+        "cli" => {
+            pipeline_cli_chat(
+                provider.unwrap_or("codex").to_string(),
+                model_name,
+                effort.map(|s| s.to_string()),
+                reasoning.map(|s| s.to_string()),
+                system_prompt.to_string(),
+                user_prompt.to_string(),
+            )
+            .await
+        }
+        other => Err(format!("未対応の LLM バックエンドです: {other}")),
+    }
+}
+
+async fn execute_run(args: RunArgs) -> ExitCode {
+    let cfg = match args.config.as_deref() {
+        Some(path) => match load_config_file(path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log_event(args.log_format, false, "error", "config", &e);
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let plan = match validate_and_resolve_run(&args, cfg.as_ref()) {
+        Ok(p) => p,
+        Err(e) => {
+            log_event(args.log_format, false, "error", "args", &e);
+            return ExitCode::from(2);
+        }
+    };
+
+    let (shared_cfg, cfg_warnings) = match resolve_shared_config(&args, cfg.as_ref()) {
+        Ok(res) => res,
+        Err(e) => {
+            log_event(args.log_format, false, "error", "config", &e);
+            return ExitCode::from(2);
+        }
+    };
+    for w in cfg_warnings {
+        log_event(args.log_format, false, "warning", "config", &w);
+    }
+
+    let stages_list: Vec<&str> = plan.stages.iter().map(|s| s.as_str()).collect();
+    if args.dry_run {
+        let payload = serde_json::json!({
+            "dryRun": true,
+            "input": plan.input,
+            "workDir": plan.work_dir,
+            "jobId": plan.job_id,
+            "jobDir": plan.job_dir,
+            "stages": stages_list,
+            "resume": plan.resume,
+            "outputDir": plan.output_dir,
+            "baseName": plan.base_name,
+            "formats": plan.formats,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        return ExitCode::SUCCESS;
+    }
+
+    if !plan.input.exists() {
+        log_event(
+            args.log_format,
+            false,
+            "error",
+            "args",
+            &format!("入力ファイルが見つかりません: {}", plan.input.display()),
+        );
+        return ExitCode::from(2);
+    }
+
+    let prereq = pipeline_check_prerequisites();
+    if prereq.docker.path.is_none() || prereq.ffmpeg.path.is_none() {
+        log_event(
+            args.log_format,
+            false,
+            "error",
+            "env",
+            "Docker または ffmpeg が見つかりません。`css-cli doctor` で確認してください。",
+        );
+        return ExitCode::from(3);
+    }
+
+    let local_lang = normalize_local_lang(&args.lang);
+    let prompt_text = args
+        .glossary
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let output_dir_default = plan.job_dir.join("asr_output");
+    let jobs_dir_default = plan.work_dir.clone();
+
+    let mut asr1_text = String::new();
+    let mut asr1_segments: Vec<AlignInputSegment> = Vec::new();
+    let mut asr2_text = String::new();
+    let mut asr2_segments: Vec<AlignInputSegment> = Vec::new();
+    let mut aligned_utterances: Vec<AlignedUtterance> = Vec::new();
+    let mut translated_utterances: Vec<AlignedUtterance> = Vec::new();
+
+    if plan.stages.contains(&PipelineStageArg::Asr1) {
+        log_event(args.log_format, args.quiet, "info", "asr_1", &format!("実行開始: {}", args.engine1));
+        let res = local_asr_transcribe_core(
+            None,
+            None,
+            LocalAsrTranscribeCoreParams {
+                engine: args.engine1.clone(),
+                audio_path: plan.input.to_string_lossy().to_string(),
+                prompt: prompt_text.clone(),
+                language: Some(local_lang.clone()),
+                enable_diarization: Some(false),
+                num_speakers: Some(args.num_speakers.clone()),
+                output_formats: Some(vec!["json".to_string()]),
+                work_dir: Some(plan.work_dir.to_string_lossy().to_string()),
+                batch_size: args.batch1,
+                resume: Some(plan.resume),
+                stage_slot: Some("asr_1".to_string()),
+                compute_mode: "gpu".to_string(),
+                default_output_dir: output_dir_default.clone(),
+                default_jobs_dir: jobs_dir_default.clone(),
+            },
+        )
+        .await;
+        match res {
+            Ok(r) if r.ok => {
+                if let Some(tp) = r.transcript_path {
+                    let (t, s) = parse_asr_json_file(Path::new(&tp));
+                    asr1_text = t;
+                    asr1_segments = s;
+                }
+            }
+            Ok(r) => {
+                log_event(args.log_format, false, "error", "asr_1", &r.message);
+                return ExitCode::from(4);
+            }
+            Err(e) => {
+                log_event(args.log_format, false, "error", "asr_1", &e);
+                return ExitCode::from(4);
+            }
+        }
+    }
+
+    if plan.stages.contains(&PipelineStageArg::Asr2) {
+        log_event(args.log_format, args.quiet, "info", "asr_2", &format!("実行開始: {}", args.engine2));
+        let res = local_asr_transcribe_core(
+            None,
+            None,
+            LocalAsrTranscribeCoreParams {
+                engine: args.engine2.clone(),
+                audio_path: plan.input.to_string_lossy().to_string(),
+                prompt: prompt_text.clone(),
+                language: Some(local_lang.clone()),
+                enable_diarization: Some(false),
+                num_speakers: Some(args.num_speakers.clone()),
+                output_formats: Some(vec!["json".to_string()]),
+                work_dir: Some(plan.work_dir.to_string_lossy().to_string()),
+                batch_size: args.batch2,
+                resume: Some(plan.resume),
+                stage_slot: Some("asr_2".to_string()),
+                compute_mode: "gpu".to_string(),
+                default_output_dir: output_dir_default.clone(),
+                default_jobs_dir: jobs_dir_default.clone(),
+            },
+        )
+        .await;
+        match res {
+            Ok(r) if r.ok => {
+                if let Some(tp) = r.transcript_path {
+                    let (t, s) = parse_asr_json_file(Path::new(&tp));
+                    asr2_text = t;
+                    asr2_segments = s;
+                }
+            }
+            Ok(r) => {
+                log_event(args.log_format, false, "error", "asr_2", &r.message);
+                return ExitCode::from(4);
+            }
+            Err(e) => {
+                log_event(args.log_format, false, "error", "asr_2", &e);
+                return ExitCode::from(4);
+            }
+        }
+    }
+
+    // If ASR results were skipped (e.g., --from alignment), load saved merged.json files.
+    if asr1_text.trim().is_empty() {
+        let saved1 = plan.job_dir.join("asr").join(&args.engine1).join("merged.json");
+        if saved1.exists() {
+            let (t, s) = parse_asr_json_file(&saved1);
+            asr1_text = t;
+            asr1_segments = s;
+        }
+    }
+    if asr2_text.trim().is_empty() {
+        let saved2 = plan.job_dir.join("asr").join(&args.engine2).join("merged.json");
+        if saved2.exists() {
+            let (t, s) = parse_asr_json_file(&saved2);
+            asr2_text = t;
+            asr2_segments = s;
+        }
+    }
+
+    let (anchor_text, anchor_segments, _secondary_ref_text) = if args.anchor == 2 && !asr2_text.trim().is_empty() {
+        (asr2_text.clone(), asr2_segments.clone(), asr1_text.clone())
+    } else {
+        (asr1_text.clone(), asr1_segments.clone(), asr2_text.clone())
+    };
+
+    if plan.stages.contains(&PipelineStageArg::Alignment) {
+        if anchor_text.trim().is_empty() {
+            log_event(args.log_format, false, "error", "alignment", "アラインメント対象の ASR テキストが見つかりません。");
+            return ExitCode::from(4);
+        }
+        log_event(args.log_format, args.quiet, "info", "alignment", "Forced Aligner 実行開始");
+        let segs_opt = if anchor_segments.is_empty() {
+            None
+        } else {
+            Some(anchor_segments)
+        };
+        match pipeline_align_and_diarize_core(
+            None,
+            plan.input.to_string_lossy().to_string(),
+            anchor_text.clone(),
+            local_lang.clone(),
+            Some(plan.work_dir.to_string_lossy().to_string()),
+            Some(plan.job_id.clone()),
+            segs_opt,
+            Some(plan.resume),
+        )
+        .await
+        {
+            Ok(res) => {
+                aligned_utterances = res.segments;
+                log_event(
+                    args.log_format,
+                    args.quiet,
+                    "info",
+                    "alignment",
+                    &format!("完了: {} 件", aligned_utterances.len()),
+                );
+            }
+            Err(e) => {
+                log_event(args.log_format, false, "error", "alignment", &e);
+                return ExitCode::from(4);
+            }
+        }
+    }
+
+    if plan.stages.contains(&PipelineStageArg::Correction) && !aligned_utterances.is_empty() {
+        if let Some(model) = args.correction_model.as_deref() {
+            log_event(args.log_format, args.quiet, "info", "correction", &format!("場面単位 JSON 補正開始: {model}"));
+            let mut scene_utts = build_scene_utterances(&aligned_utterances);
+            let a2_refs: Vec<Asr2SegmentRef> = asr2_segments
+                .iter()
+                .map(|s| Asr2SegmentRef {
+                    start_secs: s.start_secs,
+                    end_secs: s.end_secs,
+                    text: s.text.clone(),
+                    chunk_id: s.chunk_id.clone(),
+                })
+                .collect();
+            map_asr2_to_utterances(&mut scene_utts, &a2_refs);
+            let backend = args.correction_backend.clone();
+            let provider = args.correction_provider.clone();
+            let model_s = model.to_string();
+            let effort = args.correction_effort.clone();
+            let reasoning = args.correction_reasoning.clone();
+            match run_scene_llm_pipeline(
+                "correction",
+                &scene_utts,
+                Some(&plan.job_dir),
+                plan.resume,
+                DEFAULT_SCENE_GAP_MS,
+                DEFAULT_SCENE_MAX_ITEMS,
+                "standard",
+                |sys, usr| {
+                    let b = backend.clone();
+                    let p = provider.clone();
+                    let m = model_s.clone();
+                    let e = effort.clone();
+                    let r = reasoning.clone();
+                    async move {
+                        run_llm_chat(
+                            &b,
+                            p.as_deref(),
+                            Some(&m),
+                            e.as_deref(),
+                            r.as_deref(),
+                            &sys,
+                            &usr,
+                        )
+                        .await
+                    }
+                },
+                |evt| {
+                    log_event(
+                        args.log_format,
+                        args.quiet,
+                        "info",
+                        "correction",
+                        &format!(
+                            "scene {}/{}: {} (resumed={}, fallback={}, unknown={})",
+                            evt.scene_index,
+                            evt.scene_total,
+                            evt.status,
+                            evt.resumed,
+                            evt.fallback_count,
+                            evt.unknown_id_count
+                        ),
+                    );
+                },
+            )
+            .await
+            {
+                Ok(summary) => {
+                    let changed_count = apply_correction_and_realign_if_changed(
+                        &scene_utts,
+                        &summary.outputs,
+                        &mut aligned_utterances,
+                        |corrected_full, realign_segs| {
+                            let input_s = plan.input.to_string_lossy().to_string();
+                            let lang = local_lang.clone();
+                            let work_s = plan.work_dir.to_string_lossy().to_string();
+                            let job_s = plan.job_id.clone();
+                            async move {
+                                log_event(
+                                    args.log_format,
+                                    args.quiet,
+                                    "info",
+                                    "realign",
+                                    &format!("補正変更チャンク {} 件を差分再アラインメント中...", realign_segs.len()),
+                                );
+                                pipeline_align_and_diarize_core(
+                                    None,
+                                    input_s,
+                                    corrected_full,
+                                    lang,
+                                    Some(work_s),
+                                    Some(job_s),
+                                    Some(realign_segs),
+                                    Some(true),
+                                )
+                                .await
+                                .map(|r| r.segments)
+                            }
+                        },
+                    )
+                    .await;
+                    match changed_count {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            log_event(
+                                args.log_format,
+                                args.quiet,
+                                "info",
+                                "realign",
+                                &format!("差分再アラインメント完了: {n} チャンク"),
+                            );
+                        }
+                        Err(e) => {
+                            log_event(
+                                args.log_format,
+                                false,
+                                "error",
+                                "realign",
+                                &format!("差分再アラインメントに失敗しました: {e}"),
+                            );
+                            return ExitCode::from(4);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log_event(args.log_format, false, "error", "correction", &e);
+                    return ExitCode::from(4);
+                }
+            }
+        }
+    }
+
+    if plan.stages.contains(&PipelineStageArg::Translation) && !aligned_utterances.is_empty() {
+        if let Some(model) = args.translation_model.as_deref() {
+            log_event(args.log_format, args.quiet, "info", "translation", &format!("場面単位 JSON 翻訳開始: {model}"));
+            let scene_utts = build_scene_utterances(&aligned_utterances);
+            let backend = args.translation_backend.clone();
+            let provider = args.translation_provider.clone();
+            let model_s = model.to_string();
+            let effort = args.translation_effort.clone();
+            let reasoning = args.translation_reasoning.clone();
+            match run_scene_llm_pipeline(
+                "translation",
+                &scene_utts,
+                Some(&plan.job_dir),
+                plan.resume,
+                DEFAULT_SCENE_GAP_MS,
+                DEFAULT_SCENE_MAX_ITEMS,
+                "standard",
+                |sys, usr| {
+                    let b = backend.clone();
+                    let p = provider.clone();
+                    let m = model_s.clone();
+                    let e = effort.clone();
+                    let r = reasoning.clone();
+                    async move {
+                        run_llm_chat(
+                            &b,
+                            p.as_deref(),
+                            Some(&m),
+                            e.as_deref(),
+                            r.as_deref(),
+                            &sys,
+                            &usr,
+                        )
+                        .await
+                    }
+                },
+                |evt| {
+                    log_event(
+                        args.log_format,
+                        args.quiet,
+                        "info",
+                        "translation",
+                        &format!(
+                            "scene {}/{}: {} (resumed={}, fallback={}, unknown={})",
+                            evt.scene_index,
+                            evt.scene_total,
+                            evt.status,
+                            evt.resumed,
+                            evt.fallback_count,
+                            evt.unknown_id_count
+                        ),
+                    );
+                },
+            )
+            .await
+            {
+                Ok(summary) => {
+                    let mut jp_utts = apply_outputs_non_mutating(&scene_utts, &summary.outputs);
+                    if shared_cfg.max_cps > 0.0 {
+                        let c_model = args
+                            .compact_model
+                            .as_deref()
+                            .unwrap_or(model)
+                            .to_string();
+                        let c_backend = args
+                            .compact_backend
+                            .clone()
+                            .unwrap_or_else(|| args.translation_backend.clone());
+                        let c_provider = args
+                            .compact_provider
+                            .clone()
+                            .or_else(|| args.translation_provider.clone());
+                        let src_map: std::collections::BTreeMap<String, String> = scene_utts
+                            .iter()
+                            .map(|u| (u.id.clone(), u.text.clone()))
+                            .collect();
+                        if let Ok((compacted, cnt)) = run_scene_compaction_pipeline(
+                            &jp_utts,
+                            Some(&src_map),
+                            shared_cfg.max_cps,
+                            DEFAULT_SCENE_GAP_MS,
+                            DEFAULT_SCENE_MAX_ITEMS,
+                            |sys, usr| {
+                                let b = c_backend.clone();
+                                let p = c_provider.clone();
+                                let m = c_model.clone();
+                                async move {
+                                    run_llm_chat(&b, p.as_deref(), Some(&m), None, None, &sys, &usr)
+                                        .await
+                                }
+                            },
+                            |_| {},
+                        )
+                        .await
+                        {
+                            if cnt > 0 {
+                                log_event(
+                                    args.log_format,
+                                    args.quiet,
+                                    "info",
+                                    "compaction",
+                                    &format!("CPS コンパクト化完了: {cnt} 件圧縮"),
+                                );
+                            }
+                            jp_utts = compacted;
+                        }
+                    }
+                    translated_utterances = jp_utts
+                        .into_iter()
+                        .map(|u| AlignedUtterance {
+                            id: u.id,
+                            start_ms: u.start_ms,
+                            end_ms: u.end_ms,
+                            speaker_id: u.speaker_id,
+                            text: u.text,
+                            timestamp_source: "forced_alignment".to_string(),
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    log_event(args.log_format, false, "error", "translation", &e);
+                    return ExitCode::from(4);
+                }
+            }
+        }
+    }
+
+    if plan.stages.contains(&PipelineStageArg::Export) && !aligned_utterances.is_empty() {
+        let check_utts: Vec<SceneUtterance> = aligned_utterances
+            .iter()
+            .map(|u| SceneUtterance {
+                id: u.id.clone(),
+                start_ms: u.start_ms,
+                end_ms: u.end_ms,
+                speaker_id: u.speaker_id.clone(),
+                text: u.text.clone(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some(u.timestamp_source.clone()),
+            })
+            .collect();
+        let has_provisional = check_utts.iter().any(|u| {
+            matches!(
+                u.timestamp_source.as_deref(),
+                Some("estimated") | Some("unresolved")
+            )
+        });
+        let probed_duration = match args.duration_secs {
+            Some(d) => Some(d),
+            None => get_audio_duration_secs(plan.input.to_string_lossy().to_string()).await.ok(),
+        };
+        if let Err(err) = validate_render_utterances(&check_utts, probed_duration, shared_cfg.allow_provisional) {
+            log_event(args.log_format, false, "error", "export", &err);
+            return ExitCode::from(5);
+        }
+        let is_provisional_export = has_provisional && shared_cfg.allow_provisional;
+        if is_provisional_export {
+            log_event(
+                args.log_format,
+                false,
+                "warning",
+                "export",
+                "provisional=true: 暫定時刻を含む参考用字幕として _provisional サフィックス付きで出力します（正式成功ではありません）",
+            );
+        }
+        let target_dirs = resolve_export_dirs(
+            args.output_dir.as_ref().map(|_| &plan.output_dir),
+            &args.output_dest,
+            &plan.input,
+            &plan.work_dir,
+        );
+        let linger_ms = shared_cfg.end_linger_ms();
+        let mut all_exports_ok = true;
+        for dir in target_dirs {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                log_event(args.log_format, false, "error", "export", &e.to_string());
+                return ExitCode::from(4);
+            }
+            let bundles: Vec<(&str, &[AlignedUtterance], usize, usize)> = if !translated_utterances.is_empty() {
+                vec![
+                    (local_lang.as_str(), aligned_utterances.as_slice(), shared_cfg.src_max_chars, shared_cfg.src_max_lines),
+                    ("jp", translated_utterances.as_slice(), shared_cfg.jp_max_chars, shared_cfg.jp_max_lines),
+                ]
+            } else {
+                vec![(local_lang.as_str(), aligned_utterances.as_slice(), shared_cfg.src_max_chars, shared_cfg.src_max_lines)]
+            };
+            for (suffix, cues, max_chars, max_lines) in bundles {
+                let scene_export_utts: Vec<SceneUtterance> = cues
+                    .iter()
+                    .map(|u| SceneUtterance {
+                        id: u.id.clone(),
+                        start_ms: u.start_ms,
+                        end_ms: u.end_ms,
+                        speaker_id: u.speaker_id.clone(),
+                        text: u.text.clone(),
+                        chunk_id: None,
+                        asr2_text: None,
+                        timestamp_source: Some(u.timestamp_source.clone()),
+                    })
+                    .collect();
+                let overflows = detect_screen_line_overflows(
+                    &scene_export_utts,
+                    max_chars,
+                    max_lines,
+                    shared_cfg.screen_max_lines,
+                );
+                if !overflows.is_empty() {
+                    log_event(
+                        args.log_format,
+                        false,
+                        "warning",
+                        "export",
+                        &format!(
+                            "同時発話の画面全体行数上限 ({} 行) を超過した区間が {} 件あります（発話削除・時刻変更は行っていません）",
+                            shared_cfg.screen_max_lines,
+                            overflows.len()
+                        ),
+                    );
+                }
+                for fmt in &plan.formats {
+                    let (ext, content) = match fmt.as_str() {
+                        "srt" => (
+                            "srt",
+                            render_srt_unified(&scene_export_utts, max_chars, max_lines, linger_ms),
+                        ),
+                        "ass" => (
+                            "ass",
+                            render_ass_unified(&scene_export_utts, max_chars, max_lines, linger_ms),
+                        ),
+                        "json" => (
+                            "json",
+                            serde_json::to_string_pretty(cues).unwrap_or_default(),
+                        ),
+                        "txt" => ("txt", render_txt_from_utterances(cues)),
+                        _ => continue,
+                    };
+                    let prov_tag = if is_provisional_export { "_provisional" } else { "" };
+                    let out_path = dir.join(format!("{}_{}{}.{}", plan.base_name, suffix, prov_tag, ext));
+                    if let Err(e) = std::fs::write(&out_path, content) {
+                        all_exports_ok = false;
+                        log_event(args.log_format, false, "error", "export", &e.to_string());
+                        return ExitCode::from(4);
+                    }
+                    log_event(
+                        args.log_format,
+                        args.quiet,
+                        "info",
+                        "export",
+                        &format!("保存完了: {}", out_path.display()),
+                    );
+                }
+            }
+        }
+        if all_exports_ok && shared_cfg.cleanup_policy == CleanupPolicy::AfterExport {
+            match cleanup_work_job(
+                plan.work_dir.to_string_lossy().to_string(),
+                plan.input.to_string_lossy().to_string(),
+            ) {
+                Ok(true) => log_event(
+                    args.log_format,
+                    args.quiet,
+                    "info",
+                    "cleanup",
+                    "一時ファイル (*.tmp) を削除しました（audio_16k.wav / chunks.json 等の永続成果物は保護）",
+                ),
+                Ok(false) => {}
+                Err(e) => log_event(
+                    args.log_format,
+                    false,
+                    "warning",
+                    "cleanup",
+                    &format!("一時ファイル削除警告（字幕保存は完了）: {e}"),
+                ),
+            }
+        }
+        if is_provisional_export {
+            return ExitCode::from(6);
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn execute_status(args: StatusArgs) -> ExitCode {
+    if is_unc_path(&args.work_dir) {
+        log_event(args.log_format, false, "error", "status", "--work-dir に UNC パスは指定できません。");
+        return ExitCode::from(2);
+    }
+    let input = PathBuf::from(args.input.trim());
+    let work_dir = PathBuf::from(args.work_dir.trim());
+    let job_id = compute_job_id(&input);
+    let job_dir = work_dir.join("_work").join(&job_id);
+    let project_json = job_dir.join("project.json");
+    if !project_json.exists() {
+        println!("No saved project.json found for job {job_id} ({})", job_dir.display());
+        return ExitCode::SUCCESS;
+    }
+    match std::fs::read_to_string(&project_json)
+        .map_err(|e| format!("project.json 読込失敗: {e}"))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| format!("project.json 解析失敗: {e}")))
+    {
+        Ok(state) => {
+            if args.log_format == LogFormat::Json {
+                println!("{}", serde_json::to_string_pretty(&state).unwrap_or_default());
+            } else {
+                let pid = state.get("projectId").and_then(|v| v.as_str()).unwrap_or(&job_id);
+                println!("Project: {pid} ({})", job_dir.display());
+                if let Some(stages) = state.get("stages").and_then(|s| s.as_object()) {
+                    for (stage, info) in stages {
+                        let status = info.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        println!("  - {stage}: {status}");
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            log_event(args.log_format, false, "error", "status", &e);
+            ExitCode::from(4)
+        }
+    }
+}
+
+fn execute_benchmark(args: BenchmarkArgs) -> ExitCode {
+    let script = PathBuf::from("scripts/eval_asr.py");
+    if !script.exists() {
+        eprintln!("scripts/eval_asr.py が見つかりません。");
+        return ExitCode::from(3);
+    }
+    let mut cmd = std::process::Command::new("python");
+    cmd.arg(&script)
+        .arg("--hyp")
+        .arg(&args.hypothesis)
+        .arg("--ref")
+        .arg(&args.reference);
+    if let Some(out) = args.out {
+        cmd.arg("--out").arg(out);
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(4),
+        Err(e) => {
+            eprintln!("eval_asr.py 実行失敗: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn execute_doctor(args: DoctorArgs) -> ExitCode {
+    let prereq = pipeline_check_prerequisites();
+    let api_keys = [
+        "DEEPSEEK_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "XIAOMI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "MOONSHOT_API_KEY",
+        "ZAI_API_KEY",
+        "MINIMAX_API_KEY",
+    ];
+    let key_status: serde_json::Map<String, serde_json::Value> = api_keys
+        .iter()
+        .map(|k| {
+            let present = std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false);
+            ((*k).to_string(), serde_json::Value::Bool(present))
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "docker": prereq.docker.path.is_some(),
+        "ffmpeg": prereq.ffmpeg.path.is_some(),
+        "nemoSpeech": prereq.nemo_speech.path.is_some(),
+        "apiKeysConfigured": key_status,
+    });
+    if args.log_format == LogFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        println!("Doctor Report:");
+        println!("  docker:      {}", if prereq.docker.path.is_some() { "OK" } else { "MISSING" });
+        println!("  ffmpeg:      {}", if prereq.ffmpeg.path.is_some() { "OK" } else { "MISSING" });
+        println!("  nemo-speech: {}", if prereq.nemo_speech.path.is_some() { "OK" } else { "MISSING" });
+    }
+    if prereq.docker.path.is_some() && prereq.ffmpeg.path.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
+fn build_scene_utterances(aligned_utterances: &[AlignedUtterance]) -> Vec<SceneUtterance> {
+    aligned_utterances
+        .iter()
+        .enumerate()
+        .map(|(idx, u)| SceneUtterance {
+            id: u.id.clone(),
+            start_ms: u.start_ms,
+            end_ms: u.end_ms,
+            speaker_id: u.speaker_id.clone(),
+            text: u.text.clone(),
+            chunk_id: Some(format!("seg-{:04}", idx + 1)),
+            asr2_text: None,
+            timestamp_source: Some(u.timestamp_source.clone()),
+        })
+        .collect()
+}
+
+async fn apply_correction_and_realign_if_changed<F, Fut>(
+    scene_utts: &[SceneUtterance],
+    outputs: &std::collections::BTreeMap<String, SceneItemOutput>,
+    aligned_utterances: &mut Vec<AlignedUtterance>,
+    realign_fn: F,
+) -> Result<usize, String>
+where
+    F: FnOnce(String, Vec<AlignInputSegment>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<AlignedUtterance>, String>>,
+{
+    let changed_chunks = detect_changed_chunks_for_realign(scene_utts, outputs);
+    for u in aligned_utterances.iter_mut() {
+        if let Some(out) = outputs.get(&u.id) {
+            u.text = out.text.clone();
+        }
+    }
+    if changed_chunks.is_empty() {
+        return Ok(0);
+    }
+    let corrected_full: String = aligned_utterances.iter().map(|u| u.text.as_str()).collect();
+    let realign_segs: Vec<AlignInputSegment> = aligned_utterances
+        .iter()
+        .enumerate()
+        .map(|(idx, u)| AlignInputSegment {
+            start_secs: u.start_ms as f64 / 1000.0,
+            end_secs: u.end_ms as f64 / 1000.0,
+            text: u.text.clone(),
+            chunk_id: Some(format!("seg-{:04}", idx + 1)),
+        })
+        .collect();
+    let realigned = realign_fn(corrected_full, realign_segs).await?;
+    *aligned_utterances = realigned;
+    Ok(changed_chunks.len())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Run(args) => execute_run(*args).await,
+        Commands::Status(args) => execute_status(args),
+        Commands::Benchmark(args) => execute_benchmark(args),
+        Commands::Doctor(args) => execute_doctor(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_stage_mutually_exclusive_with_from_to() {
+        let cli = Cli::parse_from([
+            "css-cli",
+            "run",
+            "--input",
+            "a.mp4",
+            "--work-dir",
+            "C:\\work",
+            "--only-stage",
+            "alignment",
+            "--from",
+            "asr1",
+        ]);
+        let Commands::Run(args) = cli.command else { panic!("expected run") };
+        assert!(validate_and_resolve_run(&args, None).is_err());
+    }
+
+    #[test]
+    fn test_unc_work_dir_is_rejected() {
+        let cli = Cli::parse_from([
+            "css-cli",
+            "run",
+            "--input",
+            "a.mp4",
+            "--work-dir",
+            "\\\\server\\share\\work",
+        ]);
+        let Commands::Run(args) = cli.command else { panic!("expected run") };
+        let err = validate_and_resolve_run(&args, None).unwrap_err();
+        assert!(err.contains("UNC"));
+    }
+
+    #[test]
+    fn test_config_and_cli_override_and_single_mode_skips_asr2() {
+        let cfg = ConfigFile {
+            input: Some("cfg_input.mp4".to_string()),
+            work_dir: Some("C:\\cfg_work".to_string()),
+            ..Default::default()
+        };
+        let cli = Cli::parse_from([
+            "css-cli",
+            "run",
+            "--input",
+            "override.mp4",
+            "--mode",
+            "single",
+            "--skip-correction",
+            "--skip-translation",
+        ]);
+        let Commands::Run(args) = cli.command else { panic!("expected run") };
+        let plan = validate_and_resolve_run(&args, Some(&cfg)).unwrap();
+        assert_eq!(plan.input, PathBuf::from("override.mp4"));
+        assert_eq!(plan.work_dir, PathBuf::from("C:\\cfg_work"));
+        assert!(!plan.stages.contains(&PipelineStageArg::Asr2));
+        assert!(!plan.stages.contains(&PipelineStageArg::Correction));
+        assert!(!plan.stages.contains(&PipelineStageArg::Translation));
+    }
+
+    #[tokio::test]
+    async fn test_cli_correction_changed_chunk_triggers_realign_and_error_blocks_export() {
+        let mut aligned = vec![
+            AlignedUtterance {
+                id: "u1".to_string(),
+                start_ms: 0,
+                end_ms: 1500,
+                speaker_id: Some("S1".to_string()),
+                text: "原来的台词".to_string(),
+                timestamp_source: "forced_alignment".to_string(),
+            },
+            AlignedUtterance {
+                id: "u2".to_string(),
+                start_ms: 1600,
+                end_ms: 3000,
+                speaker_id: Some("S2".to_string()),
+                text: "第二句".to_string(),
+                timestamp_source: "forced_alignment".to_string(),
+            },
+        ];
+        let scene_utts = build_scene_utterances(&aligned);
+        assert_eq!(scene_utts[0].chunk_id.as_deref(), Some("seg-0001"));
+        assert_eq!(scene_utts[1].chunk_id.as_deref(), Some("seg-0002"));
+
+        // 1. Unchanged text skips realignment
+        let mut unchanged_outputs = std::collections::BTreeMap::new();
+        unchanged_outputs.insert(
+            "u1".to_string(),
+            SceneItemOutput {
+                id: "u1".to_string(),
+                text: "原来的台词".to_string(),
+                fell_back_to_original: false,
+                reason: None,
+            },
+        );
+        let unchanged_res = apply_correction_and_realign_if_changed(
+            &scene_utts,
+            &unchanged_outputs,
+            &mut aligned,
+            |_, _| async { panic!("realign should not be called when unchanged") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unchanged_res, 0);
+
+        // 2. Changed text invokes realignment and updates timestamps
+        let mut changed_outputs = std::collections::BTreeMap::new();
+        changed_outputs.insert(
+            "u1".to_string(),
+            SceneItemOutput {
+                id: "u1".to_string(),
+                text: "修正后的台词".to_string(),
+                fell_back_to_original: false,
+                reason: None,
+            },
+        );
+        let changed_res = apply_correction_and_realign_if_changed(
+            &scene_utts,
+            &changed_outputs,
+            &mut aligned,
+            |full_text, segs| async move {
+                assert!(full_text.contains("修正后的台词"));
+                assert_eq!(segs[0].chunk_id.as_deref(), Some("seg-0001"));
+                Ok(vec![
+                    AlignedUtterance {
+                        id: "u1".to_string(),
+                        start_ms: 50,
+                        end_ms: 1450,
+                        speaker_id: Some("S1".to_string()),
+                        text: "修正后的台词".to_string(),
+                        timestamp_source: "forced_alignment".to_string(),
+                    },
+                    AlignedUtterance {
+                        id: "u2".to_string(),
+                        start_ms: 1600,
+                        end_ms: 3000,
+                        speaker_id: Some("S2".to_string()),
+                        text: "第二句".to_string(),
+                        timestamp_source: "forced_alignment".to_string(),
+                    },
+                ])
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed_res, 1);
+        assert_eq!(aligned[0].start_ms, 50);
+
+        // 3. Realignment error fails closed (prevents export)
+        let scene_utts_after = build_scene_utterances(&aligned);
+        let mut err_outputs = std::collections::BTreeMap::new();
+        err_outputs.insert(
+            "u2".to_string(),
+            SceneItemOutput {
+                id: "u2".to_string(),
+                text: "第二句改".to_string(),
+                fell_back_to_original: false,
+                reason: None,
+            },
+        );
+        let err_res = apply_correction_and_realign_if_changed(
+            &scene_utts_after,
+            &err_outputs,
+            &mut aligned,
+            |_, _| async { Err("forced alignment failed".to_string()) },
+        )
+        .await;
+        assert!(err_res.is_err());
+    }
+
+    #[test]
+    fn test_resolve_shared_config_precedence_and_legacy_fallback() {
+        // 1. Unset -> SharedPipelineConfig::default()
+        let cli_unset = Cli::parse_from(["css-cli", "run", "--input", "a.mp4", "--work-dir", "C:\\work"]);
+        let Commands::Run(args_unset) = cli_unset.command else { panic!("expected run") };
+        let (cfg_unset, w_unset) = resolve_shared_config(&args_unset, None).unwrap();
+        assert_eq!(cfg_unset, SharedPipelineConfig::default());
+        assert!(w_unset.is_empty());
+
+        // 2. Legacy --max-cue-chars only -> fallback for both src and jp
+        let cli_legacy = Cli::parse_from([
+            "css-cli", "run", "--input", "a.mp4", "--work-dir", "C:\\work", "--max-cue-chars", "18",
+        ]);
+        let Commands::Run(args_legacy) = cli_legacy.command else { panic!("expected run") };
+        let (cfg_legacy, w_legacy) = resolve_shared_config(&args_legacy, None).unwrap();
+        assert_eq!(cfg_legacy.src_max_chars, 18);
+        assert_eq!(cfg_legacy.jp_max_chars, 18);
+        assert!(w_legacy.is_empty());
+
+        // 3. New flags only -> independent src & jp + cleanup_policy
+        let cli_new = Cli::parse_from([
+            "css-cli", "run", "--input", "a.mp4", "--work-dir", "C:\\work",
+            "--src-max-chars", "28", "--src-max-lines", "2",
+            "--jp-max-chars", "16", "--jp-max-lines", "2",
+            "--screen-max-lines", "3", "--max-cps", "3.5",
+            "--end-linger-secs", "0.5", "--cleanup", "after_export",
+        ]);
+        let Commands::Run(args_new) = cli_new.command else { panic!("expected run") };
+        let (cfg_new, w_new) = resolve_shared_config(&args_new, None).unwrap();
+        assert_eq!(cfg_new.src_max_chars, 28);
+        assert_eq!(cfg_new.src_max_lines, 2);
+        assert_eq!(cfg_new.jp_max_chars, 16);
+        assert_eq!(cfg_new.jp_max_lines, 2);
+        assert_eq!(cfg_new.screen_max_lines, 3);
+        assert_eq!(cfg_new.max_cps, 3.5);
+        assert_eq!(cfg_new.end_linger_secs, 0.5);
+        assert_eq!(cfg_new.cleanup_policy, CleanupPolicy::AfterExport);
+        assert!(w_new.is_empty());
+
+        // 4. Conflict -> new flag wins + warning emitted
+        let cli_conflict = Cli::parse_from([
+            "css-cli", "run", "--input", "a.mp4", "--work-dir", "C:\\work",
+            "--max-cue-chars", "18", "--src-max-chars", "30",
+        ]);
+        let Commands::Run(args_conflict) = cli_conflict.command else { panic!("expected run") };
+        let (cfg_conflict, w_conflict) = resolve_shared_config(&args_conflict, None).unwrap();
+        assert_eq!(cfg_conflict.src_max_chars, 30);
+        assert_eq!(cfg_conflict.jp_max_chars, 18);
+        assert_eq!(w_conflict.len(), 1);
+    }
+}

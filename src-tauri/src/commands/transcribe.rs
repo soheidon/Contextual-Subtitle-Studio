@@ -386,6 +386,163 @@ pub fn load_transcript_document(path: String) -> Result<TranscriptDocument, Stri
     Ok(doc)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoFileEntry {
+    pub path: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub modified_unix_secs: u64,
+    /// One of: "pending", "resumable", "completed", "error"
+    pub status: String,
+    pub project_id: Option<String>,
+    pub completed_stages: usize,
+    pub has_source_subtitle: bool,
+    pub has_japanese_subtitle: bool,
+}
+
+const ALLOWED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts"];
+
+fn collect_video_files(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    work_dir: Option<&Path>,
+    out: &mut Vec<VideoFileEntry>,
+) -> Result<(), String> {
+    let read_dir = std::fs::read_dir(dir)
+        .map_err(|e| format!("フォルダ読み込みに失敗しました ({}): {e}", dir.display()))?;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            if recursive {
+                collect_video_files(root, &path, recursive, work_dir, out)?;
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !ALLOWED_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        let relative_path = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+        let modified_unix_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let parent = path.parent().unwrap_or(root);
+        let has_source_subtitle = ["zh", "yue", "ko"]
+            .iter()
+            .any(|lang| parent.join(format!("{stem}_{lang}.srt")).exists() || parent.join(format!("{stem}_{lang}.ass")).exists());
+        let has_japanese_subtitle = parent.join(format!("{stem}_jp.srt")).exists()
+            || parent.join(format!("{stem}_jp.ass")).exists()
+            || parent.join(format!("{stem}_ja.srt")).exists();
+
+        let mut status = if has_japanese_subtitle || has_source_subtitle {
+            "completed".to_string()
+        } else {
+            "pending".to_string()
+        };
+        let mut project_id = None;
+        let mut completed_stages = 0usize;
+
+        if let Some(wd) = work_dir {
+            let job_id = crate::pipeline::job::compute_job_id(&path);
+            let job_dir = wd.join("_work").join(&job_id);
+            let project_json = job_dir.join("project.json");
+            if project_json.exists() {
+                project_id = Some(job_id.clone());
+                if let Ok(raw) = std::fs::read_to_string(&project_json) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(stages) = val.get("stages").and_then(|s| s.as_object()) {
+                            let mut has_failed = false;
+                            let mut has_interrupted = false;
+                            for (_k, sv) in stages {
+                                match sv.get("status").and_then(|s| s.as_str()) {
+                                    Some("completed") => completed_stages += 1,
+                                    Some("failed") => has_failed = true,
+                                    Some("interrupted") | Some("cancelled") => has_interrupted = true,
+                                    _ => {}
+                                }
+                            }
+                            if has_failed {
+                                status = "error".to_string();
+                            } else if has_interrupted || (completed_stages > 0 && !has_japanese_subtitle) {
+                                status = "resumable".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push(VideoFileEntry {
+            path: path.to_string_lossy().to_string(),
+            file_name,
+            relative_path,
+            size_bytes: meta.len(),
+            modified_unix_secs,
+            status,
+            project_id,
+            completed_stages,
+            has_source_subtitle,
+            has_japanese_subtitle,
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_video_files_in_dir(
+    dir: String,
+    recursive: Option<bool>,
+    work_dir: Option<String>,
+) -> Result<Vec<VideoFileEntry>, String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err("フォルダパスが空です。".to_string());
+    }
+    let root = Path::new(trimmed);
+    if !root.exists() {
+        return Err(format!("指定されたフォルダが見つかりません: {trimmed}"));
+    }
+    if !root.is_dir() {
+        return Err(format!("指定されたパスはフォルダではありません: {trimmed}"));
+    }
+    let wd_path = work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let mut entries = Vec::new();
+    collect_video_files(root, root, recursive.unwrap_or(false), wd_path, &mut entries)?;
+    entries.sort_by(|a, b| a.relative_path.to_lowercase().cmp(&b.relative_path.to_lowercase()));
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +671,52 @@ mod tests {
         let ssh_txt = ssh_dir.join("note.txt");
         std::fs::write(&ssh_txt, "dummy").unwrap();
         assert!(read_context_text_file(ssh_txt.to_string_lossy().to_string()).is_err());
+    }
+
+    #[test]
+    fn test_list_video_files_in_dir_filters_and_recursion() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ep02.mp4"), b"video2").unwrap();
+        std::fs::write(dir.path().join("ep01.MKV"), b"video1").unwrap();
+        std::fs::write(dir.path().join(".hidden.mp4"), b"hidden").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
+        let sub = dir.path().join("season2");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("ep03.webm"), b"video3").unwrap();
+
+        let flat = list_video_files_in_dir(
+            dir.path().to_string_lossy().to_string(),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat[0].file_name, "ep01.MKV");
+        assert_eq!(flat[1].file_name, "ep02.mp4");
+
+        let deep = list_video_files_in_dir(
+            dir.path().to_string_lossy().to_string(),
+            Some(true),
+            None,
+        )
+        .unwrap();
+        assert_eq!(deep.len(), 3);
+        assert_eq!(deep[2].file_name, "ep03.webm");
+
+        let empty = tempfile::tempdir().unwrap();
+        let empty_res = list_video_files_in_dir(
+            empty.path().to_string_lossy().to_string(),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        assert!(empty_res.is_empty());
+
+        assert!(list_video_files_in_dir(
+            dir.path().join("nonexistent").to_string_lossy().to_string(),
+            Some(false),
+            None,
+        )
+        .is_err());
     }
 }

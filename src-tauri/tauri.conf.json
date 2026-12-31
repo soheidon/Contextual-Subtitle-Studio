@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/tauri-v2/main/tauri.conf.schema.json",
   "productName": "Contextual Subtitle Studio",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "identifier": "com.css.app",
   "build": {
     "frontendDist": "../dist",
@@ -45,6 +45,9 @@
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "uninstallerHeaderImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
         "languages": ["Japanese"]
       }
     }

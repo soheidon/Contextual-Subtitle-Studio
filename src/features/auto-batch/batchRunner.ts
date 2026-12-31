@@ -1,0 +1,737 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { AlignedUtterance } from "../pipeline/types";
+import {
+  detectChangedChunksForRealign,
+  renderSharedSubtitles,
+  runSharedSceneCompaction,
+  runSharedSceneCorrection,
+  runSharedSceneTranslation,
+  type Asr2SegmentRefDto,
+  type SceneUtteranceDto,
+} from "../pipeline/sharedScenePipeline";
+import { getServiceSettings } from "../../lib/tauri";
+import { joinDirPath, resolveFinalOutputDirs, type FinalOutputDest, type TempFileCleanup } from "../../lib/pathUtils";
+import { useAppLogStore } from "../../stores/useAppLogStore";
+import { useProjectStore } from "../../stores/useProjectStore";
+import type { BatchAutoSettings } from "./batchSettings";
+import {
+  useAutoBatchStore,
+  type AsrChunkProgress,
+  type BatchStageKey,
+  type BatchStageStep,
+  type VideoFileEntry,
+} from "./useAutoBatchStore";
+
+let activeAbort: AbortController | null = null;
+
+const STAGE_WEIGHTS: Record<BatchStageKey, number> = {
+  asr_1: 30,
+  asr_2: 30,
+  alignment: 12,
+  correction: 12,
+  save_source: 3,
+  translation: 10,
+  save_jp: 3,
+};
+
+export function buildStageSteps(settings: BatchAutoSettings): BatchStageStep[] {
+  const steps: BatchStageStep[] = [
+    { key: "asr_1", label: `ASR 1 (${settings.engine1})`, status: "pending" },
+  ];
+  if (settings.mode === "dual" && settings.engine2) {
+    steps.push({ key: "asr_2", label: `ASR 2 (${settings.engine2})`, status: "pending" });
+  }
+  steps.push({ key: "alignment", label: "時刻合わせ", status: "pending" });
+  if (settings.enableLlmCorrection) {
+    steps.push({ key: "correction", label: "LLM 補正", status: "pending" });
+  }
+  if (settings.saveSourceSubtitle) {
+    steps.push({ key: "save_source", label: "原語保存", status: "pending" });
+  }
+  if (settings.saveJapaneseSubtitle && settings.enableTranslation) {
+    steps.push({ key: "translation", label: "日本語翻訳", status: "pending" });
+    steps.push({ key: "save_jp", label: "日本語保存", status: "pending" });
+  }
+  return steps;
+}
+
+export function computeFileProgressPct(
+  steps: BatchStageStep[],
+  activeKey: BatchStageKey | null,
+  activeStagePct: number | null,
+): number {
+  if (steps.length === 0) return 0;
+  let totalWeight = 0;
+  let doneWeight = 0;
+  for (const s of steps) {
+    const w = STAGE_WEIGHTS[s.key] ?? 10;
+    totalWeight += w;
+    if (s.status === "done" || s.status === "skipped") {
+      doneWeight += w;
+    } else if (s.key === activeKey && s.status === "running") {
+      const frac = activeStagePct !== null ? Math.max(0, Math.min(1, activeStagePct / 100)) : 0.15;
+      doneWeight += w * frac;
+    }
+  }
+  if (totalWeight <= 0) return 0;
+  return Math.min(100, Math.round((doneWeight / totalWeight) * 100));
+}
+
+function formatMmSs(sec: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function normalizeLocalLang(lang: string): string {
+  if (lang === "zh-CN") return "zh";
+  if (lang === "yue-Hant-HK") return "yue";
+  if (lang === "ko-KR") return "ko";
+  return lang || "zh";
+}
+
+function toSceneUtterances(cues: AlignedUtterance[]): SceneUtteranceDto[] {
+  return cues.map((c, idx) => ({
+    id: c.id,
+    startMs: c.startMs,
+    endMs: c.endMs,
+    speakerId: c.speakerId ?? null,
+    text: c.text,
+    chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+    timestampSource: c.timestampSource,
+  }));
+}
+
+function baseFileNameWithoutExt(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const name = normalized.split("/").pop() ?? "output";
+  const idx = name.lastIndexOf(".");
+  return idx > 0 ? name.slice(0, idx) : name;
+}
+
+async function readTranscriptJson(path: string): Promise<{
+  text: string;
+  segments: Array<{ startSecs: number; endSecs: number; text: string }>;
+}> {
+  const rawJson = await invoke<string>("read_context_text_file", { path });
+  const parsed = JSON.parse(rawJson) as {
+    text?: string;
+    segments?: Array<{ startSecs?: number; endSecs?: number; start?: number; end?: number; text?: string }>;
+  };
+  const text = (parsed.text ?? "").trim();
+  const segments = (parsed.segments ?? [])
+    .filter((s) => typeof s.text === "string" && s.text.trim())
+    .map((s) => ({
+      startSecs: s.startSecs ?? s.start ?? 0,
+      endSecs: s.endSecs ?? s.end ?? 0,
+      text: s.text!.trim(),
+    }));
+  return { text, segments };
+}
+
+const LOG_TAG = "自動連続字幕作成";
+
+async function saveToOutputDirs(
+  dirs: string[],
+  fileName: string,
+  content: string,
+): Promise<string[]> {
+  const saved: string[] = [];
+  for (const dir of dirs) {
+    const outPath = joinDirPath(dir, fileName);
+    await invoke("save_text_file", { path: outPath, content });
+    saved.push(outPath);
+  }
+  return saved;
+}
+
+function formatEngineLabel(engine: { backend: string; provider: string; model: string }): string {
+  if (engine.backend === "ollama") return `ollama/${engine.model || "default"}`;
+  if (engine.backend === "api") return `api/${engine.provider || "default"}/${engine.model || "default"}`;
+  return `cli/${engine.provider || "default"}/${engine.model || "default"}`;
+}
+
+function markStep(
+  steps: BatchStageStep[],
+  key: BatchStageKey,
+  status: BatchStageStep["status"],
+): BatchStageStep[] {
+  return steps.map((s) => (s.key === key ? { ...s, status } : s));
+}
+
+export async function cancelAutoBatch(): Promise<void> {
+  if (activeAbort) {
+    activeAbort.abort();
+  }
+  try {
+    await invoke<boolean>("cancel_transcription");
+  } catch {
+    // Ignore when idle.
+  }
+  useAppLogStore.getState().addLog("warning", LOG_TAG, "キャンセル要求を送信しました。現在の工程を安全に停止します...");
+  useAutoBatchStore.getState().setRunProgress({
+    currentStage: "キャンセル処理中...",
+    stageDetail: "現在の工程を安全に停止しています",
+  });
+}
+
+export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAutoSettings): Promise<void> {
+  const store = useAutoBatchStore.getState();
+  const addLog = useAppLogStore.getState().addLog;
+  const workDir = useProjectStore.getState().baseDir?.trim() || undefined;
+
+  if (targets.length === 0) return;
+  if (!settings.saveSourceSubtitle && !settings.saveJapaneseSubtitle) return;
+
+  activeAbort = new AbortController();
+  const signal = activeAbort.signal;
+  const localLang = normalizeLocalLang(settings.language);
+  let outputDest: FinalOutputDest = "both";
+  let tempCleanup: TempFileCleanup = "keep";
+  try {
+    const svc = await getServiceSettings();
+    const rawDest = (svc as { final_output_dest?: string }).final_output_dest;
+    if (rawDest === "both" || rawDest === "work_dir" || rawDest === "source_dir") {
+      outputDest = rawDest;
+    }
+    const rawClean = (svc as { temp_file_cleanup?: string }).temp_file_cleanup;
+    if (rawClean === "keep" || rawClean === "after_transcribe" || rawClean === "after_export") {
+      tempCleanup = rawClean;
+    }
+  } catch (e) {
+    addLog("warning", LOG_TAG, `保存先設定の読込に失敗したため既定値(both)を使用します: ${String(e)}`);
+    outputDest = "both";
+  }
+
+  addLog(
+    "info",
+    LOG_TAG,
+    `一括実行開始: 対象 ${targets.length} 本 / 言語=${settings.language} / 方式=${settings.mode} / ASR1=${settings.engine1}${settings.mode === "dual" ? ` / ASR2=${settings.engine2}` : ""} / 保存先=${outputDest}`,
+  );
+
+  let dictContent = "";
+  if (settings.dictEnabled && settings.dictPath.trim()) {
+    try {
+      dictContent = await invoke<string>("read_context_text_file", { path: settings.dictPath.trim() });
+      addLog("info", LOG_TAG, `辞書ファイルを読み込みました (${settings.dictPath.trim()}, ${dictContent.length} 文字)`);
+    } catch (e) {
+      addLog("warning", LOG_TAG, `辞書ファイル読込失敗 (${settings.dictPath}): ${String(e)}`);
+    }
+  }
+  let bgContent = "";
+  if (settings.bgEnabled && settings.bgPath.trim()) {
+    try {
+      bgContent = await invoke<string>("read_context_text_file", { path: settings.bgPath.trim() });
+      addLog("info", LOG_TAG, `背景情報ファイルを読み込みました (${settings.bgPath.trim()}, ${bgContent.length} 文字)`);
+    } catch (e) {
+      addLog("warning", LOG_TAG, `背景情報読込失敗 (${settings.bgPath}): ${String(e)}`);
+    }
+  }
+
+  const startedAt = Date.now();
+  let currentFileStartedAt = Date.now();
+  let completedDurationSum = 0;
+  let currentSteps: BatchStageStep[] = buildStageSteps(settings);
+  let activeStageKey: BatchStageKey | null = null;
+
+  const setStage = (key: BatchStageKey, label: string, detail: string | null = null, pct: number | null = null) => {
+    activeStageKey = key;
+    currentSteps = currentSteps.map((s) =>
+      s.key === key
+        ? { ...s, status: "running" }
+        : s.status === "running"
+          ? { ...s, status: "done" }
+          : s,
+    );
+    const filePct = computeFileProgressPct(currentSteps, activeStageKey, pct);
+    useAutoBatchStore.getState().setRunProgress({
+      currentStage: label,
+      currentStageKey: key,
+      currentStagePct: pct,
+      currentFilePct: filePct,
+      stageDetail: detail,
+      stageSteps: currentSteps,
+      chunkProgress: key === "asr_1" || key === "asr_2" ? useAutoBatchStore.getState().chunkProgress : null,
+    });
+  };
+
+  const finishStage = (key: BatchStageKey) => {
+    currentSteps = markStep(currentSteps, key, "done");
+    const filePct = computeFileProgressPct(currentSteps, null, null);
+    useAutoBatchStore.getState().setRunProgress({
+      stageSteps: currentSteps,
+      currentFilePct: filePct,
+      currentStagePct: 100,
+    });
+  };
+
+  const timer = window.setInterval(() => {
+    useAutoBatchStore.getState().setRunProgress({
+      elapsedSecs: Math.floor((Date.now() - startedAt) / 1000),
+      currentFileElapsedSecs: Math.floor((Date.now() - currentFileStartedAt) / 1000),
+    });
+  }, 1000);
+
+  let lastLoggedChunkKey = "";
+  let lastLoggedPctBucket = -1;
+  let activeFileLabel = "";
+  let unlistenAsr: (() => void) | null = null;
+  try {
+    unlistenAsr = await listen<AsrChunkProgress>("local-asr-progress", (evt) => {
+      if (!activeStageKey || (activeStageKey !== "asr_1" && activeStageKey !== "asr_2")) return;
+      const p = evt.payload;
+      if (!p || !p.total || p.total <= 0) return;
+      const stagePct = Math.min(100, Math.round((p.chunk / p.total) * 100));
+      const detailParts = [`チャンク ${p.chunk} / ${p.total}`];
+      if (p.audioTotalSecs > 0) {
+        detailParts.push(`音声 ${formatMmSs(p.audioDoneSecs)} / ${formatMmSs(p.audioTotalSecs)}`);
+      }
+      if (p.etaSecs > 0) {
+        detailParts.push(`残り約 ${formatMmSs(p.etaSecs)}`);
+      }
+      if (p.resumedCount > 0) {
+        detailParts.push(`再開スキップ ${p.resumedCount}件`);
+      }
+      const detailStr = detailParts.join(" ・ ");
+      useAutoBatchStore.getState().setRunProgress({
+        chunkProgress: p,
+        currentStagePct: stagePct,
+        currentFilePct: computeFileProgressPct(currentSteps, activeStageKey, stagePct),
+        stageDetail: detailStr,
+      });
+
+      const pctBucket = Math.floor(stagePct / 25);
+      const stageKey = `${activeStageKey}:${p.engine}`;
+      if (
+        stageKey !== lastLoggedChunkKey ||
+        p.chunk === 1 ||
+        p.chunk === p.total ||
+        pctBucket > lastLoggedPctBucket
+      ) {
+        lastLoggedChunkKey = stageKey;
+        lastLoggedPctBucket = pctBucket;
+        addLog("info", LOG_TAG, `${activeFileLabel} [${activeStageKey}] ${p.engine}: ${detailStr} (${stagePct}%)`);
+      }
+    });
+  } catch {
+    // Non-Tauri environment or listener unavailable.
+  }
+
+  store.setRunProgress({
+    isRunning: true,
+    currentIndex: 0,
+    totalCount: targets.length,
+    completedCount: 0,
+    currentFileName: null,
+    currentStage: "準備中",
+    currentStageKey: null,
+    currentStagePct: null,
+    currentFilePct: 0,
+    currentFileElapsedSecs: 0,
+    stageDetail: null,
+    stageSteps: currentSteps,
+    chunkProgress: null,
+    elapsedSecs: 0,
+    etaTotalSecs: null,
+    lastError: null,
+  });
+
+  let completed = 0;
+  let errorCount = 0;
+
+  try {
+    for (let i = 0; i < targets.length; i++) {
+      if (signal.aborted) break;
+      const video = targets[i];
+      activeFileLabel = `[${i + 1}/${targets.length}]`;
+      currentFileStartedAt = Date.now();
+      currentSteps = buildStageSteps(settings);
+      lastLoggedChunkKey = "";
+      lastLoggedPctBucket = -1;
+      store.updateVideoStatus(video.path, "running", { lastError: undefined });
+      store.setRunProgress({
+        currentIndex: i + 1,
+        currentFileName: video.fileName,
+        currentFilePct: 0,
+        currentFileElapsedSecs: 0,
+        chunkProgress: null,
+        stageSteps: currentSteps,
+      });
+      addLog("info", LOG_TAG, `${activeFileLabel} 開始: ${video.fileName}`);
+
+      try {
+        const asr1Start = Date.now();
+        setStage("asr_1", `ASR 1 (${settings.engine1})`, "モデル読込・チャンク準備中...", null);
+        addLog("info", LOG_TAG, `${activeFileLabel} ASR 1 開始: ${settings.engine1} (${localLang})`);
+        const res1 = await invoke<{ ok: boolean; message: string; transcriptPath: string | null }>(
+          "local_asr_transcribe",
+          {
+            engine: settings.engine1,
+            audioPath: video.path,
+            prompt: dictContent.trim() || undefined,
+            language: localLang,
+            enableDiarization: false,
+            numSpeakers: "auto",
+            outputFormats: ["json"],
+            workDir,
+            resume: true,
+            stageSlot: "asr_1",
+          },
+        );
+        if (!res1.ok || !res1.transcriptPath) {
+          throw new Error(res1.message || "ASR 1 に失敗しました。");
+        }
+        finishStage("asr_1");
+        if (signal.aborted) break;
+        const asr1 = await readTranscriptJson(res1.transcriptPath);
+        addLog(
+          "info",
+          LOG_TAG,
+          `${activeFileLabel} ASR 1 完了: ${settings.engine1} (${formatMmSs((Date.now() - asr1Start) / 1000)}, ${asr1.text.length} 文字, ${asr1.segments.length} セグメント)`,
+        );
+
+        let asr2: { text: string; segments: Array<{ startSecs: number; endSecs: number; text: string }> } | null = null;
+        if (settings.mode === "dual" && settings.engine2) {
+          const asr2Start = Date.now();
+          lastLoggedChunkKey = "";
+          lastLoggedPctBucket = -1;
+          setStage("asr_2", `ASR 2 (${settings.engine2})`, "モデル読込・チャンク準備中...", null);
+          addLog("info", LOG_TAG, `${activeFileLabel} ASR 2 開始: ${settings.engine2} (${localLang})`);
+          const res2 = await invoke<{ ok: boolean; message: string; transcriptPath: string | null }>(
+            "local_asr_transcribe",
+            {
+              engine: settings.engine2,
+              audioPath: video.path,
+              prompt: dictContent.trim() || undefined,
+              language: localLang,
+              enableDiarization: false,
+              numSpeakers: "auto",
+              outputFormats: ["json"],
+              workDir,
+              resume: true,
+              stageSlot: "asr_2",
+            },
+          );
+          if (!res2.ok || !res2.transcriptPath) {
+            throw new Error(res2.message || "ASR 2 に失敗しました。");
+          }
+          finishStage("asr_2");
+          if (signal.aborted) break;
+          asr2 = await readTranscriptJson(res2.transcriptPath);
+          addLog(
+            "info",
+            LOG_TAG,
+            `${activeFileLabel} ASR 2 完了: ${settings.engine2} (${formatMmSs((Date.now() - asr2Start) / 1000)}, ${asr2.text.length} 文字, ${asr2.segments.length} セグメント)`,
+          );
+        }
+
+        const useAnchor2 = settings.anchorEngine === "2" && asr2 !== null && asr2.text.length > 0;
+        const anchor = useAnchor2 ? asr2! : asr1;
+        const secondarySegs: Asr2SegmentRefDto[] = useAnchor2 ? asr1.segments : (asr2?.segments ?? []);
+        addLog("info", LOG_TAG, `${activeFileLabel} タイムスタンプ基準: ${useAnchor2 ? `ASR 2 (${settings.engine2})` : `ASR 1 (${settings.engine1})`}`);
+
+        const alignStart = Date.now();
+        setStage("alignment", "Forced Aligner（時刻合わせ）", "話者分離・タイムスタンプ同期中...", null);
+        addLog("info", LOG_TAG, `${activeFileLabel} Forced Aligner（話者分離・時刻合わせ）開始`);
+        const aligned = await invoke<{ segments: AlignedUtterance[] }>("pipeline_align_and_diarize", {
+          audioPath: video.path,
+          text: anchor.text,
+          language: localLang,
+          workDir,
+          segments: anchor.segments.length > 0 ? anchor.segments : undefined,
+          resume: true,
+        });
+        let cues = aligned.segments ?? [];
+        finishStage("alignment");
+        addLog(
+          "info",
+          LOG_TAG,
+          `${activeFileLabel} Forced Aligner 完了 (${formatMmSs((Date.now() - alignStart) / 1000)}, ${cues.length} キュー)`,
+        );
+        if (signal.aborted) break;
+
+        let mediaDurationSecs: number | null = null;
+        try {
+          mediaDurationSecs = await invoke<number>("get_audio_duration_secs", { path: video.path });
+        } catch {
+          mediaDurationSecs = null;
+        }
+        const beforeCorrUtts = toSceneUtterances(cues);
+        if (settings.enableLlmCorrection && cues.length > 0) {
+          const corrStart = Date.now();
+          const corrLabel = formatEngineLabel(settings.correctionEngine);
+          setStage("correction", "原語 LLM 補正", `${cues.length} 件を場面単位 ID付き JSON で補正中...`, null);
+          addLog("info", LOG_TAG, `${activeFileLabel} 原語 LLM 補正開始（共通 Rust 場面パイプライン）: ${corrLabel} (${cues.length} 件, 修正幅=${settings.correctionMode})`);
+          const corrSummary = await runSharedSceneCorrection({
+            utterances: beforeCorrUtts,
+            asr2Segments: secondarySegs,
+            llm: settings.correctionEngine,
+            workDir,
+            audioPath: video.path,
+            correctionMode: settings.correctionMode,
+            resume: true,
+            onProgress: (evt) => {
+              const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
+              setStage(
+                "correction",
+                "原語 LLM 補正",
+                `場面 ${evt.sceneIndex} / ${evt.sceneTotal} (${evt.status}${evt.resumed ? "・再開" : ""}${evt.fallbackCount > 0 ? `・保持${evt.fallbackCount}件` : ""})`,
+                pct,
+              );
+              if (evt.sceneIndex === 1 || evt.sceneIndex === evt.sceneTotal || evt.sceneIndex % 10 === 0 || evt.fallbackCount > 0 || evt.unknownIdCount > 0) {
+                addLog(
+                  evt.fallbackCount > 0 || evt.unknownIdCount > 0 ? "warning" : "info",
+                  LOG_TAG,
+                  `${activeFileLabel} 補正場面 ${evt.sceneIndex}/${evt.sceneTotal}: ${evt.status}${evt.resumed ? " (再開)" : ""}${evt.fallbackCount > 0 ? ` fallback=${evt.fallbackCount}` : ""}${evt.unknownIdCount > 0 ? ` unknown=${evt.unknownIdCount}` : ""}`,
+                );
+              }
+            },
+          });
+          cues = cues.map((c) => {
+            const out = corrSummary.outputs[c.id];
+            return out ? { ...c, text: out.text } : c;
+          });
+          finishStage("correction");
+          addLog(
+            "info",
+            LOG_TAG,
+            `${activeFileLabel} 原語 LLM 補正完了 (${formatMmSs((Date.now() - corrStart) / 1000)}, 完了=${corrSummary.completedScenes}/${corrSummary.totalScenes}場面, 再開=${corrSummary.resumedScenes}, fallback=${corrSummary.fallbackIds.length}件, 未知ID無視=${corrSummary.ignoredUnknownIds.length}件)`,
+          );
+
+          // Phase B: Differential re-alignment for modified chunks only
+          const changedChunks = await detectChangedChunksForRealign({
+            before: beforeCorrUtts,
+            outputs: corrSummary.outputs,
+          });
+          if (changedChunks.length > 0) {
+            addLog("info", LOG_TAG, `${activeFileLabel} 変更チャンク ${changedChunks.length} 件の差分再アラインメントを実行中...`);
+            const realignSegs = cues.map((c, idx) => ({
+              chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+              startSecs: c.startMs / 1000,
+              endSecs: c.endMs / 1000,
+              text: c.text,
+            }));
+            const realigned = await invoke<{ segments: AlignedUtterance[] }>("pipeline_align_and_diarize", {
+              audioPath: video.path,
+              text: cues.map((c) => c.text).join(""),
+              language: localLang,
+              workDir,
+              segments: realignSegs,
+              resume: true,
+            });
+            cues = realigned.segments ?? cues;
+          }
+        } else if (settings.enableLlmCorrection && cues.length === 0) {
+          currentSteps = markStep(currentSteps, "correction", "skipped");
+          addLog("warning", LOG_TAG, `${activeFileLabel} セリフが空のため原語 LLM 補正をスキップしました`);
+        }
+        if (signal.aborted) break;
+
+        const outDirs = resolveFinalOutputDirs(outputDest, video.path, workDir);
+        const stem = baseFileNameWithoutExt(video.path);
+        const endLingerSecs = Math.max(0, Math.min(2, settings.endLingerSecs));
+        let savedSrc = video.hasSourceSubtitle;
+        let savedJp = video.hasJapaneseSubtitle;
+
+        if (settings.saveSourceSubtitle && cues.length > 0 && outDirs.length > 0) {
+          setStage("save_source", "原語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
+          addLog("info", LOG_TAG, `${activeFileLabel} 原語字幕を保存中 (${outDirs.length} 箇所)`);
+          const srcUtts = toSceneUtterances(cues);
+          if (settings.formatSrt) {
+            const srt = await renderSharedSubtitles({
+              utterances: srcUtts,
+              format: "srt",
+              maxChars: settings.srcMaxChars,
+              maxLines: settings.srcMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: false,
+            });
+            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}.srt`, srt);
+            for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
+          }
+          if (settings.formatAss) {
+            const ass = await renderSharedSubtitles({
+              utterances: srcUtts,
+              format: "ass",
+              maxChars: settings.srcMaxChars,
+              maxLines: settings.srcMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: false,
+            });
+            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}.ass`, ass);
+            for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
+          }
+          savedSrc = true;
+          finishStage("save_source");
+        } else if (settings.saveSourceSubtitle && (cues.length === 0 || outDirs.length === 0)) {
+          currentSteps = markStep(currentSteps, "save_source", "skipped");
+          addLog("warning", LOG_TAG, `${activeFileLabel} 原語字幕の保存をスキップしました (cues=${cues.length}, dirs=${outDirs.length})`);
+        }
+
+        if (settings.saveJapaneseSubtitle && !settings.enableTranslation) {
+          addLog("warning", LOG_TAG, `${activeFileLabel} 日本語翻訳がOFFのため日本語字幕の保存をスキップしました: ${video.fileName}`);
+        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && cues.length > 0 && outDirs.length > 0) {
+          const transStart = Date.now();
+          const transLabel = formatEngineLabel(settings.translationEngine);
+          setStage("translation", "日本語翻訳", `${cues.length} 件を場面単位 ID付き JSON で翻訳中...`, null);
+          addLog("info", LOG_TAG, `${activeFileLabel} 日本語翻訳開始（共通 Rust 場面パイプライン）: ${transLabel} (${cues.length} 件)`);
+          const srcUtts = toSceneUtterances(cues);
+          const transSummary = await runSharedSceneTranslation({
+            utterances: srcUtts,
+            llm: settings.translationEngine,
+            workDir,
+            audioPath: video.path,
+            resume: true,
+            onProgress: (evt) => {
+              const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
+              setStage(
+                "translation",
+                "日本語翻訳",
+                `場面 ${evt.sceneIndex} / ${evt.sceneTotal} (${evt.status}${evt.resumed ? "・再開" : ""}${evt.fallbackCount > 0 ? `・保持${evt.fallbackCount}件` : ""})`,
+                pct,
+              );
+              if (evt.sceneIndex === 1 || evt.sceneIndex === evt.sceneTotal || evt.sceneIndex % 10 === 0 || evt.fallbackCount > 0) {
+                addLog(
+                  evt.fallbackCount > 0 ? "warning" : "info",
+                  LOG_TAG,
+                  `${activeFileLabel} 翻訳場面 ${evt.sceneIndex}/${evt.sceneTotal}: ${evt.status}${evt.resumed ? " (再開)" : ""}${evt.fallbackCount > 0 ? ` fallback=${evt.fallbackCount}` : ""}`,
+                );
+              }
+            },
+          });
+          // Non-mutating: builds a separate array so source `cues` are never altered.
+          let jpUtts: SceneUtteranceDto[] = srcUtts.map((u) => {
+            const out = transSummary.outputs[u.id];
+            return out ? { ...u, text: out.text } : u;
+          });
+          // Phase C: Unified CPS compaction
+          if (settings.maxCps > 0) {
+            const srcMap: Record<string, string> = {};
+            for (const u of srcUtts) srcMap[u.id] = u.text;
+            const compRes = await runSharedSceneCompaction({
+              utterances: jpUtts,
+              sourceTexts: srcMap,
+              llm: settings.compactEngine,
+              maxCps: settings.maxCps,
+            });
+            jpUtts = compRes.utterances;
+            if (compRes.compactedCount > 0) {
+              addLog("info", LOG_TAG, `${activeFileLabel} CPS コンパクト化完了: ${compRes.compactedCount} 件圧縮`);
+            }
+          }
+          finishStage("translation");
+          addLog(
+            "info",
+            LOG_TAG,
+            `${activeFileLabel} 日本語翻訳完了 (${formatMmSs((Date.now() - transStart) / 1000)}, 完了=${transSummary.completedScenes}/${transSummary.totalScenes}場面, 再開=${transSummary.resumedScenes}, fallback=${transSummary.fallbackIds.length}件)`,
+          );
+
+          setStage("save_jp", "日本語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
+          addLog("info", LOG_TAG, `${activeFileLabel} 日本語字幕を保存中 (${outDirs.length} 箇所)`);
+          if (settings.formatSrt) {
+            const srt = await renderSharedSubtitles({
+              utterances: jpUtts,
+              format: "srt",
+              maxChars: settings.jpMaxChars,
+              maxLines: settings.jpMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: false,
+            });
+            const paths = await saveToOutputDirs(outDirs, `${stem}_jp.srt`, srt);
+            for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
+          }
+          if (settings.formatAss) {
+            const ass = await renderSharedSubtitles({
+              utterances: jpUtts,
+              format: "ass",
+              maxChars: settings.jpMaxChars,
+              maxLines: settings.jpMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: false,
+            });
+            const paths = await saveToOutputDirs(outDirs, `${stem}_jp.ass`, ass);
+            for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
+          }
+          savedJp = true;
+          finishStage("save_jp");
+        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && (cues.length === 0 || outDirs.length === 0)) {
+          currentSteps = markStep(currentSteps, "translation", "skipped");
+          currentSteps = markStep(currentSteps, "save_jp", "skipped");
+          addLog("warning", LOG_TAG, `${activeFileLabel} 日本語翻訳・保存をスキップしました (cues=${cues.length}, dirs=${outDirs.length})`);
+        }
+
+        // Phase E: Unified transient cleanup (`after_export`, local & UNC).
+        // Rust `cleanup_work_job` deletes ONLY `*.tmp`; `audio_16k.wav` and all persistent artifacts are preserved.
+        if (tempCleanup === "after_export" && workDir && (savedSrc || savedJp)) {
+          try {
+            const cleaned = await invoke<boolean>("cleanup_work_job", {
+              workDir,
+              audioPath: video.path,
+            });
+            if (cleaned) {
+              addLog("info", LOG_TAG, `${activeFileLabel} 一時ファイル (*.tmp) を削除しました（audio_16k.wav / chunks.json 等の永続成果物は保護）`);
+            }
+          } catch (cleanErr) {
+            addLog("warning", LOG_TAG, `${activeFileLabel} 一時ファイル削除警告（字幕保存は完了）: ${String(cleanErr)}`);
+          }
+        }
+
+        completed += 1;
+        const fileDur = (Date.now() - currentFileStartedAt) / 1000;
+        completedDurationSum += fileDur;
+        const avgPerFile = completedDurationSum / completed;
+        const remaining = Math.max(0, targets.length - (i + 1));
+        store.updateVideoStatus(video.path, "completed", {
+          hasSourceSubtitle: savedSrc,
+          hasJapaneseSubtitle: savedJp,
+        });
+        store.setRunProgress({
+          completedCount: completed,
+          currentFilePct: 100,
+          stageSteps: currentSteps,
+          etaTotalSecs: remaining > 0 ? Math.round(avgPerFile * remaining) : 0,
+        });
+        addLog("info", LOG_TAG, `${activeFileLabel} 完了: ${video.fileName} (${formatMmSs(fileDur)})`);
+      } catch (e) {
+        errorCount += 1;
+        const msg = String(e);
+        const failedStage = activeStageKey ?? "unknown";
+        if (activeStageKey) {
+          currentSteps = markStep(currentSteps, activeStageKey, "error");
+        }
+        store.updateVideoStatus(video.path, "error", { lastError: msg });
+        store.setRunProgress({
+          stageSteps: currentSteps,
+          lastError: `${video.fileName} [${failedStage}]: ${msg}`,
+        });
+        addLog("error", LOG_TAG, `${activeFileLabel} エラー (${video.fileName} / 工程=${failedStage}): ${msg}`);
+        if (!settings.continueOnError) {
+          addLog("warning", LOG_TAG, "エラー発生のため連続実行を停止しました（エラー時に次の動画へ進む=OFF）");
+          break;
+        }
+      }
+    }
+  } finally {
+    window.clearInterval(timer);
+    if (unlistenAsr) unlistenAsr();
+    activeAbort = null;
+    const totalDur = (Date.now() - startedAt) / 1000;
+    addLog(
+      signal.aborted ? "warning" : errorCount > 0 ? "warning" : "info",
+      LOG_TAG,
+      `一括実行${signal.aborted ? "キャンセル" : "終了"}: 完了 ${completed}/${targets.length} 本 / エラー ${errorCount} 本 / 合計 ${formatMmSs(totalDur)}`,
+    );
+    useAutoBatchStore.getState().setRunProgress({
+      isRunning: false,
+      currentStage: signal.aborted ? "キャンセル済み" : "完了",
+      stageDetail: signal.aborted ? "完了済みのファイル・チャンクは保持されています" : null,
+      etaTotalSecs: null,
+    });
+  }
+}
