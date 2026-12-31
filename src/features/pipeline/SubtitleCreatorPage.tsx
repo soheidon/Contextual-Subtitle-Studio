@@ -9,6 +9,7 @@ import { useProjectStore } from "../../stores/useProjectStore";
 import { canApplyCorrectionEntry } from "./CanonicalEditorPage";
 import { getServiceSettings } from "../../lib/tauri";
 import { joinDirPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
+import { formatTodayDateTag, sanitizeOutputTag } from "../auto-batch/batchSettings";
 import { Phase2Panel } from "./Phase2Panel";
 import {
   buildSharedPreviewCues,
@@ -140,8 +141,10 @@ export function SubtitleCreatorPage() {
 
   const [jpMaxChars, setJpMaxChars] = useState(24);
   const [jpMaxLines, setJpMaxLines] = useState(3);
+  const [jpOutputTag, setJpOutputTag] = useState("");
   const [srcMaxChars, setSrcMaxChars] = useState(24);
   const [srcMaxLines, setSrcMaxLines] = useState(3);
+  const [srcOutputTag, setSrcOutputTag] = useState("");
   const [maxCps, setMaxCps] = useState(4.0);
   const [endLingerSecs, setEndLingerSecs] = useState(0.7);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
@@ -299,7 +302,9 @@ export function SubtitleCreatorPage() {
             ? "en"
             : "zh";
     const suffix = targetLang === "jp" ? "_jp" : `_${srcLangTag}`;
-    const defaultName = `${stem}${suffix}${isProvisional ? "_provisional" : ""}.${fmt}`;
+    const cleanTag = sanitizeOutputTag(targetLang === "jp" ? jpOutputTag : srcOutputTag);
+    const tagPart = cleanTag ? `_${cleanTag}` : "";
+    const defaultName = `${stem}${suffix}${tagPart}${isProvisional ? "_provisional" : ""}.${fmt}`;
     // Single-point Rust formatting: always feed raw actual speech timestamps & unwrapped text.
     const sourceUtts = rawPreviewInputs.map((i) => ({
       id: i.id,
@@ -426,7 +431,7 @@ export function SubtitleCreatorPage() {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "156px 156px 144px 128px",
+            gridTemplateColumns: "156px 156px 144px 128px 136px",
             rowGap: 12,
             columnGap: 12,
             alignItems: "end",
@@ -478,6 +483,18 @@ export function SubtitleCreatorPage() {
               style={{ width: "100%", height: 36, boxSizing: "border-box" }}
             />
           </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
+            識別子
+            <input
+              type="text"
+              className="form-input"
+              aria-label="日本語出力ファイル識別子"
+              placeholder={`例: ${formatTodayDateTag()}`}
+              value={jpOutputTag}
+              onChange={(e) => setJpOutputTag(e.target.value)}
+              style={{ width: "100%", height: 36, boxSizing: "border-box" }}
+            />
+          </label>
 
           <button
             type="button"
@@ -522,6 +539,18 @@ export function SubtitleCreatorPage() {
               max={4}
               value={srcMaxLines}
               onChange={(e) => setSrcMaxLines(Math.min(4, Math.max(1, Number(e.target.value) || 3)))}
+              style={{ width: "100%", height: 36, boxSizing: "border-box" }}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--on-surface-variant)" }}>
+            識別子
+            <input
+              type="text"
+              className="form-input"
+              aria-label="原語出力ファイル識別子"
+              placeholder={`例: ${formatTodayDateTag()}`}
+              value={srcOutputTag}
+              onChange={(e) => setSrcOutputTag(e.target.value)}
               style={{ width: "100%", height: 36, boxSizing: "border-box" }}
             />
           </label>

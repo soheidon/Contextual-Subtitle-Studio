@@ -103,6 +103,7 @@ struct ConfigFile {
     output_dir: Option<String>,
     output_dest: Option<String>,
     base_name: Option<String>,
+    output_tag: Option<String>,
     formats: Option<String>,
     lang: Option<String>,
     mode: Option<String>,
@@ -163,6 +164,10 @@ struct RunArgs {
     /// Output file base name override
     #[arg(long)]
     base_name: Option<String>,
+
+    /// Optional output filename identifier tag (e.g. 20270101 -> <base>_zh_20270101.srt)
+    #[arg(long)]
+    output_tag: Option<String>,
 
     /// Comma-separated output formats (e.g. srt,ass,json,txt)
     #[arg(long, default_value = "srt,ass")]
@@ -1111,7 +1116,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                                     args.quiet,
                                     "info",
                                     "realign",
-                                    &format!("補正変更チャンク {} 件を差分再アラインメント中...", realign_segs.len()),
+                                    &format!("差分再アラインメントを実行中（入力チャンク {} 件）...", realign_segs.len()),
                                 );
                                 pipeline_align_and_diarize_core(
                                     None,
@@ -1463,8 +1468,19 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                         "txt" => ("txt", render_txt_from_utterances(cues)),
                         _ => continue,
                     };
+                    let raw_tag = args
+                        .output_tag
+                        .as_deref()
+                        .or_else(|| cfg.as_ref().and_then(|c| c.output_tag.as_deref()))
+                        .unwrap_or("");
+                    let clean_tag = sanitize_output_tag(raw_tag);
+                    let tag_part = if clean_tag.is_empty() {
+                        String::new()
+                    } else {
+                        format!("_{}", clean_tag)
+                    };
                     let prov_tag = if is_provisional_export { "_provisional" } else { "" };
-                    let out_path = dir.join(format!("{}_{}{}.{}", plan.base_name, suffix, prov_tag, ext));
+                    let out_path = dir.join(format!("{}_{}{}{}.{}", plan.base_name, suffix, tag_part, prov_tag, ext));
                     if let Err(e) = std::fs::write(&out_path, content) {
                         all_exports_ok = false;
                         log_event(args.log_format, false, "error", "export", &e.to_string());
@@ -1614,6 +1630,15 @@ fn execute_doctor(args: DoctorArgs) -> ExitCode {
     }
 }
 
+fn sanitize_output_tag(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && (*c as u32) >= 0x20)
+        .collect();
+    cleaned.trim_matches('_').trim().to_string()
+}
+
 fn build_scene_utterances(aligned_utterances: &[AlignedUtterance]) -> Vec<SceneUtterance> {
     aligned_utterances
         .iter()
@@ -1703,7 +1728,12 @@ where
             }
         }
     } else {
-        *aligned_utterances = realigned;
+        // Match GUI (batchRunner.ts): never overwrite all cues when segment count diverges.
+        eprintln!(
+            "[warning] [realign] 差分再アラインメントの件数が不一致 ({} != {}) のため既存タイムスタンプを保持しました",
+            realigned.len(),
+            aligned_utterances.len()
+        );
     }
     Ok(target_ids.len())
 }

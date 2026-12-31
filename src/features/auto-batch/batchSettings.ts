@@ -30,6 +30,7 @@ export interface BatchAutoSettings {
   jpMaxLines: number;
   endLingerSecs: number;
   continueOnError: boolean;
+  outputTag: string;
 }
 
 export const BATCH_SETTINGS_STORAGE_KEY = "css-batch-auto-settings";
@@ -81,7 +82,31 @@ export const DEFAULT_BATCH_SETTINGS: BatchAutoSettings = {
   jpMaxLines: 3,
   endLingerSecs: 0.7,
   continueOnError: true,
+  outputTag: "",
 };
+
+/**
+ * Sanitize an optional output filename identifier tag (e.g. "CSS4" -> "CSS4").
+ * Empty / whitespace-only values return "".
+ */
+export function sanitizeOutputTag(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "")
+    .replace(/^_+|_+$/g, "")
+    .trim();
+}
+
+/**
+ * Format a date as local YYYYMMDD for output tag placeholders (e.g. "20270101").
+ */
+export function formatTodayDateTag(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}${m}${d}`;
+}
 
 export function loadBatchSettings(): BatchAutoSettings {
   try {
@@ -115,4 +140,113 @@ export function saveBatchSettings(settings: BatchAutoSettings): void {
   } catch {
     // Ignore storage quota or private-mode failures.
   }
+}
+
+function quoteCliArg(val: string): string {
+  if (!val) return '""';
+  const escaped = val.replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+/**
+ * Build a ready-to-run `css-cli run ...` command matching current Auto Batch settings.
+ */
+export function buildCssCliCommand(params: {
+  settings: BatchAutoSettings;
+  inputPath?: string | null;
+  workDir?: string | null;
+  outputDest?: "both" | "work_dir" | "source_dir";
+  cleanupPolicy?: "never" | "after_export" | "keep" | "after_transcribe";
+  cliExecutablePath?: string | null;
+}): string {
+  const { settings } = params;
+  const input = (params.inputPath ?? "").trim() || "<動画ファイルパス>";
+  const workDir = (params.workDir ?? "").trim() || "<作業フォルダパス>";
+  const formats: string[] = [];
+  if (settings.formatSrt) formats.push("srt");
+  if (settings.formatAss) formats.push("ass");
+  const fmtStr = formats.length > 0 ? formats.join(",") : "srt";
+
+  const exe = typeof params.cliExecutablePath === "string" ? params.cliExecutablePath.trim() : "";
+  let cdPrefix = "";
+  let cmdHead: string[] = ["css-cli.exe"];
+  if (exe) {
+    const lastSep = exe.lastIndexOf("\\");
+    if (lastSep > 0) {
+      const rawDir = exe.slice(0, lastSep);
+      const exeDir = /^[A-Za-z]:$/.test(rawDir) ? `${rawDir}\\` : rawDir;
+      const exeName = exe.slice(lastSep + 1);
+      cdPrefix = `cd ${quoteCliArg(exeDir)}; `;
+      cmdHead = ["&", quoteCliArg(`.\\${exeName}`)];
+    } else {
+      cmdHead = ["&", quoteCliArg(exe)];
+    }
+  }
+
+  const args: string[] = [
+    ...cmdHead,
+    "run",
+    "--input", quoteCliArg(input),
+    "--work-dir", quoteCliArg(workDir),
+    "--lang", settings.language || "zh-CN",
+    "--mode", settings.mode,
+    "--engine1", settings.engine1,
+  ];
+  if (settings.mode === "dual") {
+    args.push("--engine2", settings.engine2);
+    args.push("--anchor", String(settings.anchorEngine));
+  }
+  if (params.outputDest) {
+    args.push("--output-dest", params.outputDest);
+  }
+  const cleanup = params.cleanupPolicy === "after_export" ? "after_export" : "never";
+  args.push("--cleanup", cleanup);
+  args.push("--formats", fmtStr);
+  const tag = sanitizeOutputTag(settings.outputTag);
+  if (tag) {
+    args.push("--output-tag", quoteCliArg(tag));
+  }
+  args.push("--src-max-chars", String(Math.max(8, settings.srcMaxChars)));
+  args.push("--src-max-lines", String(Math.max(1, Math.min(3, settings.srcMaxLines))));
+  args.push("--jp-max-chars", String(Math.max(8, settings.jpMaxChars)));
+  args.push("--jp-max-lines", String(Math.max(1, Math.min(3, settings.jpMaxLines))));
+  args.push("--screen-max-lines", "3");
+  args.push("--max-cps", String(settings.maxCps));
+  args.push("--end-linger-secs", String(Math.max(0, Math.min(2, settings.endLingerSecs))));
+
+  if (!settings.enableLlmCorrection) {
+    args.push("--skip-correction");
+  } else {
+    const c = settings.correctionEngine;
+    args.push("--correction-backend", c.backend);
+    if (c.provider) args.push("--correction-provider", c.provider);
+    if (c.model) args.push("--correction-model", c.model);
+    if (c.effort) args.push("--correction-effort", c.effort);
+    if (c.reasoning) {
+      args.push("--correction-reasoning", c.reasoning);
+    }
+  }
+
+  if (!settings.enableTranslation || !settings.saveJapaneseSubtitle) {
+    args.push("--skip-translation");
+  } else {
+    const t = settings.translationEngine;
+    args.push("--translation-backend", t.backend);
+    if (t.provider) args.push("--translation-provider", t.provider);
+    if (t.model) args.push("--translation-model", t.model);
+    if (t.effort) args.push("--translation-effort", t.effort);
+    if (t.reasoning) {
+      args.push("--translation-reasoning", t.reasoning);
+    }
+    if (settings.maxCps > 0) {
+      const comp = settings.compactEngine;
+      args.push("--compact-backend", comp.backend);
+      if (comp.provider) args.push("--compact-provider", comp.provider);
+      if (comp.model) args.push("--compact-model", comp.model);
+    }
+  }
+
+  args.push("--resume", "true");
+  args.push("--allow-provisional");
+  return `${cdPrefix}${args.join(" ")}`;
 }

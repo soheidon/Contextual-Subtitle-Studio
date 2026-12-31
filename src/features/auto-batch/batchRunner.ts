@@ -17,7 +17,7 @@ import { getServiceSettings } from "../../lib/tauri";
 import { joinDirPath, resolveFinalOutputDirs, type FinalOutputDest, type TempFileCleanup } from "../../lib/pathUtils";
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
-import type { BatchAutoSettings } from "./batchSettings";
+import { sanitizeOutputTag, type BatchAutoSettings } from "./batchSettings";
 import {
   useAutoBatchStore,
   type AsrChunkProgress,
@@ -586,6 +586,8 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
 
         const outDirs = resolveFinalOutputDirs(outputDest, video.path, workDir);
         const stem = baseFileNameWithoutExt(video.path);
+        const cleanTag = sanitizeOutputTag(settings.outputTag);
+        const tagSuffix = cleanTag ? `_${cleanTag}` : "";
         const endLingerSecs = Math.max(0, Math.min(2, settings.endLingerSecs));
         let savedSrc = video.hasSourceSubtitle;
         let savedJp = video.hasJapaneseSubtitle;
@@ -612,7 +614,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${provSuffix}.srt`, srt);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${tagSuffix}${provSuffix}.srt`, srt);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           if (settings.formatAss) {
@@ -625,7 +627,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${provSuffix}.ass`, ass);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${tagSuffix}${provSuffix}.ass`, ass);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           savedSrc = true;
@@ -714,7 +716,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${provSuffix}.srt`, srt);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${tagSuffix}${provSuffix}.srt`, srt);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           if (settings.formatAss) {
@@ -727,7 +729,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${provSuffix}.ass`, ass);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${tagSuffix}${provSuffix}.ass`, ass);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           savedJp = true;

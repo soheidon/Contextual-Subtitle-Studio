@@ -925,7 +925,10 @@ export function CanonicalEditorPage() {
             </span>
           </div>
         )}
-        {pipelineStatus && !notice && (
+        {pipelineStatus &&
+          !notice &&
+          !pipelineStatus.startsWith("日本語翻訳") &&
+          !pipelineStatus.startsWith("コンパクト化") && (
           <p
             style={{
               fontSize: 12,

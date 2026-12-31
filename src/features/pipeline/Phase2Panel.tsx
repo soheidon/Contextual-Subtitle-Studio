@@ -121,6 +121,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
   const autoTranslatePending = useTranscribeInputStore((s) => s.autoTranslatePending);
   const setAutoTranslatePending = useTranscribeInputStore((s) => s.setAutoTranslatePending);
   const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
+  const pipelineStatus = useTranscribeInputStore((s) => s.pipelineStatus);
   const setPipelineStatus = useTranscribeInputStore((s) => s.setPipelineStatus);
 
   const characters = useDictionaryStore((s) => s.characters);
@@ -269,6 +270,20 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         throw new Error("翻訳結果が空でした。別モデルを試すか再度実行してください。");
       }
 
+      // Apply translated cues IMMEDIATELY so the subtitle preview updates before compaction runs.
+      const initialCues: TranslatedCueItem[] = sourceCues.map((c) => ({
+        id: c.id,
+        startMs: c.startMs,
+        endMs: c.endMs,
+        speakerId: c.speakerId,
+        text: translatedMap[c.id] ? normalizeJapaneseSubtitlePunct(translatedMap[c.id]) : c.text,
+        sourceText: c.text,
+      }));
+      setTranslatedCues(initialCues);
+      const transDoneMsg = `日本語翻訳が完了しました（${summary.completedScenes}/${summary.totalScenes} 場面完了 / 再開 ${summary.resumedScenes} / fallback ${summary.fallbackIds.length} 件 / 未知ID無視 ${summary.ignoredUnknownIds.length} 件）`;
+      setPipelineStatus(transDoneMsg);
+      addLog("success", "日本語翻訳", transDoneMsg);
+
       // Unified scene-aware CPS compaction pass (Phase C) via Rust `pipeline_run_scene_compaction`.
       let compactedCount = 0;
       if (effectiveMaxCps > 0 && translatedCount > 0) {
@@ -287,16 +302,22 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
             text: translatedMap[c.id] ?? "",
           };
         });
+        const compStartMsg = `コンパクト化を開始しました（上限 ${effectiveMaxCps} 文字/秒 / 対象 ${scenes.length} 場面）`;
+        setNotice({ type: "ok", text: compStartMsg });
+        setPipelineStatus(compStartMsg);
+        addLog("info", "コンパクト化", compStartMsg);
         const compRes = await runSharedSceneCompaction({
           utterances: jpInputUtts,
           sourceTexts: sourceTextMap,
           llm: effCompactSel,
           maxCps: effectiveMaxCps,
           onProgress: (evt) => {
-            setNotice({
-              type: "ok",
-              text: `場面 ${evt.sceneIndex}/${evt.sceneTotal} の流れを踏まえて超過セリフをコンパクト化中...`,
-            });
+            const cMsg = `コンパクト化中: 場面 ${evt.sceneIndex}/${evt.sceneTotal} の超過セリフを調整中...`;
+            setNotice({ type: "ok", text: cMsg });
+            setPipelineStatus(cMsg);
+            if (evt.sceneIndex === 1 || evt.sceneIndex === evt.sceneTotal || evt.sceneIndex % 10 === 0) {
+              addLog("info", "コンパクト化", `場面 ${evt.sceneIndex}/${evt.sceneTotal}: ${evt.status}`);
+            }
           },
         });
         compactedCount = compRes.compactedCount;
@@ -305,6 +326,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
             translatedMap[u.id] = u.text;
           }
         }
+        addLog("success", "コンパクト化", `コンパクト化が完了しました（圧縮 ${compactedCount} 件）`);
       }
 
       const cues: TranslatedCueItem[] = sourceCues.map((c) => ({
@@ -425,7 +447,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         </div>
       </div>
 
-      {notice && (
+      {notice ? (
         <p
           style={{
             fontSize: 12,
@@ -435,6 +457,13 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
         >
           {notice.text}
         </p>
+      ) : (
+        pipelineStatus &&
+        (pipelineStatus.startsWith("日本語翻訳") || pipelineStatus.startsWith("コンパクト化")) && (
+          <p style={{ fontSize: 12, margin: 0, color: "var(--primary)" }}>
+            {pipelineStatus}
+          </p>
+        )
       )}
     </section>
   );

@@ -1,7 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
+  Check,
   CheckSquare,
+  Copy,
   FolderOpen,
   PlayCircle,
   RefreshCw,
@@ -11,11 +13,13 @@ import {
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { joinDirPath } from "../../lib/pathUtils";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import { EngineSelector } from "../pipeline/EngineSelector";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { cancelAutoBatch, runAutoBatch } from "./batchRunner";
+import { buildCssCliCommand, formatTodayDateTag } from "./batchSettings";
 import { useAutoBatchStore, type VideoFileEntry } from "./useAutoBatchStore";
 import type { TranscribeMode } from "../../stores/useTranscribeInputStore";
 
@@ -148,6 +152,25 @@ export function AutoBatchPage() {
 
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [cliCopied, setCliCopied] = useState(false);
+  const [showCliCommand, setShowCliCommand] = useState(false);
+  const [cliExePath, setCliExePath] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    invoke<string | null>("resolve_css_cli_path")
+      .then((resolved) => {
+        if (active && typeof resolved === "string" && resolved.trim()) {
+          setCliExePath(resolved.trim());
+        }
+      })
+      .catch(() => {
+        // Fallback to bare `css-cli` when unavailable (e.g., unit tests).
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const engine1Option = ASR_ENGINE_OPTIONS.find((opt) => opt.id === settings.engine1) ?? ASR_ENGINE_OPTIONS[0];
   const engine2Option = ASR_ENGINE_OPTIONS.find((opt) => opt.id === settings.engine2) ?? ASR_ENGINE_OPTIONS[1];
@@ -235,6 +258,38 @@ export function AutoBatchPage() {
   const handleStartBatch = () => {
     if (!canStart) return;
     void runAutoBatch(selectedTargets, settings);
+  };
+
+  const handleOpenFolder = async (subDir: "output" | "_work", label: string) => {
+    const base = workDir?.trim();
+    if (!base) {
+      addLog("warning", "自動連続字幕作成", `作業フォルダが未設定のため ${label} を開けませんでした。`);
+      return;
+    }
+    const target = joinDirPath(base, subDir);
+    try {
+      await invoke("open_directory", { path: target });
+    } catch (e) {
+      addLog("error", "自動連続字幕作成", `${label} を開けませんでした: ${String(e)}`);
+    }
+  };
+
+  const handleCopyCliCommand = async () => {
+    const sampleInput = selectedTargets[0]?.path ?? videos[0]?.path ?? null;
+    const cmd = buildCssCliCommand({
+      settings,
+      inputPath: sampleInput,
+      workDir: workDir?.trim() || null,
+      cliExecutablePath: cliExePath,
+    });
+    addLog("info", "自動連続字幕作成", `CLI コマンド: ${cmd}`);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCliCopied(true);
+      window.setTimeout(() => setCliCopied(false), 2000);
+    } catch {
+      // Clipboard API unavailable; command is already printed to the log panel.
+    }
   };
 
   const progressPct =
@@ -830,7 +885,7 @@ export function AutoBatchPage() {
       {/* Run controls & multi-level progress */}
       <section className="section-card">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div style={{ fontSize: 13 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", fontSize: 13 }}>
             {isRunning ? (
               <span>
                 処理中 ({currentIndex}/{totalCount}): <strong>{currentFileName ?? ""}</strong> — {currentStage ?? ""}（経過 {formatMmSs(elapsedSecs)}）
@@ -840,6 +895,27 @@ export function AutoBatchPage() {
                 {currentStage ? `状態: ${currentStage}（完了 ${completedCount}/${totalCount}）` : "開始する動画を選択して実行してください。"}
               </span>
             )}
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                color: "var(--on-surface-variant)",
+              }}
+            >
+              <span>識別子</span>
+              <input
+                type="text"
+                className="form-input"
+                aria-label="出力ファイル識別子"
+                placeholder={`例: ${formatTodayDateTag()}`}
+                value={settings.outputTag}
+                disabled={isRunning}
+                onChange={(e) => updateSettings({ outputTag: e.target.value })}
+                style={{ width: 120, height: 30, fontSize: 12, boxSizing: "border-box" }}
+              />
+            </label>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -1029,6 +1105,96 @@ export function AutoBatchPage() {
           </div>
         )}
         {lastError && <p className="transcribe-error-msg" style={{ marginTop: 8 }}>{lastError}</p>}
+
+        {workDir?.trim() && (
+          <div
+            style={{
+              marginTop: 12,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleOpenFolder("output", "output フォルダ")}
+            >
+              <FolderOpen size={14} aria-hidden="true" />
+              <span>output フォルダを開く</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleOpenFolder("_work", "作業フォルダ")}
+            >
+              <FolderOpen size={14} aria-hidden="true" />
+              <span>作業フォルダを開く</span>
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Dedicated CUI command card */}
+      <section className="section-card">
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            marginBottom: showCliCommand ? 8 : 0,
+          }}
+        >
+          <h3 className="section-header" style={{ margin: 0 }}>
+            <span className="section-title">CUI コマンド（css-cli）</span>
+          </h3>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              aria-expanded={showCliCommand}
+              onClick={() => setShowCliCommand((prev) => !prev)}
+            >
+              <span>{showCliCommand ? "コマンドを隠す" : "コマンドを表示"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void handleCopyCliCommand()}
+            >
+              {cliCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+              <span>{cliCopied ? "コピーしました" : "CUI コマンドをコピー"}</span>
+            </button>
+          </div>
+        </div>
+        {showCliCommand && (
+          <pre
+            style={{
+              margin: 0,
+              padding: "10px 12px",
+              borderRadius: 8,
+              border: "1px solid var(--outline-variant)",
+              backgroundColor: "var(--accent-surface)",
+              color: "var(--on-surface)",
+              fontSize: 11,
+              fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-all",
+              userSelect: "all",
+            }}
+          >
+            {buildCssCliCommand({
+              settings,
+              inputPath: selectedTargets[0]?.path ?? videos[0]?.path ?? null,
+              workDir: workDir?.trim() || null,
+              cliExecutablePath: cliExePath,
+            })}
+          </pre>
+        )}
       </section>
     </div>
   );

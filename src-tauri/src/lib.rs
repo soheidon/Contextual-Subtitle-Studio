@@ -334,6 +334,8 @@ pub fn run() {
             commands::local_asr::local_asr_uninstall,
             commands::local_asr::local_asr_transcribe,
             commands::local_asr::cleanup_work_job,
+            commands::local_asr::open_directory,
+            commands::local_asr::resolve_css_cli_path,
             commands::local_asr::cancel_transcription,
             // ASR API settings (20 commands)
             commands::asr_api_settings::load_api_settings,

@@ -1187,6 +1187,79 @@ pub fn cleanup_work_job(work_dir: String, audio_path: String) -> Result<bool, St
     Ok(removed_any)
 }
 
+#[tauri::command]
+pub fn open_directory(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("フォルダパスが空です。".to_string());
+    }
+    let p = Path::new(trimmed);
+    let target = if p.is_dir() {
+        p.to_path_buf()
+    } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+        parent.to_path_buf()
+    } else {
+        return Err(format!("フォルダが見つかりません: {trimmed}"));
+    };
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("フォルダを開けませんでした: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("フォルダを開けませんでした: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("フォルダを開けませんでした: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resolve_css_cli_path() -> Option<String> {
+    let bin_name = "css-cli.exe";
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_ref().and_then(|p| p.parent());
+
+    let is_cargo_target_build = cfg!(debug_assertions)
+        || exe_path
+            .as_ref()
+            .map(|p| {
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                s.contains("\\target\\debug\\") || s.contains("\\target\\release\\")
+            })
+            .unwrap_or(false);
+
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join(bin_name));
+        candidates.push(dir.join("binaries").join(bin_name));
+    }
+
+    // Only inspect CARGO_MANIFEST_DIR/target when running a dev/test build;
+    // installed builds must not point to the build machine's source tree.
+    if is_cargo_target_build {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(manifest_dir.join("target").join("debug").join(bin_name));
+        candidates.push(manifest_dir.join("target").join("release").join(bin_name));
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
 /// AppHandle-independent engine status query shared by GUI and `css-cli`.
 pub async fn local_asr_get_engine_status_core(
     engine: &str,
