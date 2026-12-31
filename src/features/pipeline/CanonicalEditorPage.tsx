@@ -4,6 +4,7 @@ import { Copy, ArrowLeft, Subtitles, FolderOpen, Save, Clock } from "lucide-reac
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useProjectStore } from "../../stores/useProjectStore";
+import { getPipelineAutoSettings } from "../../lib/pipelineAutoSettings";
 import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../stores/useTranscribeInputStore";
 import { pipelineAlignAndDiarize, pipelineApiChat, pipelineCliChat, pipelineOllamaChat } from "./client";
 import { computeCharacterDiff } from "./diff";
@@ -104,6 +105,26 @@ function parseSceneCorrectionResponse(
 
 function stripPunct(s: string): string {
   return s.replace(/[\s，。！？；：、,.!?;:"'「」『』（）()—\-…·]+/g, "");
+}
+
+export function canApplyCorrectionEntry(
+  entry: { beforeText: string; startMs?: number; endMs?: number; sourceAudioPath?: string } | undefined,
+  lineText: string,
+  startMs: number,
+  endMs: number,
+  sourceAudioPath: string,
+): boolean {
+  if (!entry) return false;
+  if (stripPunct(entry.beforeText) !== stripPunct(lineText)) return false;
+  if (entry.sourceAudioPath && sourceAudioPath && entry.sourceAudioPath !== sourceAudioPath) {
+    return false;
+  }
+  if (typeof entry.startMs === "number" && typeof entry.endMs === "number") {
+    const overlaps = Math.min(entry.endMs, endMs) > Math.max(entry.startMs, startMs);
+    const closeStart = Math.abs(entry.startMs - startMs) <= 2000;
+    if (!overlaps && !closeStart) return false;
+  }
+  return true;
 }
 
 function splitLongUtteranceAtComma(sentence: string, maxChars = 22): string[] {
@@ -276,9 +297,13 @@ export function CanonicalEditorPage() {
           ? effectiveDuration
           : Math.min(effectiveDuration, cursor + Math.max(0.8, share));
       cursor = end;
+      const histEntry = correctionHistory[id];
+      const segStartMs = Math.round(start * 1000);
+      const segEndMs = Math.round(Math.max(start + 0.2, end) * 1000);
+      const canApplyHist = canApplyCorrectionEntry(histEntry, line, segStartMs, segEndMs, audioPath);
       const editedText = Object.prototype.hasOwnProperty.call(editedMap, id)
         ? editedMap[id]
-        : (correctionHistory[id]?.afterText ?? line);
+        : (canApplyHist ? histEntry.afterText : line);
       return {
         id,
         start,
@@ -382,6 +407,10 @@ export function CanonicalEditorPage() {
         beforeText: seg.originalText,
         afterText: nextText,
         reason: "手動編集",
+        startMs: Math.round(seg.start * 1000),
+        endMs: Math.round(seg.end * 1000),
+        sourceAudioPath: audioPath,
+        isManual: true,
       });
     }
   };
@@ -472,6 +501,9 @@ export function CanonicalEditorPage() {
         afterText: correctedText,
         reason,
         model: correctionModel,
+        startMs: Math.round(seg.start * 1000),
+        endMs: Math.round(seg.end * 1000),
+        sourceAudioPath: audioPath,
       });
       setNotice({ type: "ok", text: `${seg.id} を補正しました（理由: ${reason}）。` });
     } catch (e) {
@@ -535,6 +567,9 @@ export function CanonicalEditorPage() {
             afterText: res.correctedText,
             reason: res.reason,
             model: correctionModel,
+            startMs: Math.round(seg.start * 1000),
+            endMs: Math.round(seg.end * 1000),
+            sourceAudioPath: audioPath,
           });
           updatedTotal++;
         }
@@ -543,7 +578,7 @@ export function CanonicalEditorPage() {
         type: "ok",
         text: `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`,
       });
-      if (autoNavigateOnComplete) {
+      if (autoNavigateOnComplete && getPipelineAutoSettings().autoTranslateAfterCorrect) {
         setAutoTranslatePending(true);
         navigate("/subtitles");
       }
@@ -622,7 +657,14 @@ export function CanonicalEditorPage() {
             setAligning(false);
           }
         }
-        await runSceneBatchCorrection(targetScenes, "自動LLM補正", true);
+        if (getPipelineAutoSettings().autoCorrectAfterAlign) {
+          await runSceneBatchCorrection(targetScenes, "自動LLM補正", true);
+        } else {
+          setNotice({
+            type: "ok",
+            text: "時刻合わせが完了しました（自動LLM補正OFFのためここで停止）。内容を確認してから「全件をLLM補正」を実行してください。",
+          });
+        }
       } finally {
         autoPipelineRunningRef.current = false;
       }

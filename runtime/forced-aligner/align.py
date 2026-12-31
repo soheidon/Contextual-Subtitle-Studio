@@ -204,7 +204,8 @@ def main() -> None:
                 cid = seg.get("chunkId") or f"chunk-{idx:04d}"
                 start_sec = max(0.0, float(seg["startSecs"]))
                 end_sec = min(total_dur_secs, float(seg["endSecs"]))
-                text = (seg.get("rawText") or seg.get("text") or "").strip()
+                # Prefer deduplicated `text`; never fall back to `rawText` when `text` is explicitly present.
+                text = (seg["text"] if "text" in seg and seg["text"] is not None else seg.get("rawText") or "").strip()
                 cur_hash = text_hash12(text)
                 c_path = chunk_dir / f"{cid}.json"
 

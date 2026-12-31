@@ -8,6 +8,7 @@ import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { getServiceSettings } from "../../lib/tauri";
 import { isUncPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
+import { getPipelineAutoSettings } from "../../lib/pipelineAutoSettings";
 import { InputFileCard } from "./InputFileCard";
 import { ProjectPipelinePanel } from "./ProjectPipelinePanel";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
@@ -544,13 +545,17 @@ export function TranscribePage() {
         }
       }
 
-      // Reset stale downstream results, trigger background scene-by-scene LLM correction,
-      // and open Canonical Editor immediately so the user can review while correction runs.
+      // Reset stale downstream results. Only auto-advance when the user's pipeline toggle is ON.
       setAlignedSegments([]);
       setTranslatedCues([]);
       clearAllCorrectionHistory();
-      setAutoCorrectPending(true);
-      navigate("/editor");
+      if (getPipelineAutoSettings().autoAlignAfterTranscribe) {
+        setAutoCorrectPending(true);
+        navigate("/editor");
+      } else {
+        setAutoCorrectPending(false);
+        addLog("info", "文字起こし", "自動進行OFFのためここで停止しました。正本編集タブから次工程へ進めます。");
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);

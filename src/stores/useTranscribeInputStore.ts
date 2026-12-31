@@ -10,6 +10,10 @@ export interface CorrectionHistoryEntry {
   afterText: string;
   reason: string;
   model?: string;
+  startMs?: number;
+  endMs?: number;
+  sourceAudioPath?: string;
+  isManual?: boolean;
 }
 
 export interface TranslatedCueItem {

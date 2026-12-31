@@ -818,6 +818,50 @@ mod tests {
         assert_eq!(segs[1].text, "我留下来。");
         assert_eq!(segs[1].speaker_id.as_deref(), Some("speaker_1"));
     }
+
+    #[test]
+    fn test_splitting_preserves_normalized_text_and_keeps_genuine_repeats() {
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0001".into(),
+                start_secs: 0.0,
+                end_secs: 10.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "好的，好的。".into(),
+                tokens: vec![
+                    AlignTokenDto { text: "好".into(), start_ms: 1000, end_ms: 1200 },
+                    AlignTokenDto { text: "的".into(), start_ms: 1200, end_ms: 1400 },
+                    AlignTokenDto { text: "好".into(), start_ms: 2000, end_ms: 2200 },
+                    AlignTokenDto { text: "的".into(), start_ms: 2200, end_ms: 2400 },
+                ],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0002".into(),
+                start_secs: 10.0,
+                end_secs: 15.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "你心里应该有所知晓。".into(),
+                tokens: vec![
+                    AlignTokenDto { text: "你".into(), start_ms: 10200, end_ms: 10400 },
+                    AlignTokenDto { text: "心".into(), start_ms: 10400, end_ms: 10600 },
+                    AlignTokenDto { text: "里".into(), start_ms: 10600, end_ms: 10800 },
+                    AlignTokenDto { text: "应".into(), start_ms: 10800, end_ms: 11000 },
+                    AlignTokenDto { text: "该".into(), start_ms: 11000, end_ms: 11200 },
+                    AlignTokenDto { text: "有".into(), start_ms: 11200, end_ms: 11400 },
+                    AlignTokenDto { text: "所".into(), start_ms: 11400, end_ms: 11600 },
+                    AlignTokenDto { text: "知".into(), start_ms: 11600, end_ms: 11800 },
+                    AlignTokenDto { text: "晓".into(), start_ms: 11800, end_ms: 12000 },
+                ],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        let norm_in: String = chunks.iter().flat_map(|c| c.text.chars()).filter(|c| !is_punct_or_space(*c)).collect();
+        let norm_out: String = segs.iter().flat_map(|s| s.text.chars()).filter(|c| !is_punct_or_space(*c)).collect();
+        assert_eq!(norm_in, norm_out);
+        assert_eq!(segs.len(), 3);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1222,6 +1266,23 @@ fn align_chunks_with_tokens_and_speakers(
             }
         }
         out.extend(chunk_utts);
+    }
+    // Enforce monotonic start_ms for same-speaker adjacent utterances without removing
+    // genuine overlapping speech between different speakers.
+    for i in 1..out.len() {
+        let same_or_unknown_speaker = out[i - 1].speaker_id == out[i].speaker_id
+            || out[i - 1].speaker_id.is_none()
+            || out[i].speaker_id.is_none();
+        if same_or_unknown_speaker
+            && out[i - 1].timestamp_source == "forced_alignment"
+            && out[i].timestamp_source == "forced_alignment"
+            && out[i].start_ms < out[i - 1].start_ms
+        {
+            out[i].start_ms = out[i - 1].start_ms;
+            if out[i].end_ms <= out[i].start_ms {
+                out[i].end_ms = out[i].start_ms + 1;
+            }
+        }
     }
     out
 }
