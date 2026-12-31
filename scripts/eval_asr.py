@@ -11,17 +11,33 @@ Usage:
   python scripts/eval_asr.py --ref .sample/eval/case_ref.txt --hyp1 qwen3.json [--hyp2 cohere2.json] [--lang zh]
 """
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
 
+SCRIPT_VERSION = "2.0.0"
 PUNCT_RE = re.compile(r"[\s，。！？、；：,\.!\?;:\"'“”‘’「」『』（）()—\-…·]+")
+SRT_TIME_RE = re.compile(r"\d+:\d+:\d+[,.]\d+\s*-->\s*\d+:\d+:\d+[,.]\d+")
+
+
+def sha256_12(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def load_text(path: Path) -> str:
-    if path.suffix.lower() == ".json":
+    suffix = path.suffix.lower()
+    if suffix == ".json":
         data = json.loads(path.read_text(encoding="utf-8"))
         return str(data.get("text", ""))
+    if suffix == ".srt":
+        raw = path.read_text(encoding="utf-8-sig")
+        parts: list[str] = []
+        for block in re.split(r"\r?\n\r?\n", raw.strip()):
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            if len(lines) >= 3 and SRT_TIME_RE.match(lines[1]):
+                parts.append("".join(lines[2:]))
+        return "".join(parts)
     return path.read_text(encoding="utf-8")
 
 
@@ -68,7 +84,11 @@ def compute_metrics(ref_text: str, hyp_text: str, lang: str) -> dict:
     out = {
         "refLen": n,
         "hypLen": len(hyp_norm),
+        "refSha256": sha256_12(ref_norm),
+        "hypSha256": sha256_12(hyp_norm),
+        "editDistance": s + d + ins_c,
         "cer": round(cer, 4),
+        "cerPct": round(cer * 100.0, 2),
         "subRate": round(s / max(1, n), 4),
         "delRate": round(d / max(1, n), 4),
         "insRate": round(ins_c / max(1, n), 4),
@@ -91,12 +111,17 @@ def main() -> None:
     parser.add_argument("--hyp2", default="")
     parser.add_argument("--lang", default="zh")
     parser.add_argument("--glossary", default="", help="Optional newline-delimited proper nouns")
+    parser.add_argument("--output", default="", help="Optional JSON output file path")
     args = parser.parse_args()
 
     ref_text = load_text(Path(args.ref))
     hyp1_text = load_text(Path(args.hyp1))
     result: dict = {
+        "scriptVersion": SCRIPT_VERSION,
+        "metric": "levenshtein",
         "lang": args.lang,
+        "refPath": str(args.ref),
+        "hyp1Path": str(args.hyp1),
         "normalization": "punctuation_and_whitespace_stripped (ko also reports space-tokenized WER)",
         "hyp1": compute_metrics(ref_text, hyp1_text, args.lang),
     }
@@ -124,9 +149,13 @@ def main() -> None:
                 }
 
     if args.hyp2:
+        result["hyp2Path"] = str(args.hyp2)
         result["hyp2"] = compute_metrics(ref_text, load_text(Path(args.hyp2)), args.lang)
 
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    serialized = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.output:
+        Path(args.output).write_text(serialized + "\n", encoding="utf-8")
+    print(serialized)
 
 
 if __name__ == "__main__":

@@ -787,6 +787,37 @@ mod tests {
         assert!(issues.iter().any(|s| s.contains("unresolved")));
         assert!(issues.iter().any(|s| s.contains("動画長超過")));
     }
+
+    #[test]
+    fn test_clause_split_on_speaker_turn_and_pause_preserves_text() {
+        let chunks = vec![AlignChunkOutputDto {
+            chunk_id: "chunk-0001".into(),
+            start_secs: 0.0,
+            end_secs: 10.0,
+            status: "ok".into(),
+            timestamp_source: "forced_alignment".into(),
+            text: "你去吧，我留下来。".into(),
+            tokens: vec![
+                AlignTokenDto { text: "你".into(), start_ms: 1000, end_ms: 1150 },
+                AlignTokenDto { text: "去".into(), start_ms: 1150, end_ms: 1300 },
+                AlignTokenDto { text: "吧".into(), start_ms: 1300, end_ms: 1500 },
+                AlignTokenDto { text: "我".into(), start_ms: 2100, end_ms: 2250 },
+                AlignTokenDto { text: "留".into(), start_ms: 2250, end_ms: 2400 },
+                AlignTokenDto { text: "下".into(), start_ms: 2400, end_ms: 2550 },
+                AlignTokenDto { text: "来".into(), start_ms: 2550, end_ms: 2750 },
+            ],
+        }];
+        let acts = vec![
+            SpeakerActivity { speaker_id: Some("speaker_0".into()), start_ms: 900, end_ms: 1700, probability: None },
+            SpeakerActivity { speaker_id: Some("speaker_1".into()), start_ms: 2000, end_ms: 2900, probability: None },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &acts, 400, 18);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "你去吧，");
+        assert_eq!(segs[0].speaker_id.as_deref(), Some("speaker_0"));
+        assert_eq!(segs[1].text, "我留下来。");
+        assert_eq!(segs[1].speaker_id.as_deref(), Some("speaker_1"));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1042,6 +1073,35 @@ pub fn validate_export_cues(
     issues
 }
 
+fn split_clauses_for_speech_align(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let hard_max = max_chars.max(12);
+    for ch in text.replace("\r\n", "\n").chars() {
+        if ch == '\n' {
+            let t = buf.trim().to_string();
+            if !t.is_empty() {
+                out.extend(split_long_sentence_at_comma(t, hard_max));
+            }
+            buf.clear();
+            continue;
+        }
+        buf.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '，' | ',' | '、') {
+            let t = buf.trim().to_string();
+            if !t.is_empty() {
+                out.extend(split_long_sentence_at_comma(t, hard_max));
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        out.extend(split_long_sentence_at_comma(tail, hard_max));
+    }
+    out
+}
+
 fn align_chunks_with_tokens_and_speakers(
     chunks: &[AlignChunkOutputDto],
     activities: &[SpeakerActivity],
@@ -1074,7 +1134,7 @@ fn align_chunks_with_tokens_and_speakers(
         // Speech-driven splitting inside this chunk only:
         // 1. speaker change  2. silence gap >= pause_threshold_ms  3. sentence punct  4. max_cue_chars
         let mut tok_idx = 0usize;
-        let sentences = split_sentences_for_align(text);
+        let sentences = split_clauses_for_speech_align(text, max_cue_chars);
         let mut chunk_utts: Vec<AlignedUtterance> = Vec::new();
         let mut prev_tok_end: Option<u64> = None;
         let mut prev_speaker: Option<String> = None;
@@ -1737,8 +1797,8 @@ pub async fn pipeline_align_and_diarize(
         align_chunks_with_tokens_and_speakers(
             &parsed.chunks,
             &artifact.speaker_activities,
-            450,
-            24,
+            400,
+            18,
         )
     } else {
         align_sentences_with_tokens_and_speakers(
