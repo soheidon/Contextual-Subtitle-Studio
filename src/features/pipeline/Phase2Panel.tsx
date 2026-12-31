@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Languages } from "lucide-react";
+import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useDictionaryStore, type Character, type GlossaryEntry } from "../../stores/useDictionaryStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useTranscribeInputStore, type TranslatedCueItem } from "../../stores/useTranscribeInputStore";
@@ -178,6 +179,7 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
   const autoTranslatePending = useTranscribeInputStore((s) => s.autoTranslatePending);
   const setAutoTranslatePending = useTranscribeInputStore((s) => s.setAutoTranslatePending);
   const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
+  const setPipelineStatus = useTranscribeInputStore((s) => s.setPipelineStatus);
 
   const characters = useDictionaryStore((s) => s.characters);
   const glossary = useDictionaryStore((s) => s.glossary);
@@ -284,8 +286,10 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
     const dictionaryHint = buildGlossaryHint(glossary);
     const charactersHint = buildCharactersHint(characters);
 
+    const addLog = useAppLogStore.getState().addLog;
     setBusy(true);
     setNotice(null);
+    addLog("info", "日本語翻訳", `日本語翻訳を開始しました（${scenes.length} 場面 / ${sourceCues.length} 件）`);
     try {
       const basePrompt = await pipelineBuildTranslationPrompt({
         sourceLang: lastLanguage || "zh-CN",
@@ -307,10 +311,9 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
       const translatedMap: Record<string, string> = {};
       for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
         const scene = scenes[sIdx];
-        setNotice({
-          type: "ok",
-          text: `日本語翻訳中: 場面 ${sIdx + 1}/${scenes.length}（${scene.length}件）...`,
-        });
+        const tMsg = `日本語翻訳中: 場面 ${sIdx + 1}/${scenes.length}（${scene.length}件）...`;
+        setNotice({ type: "ok", text: tMsg });
+        setPipelineStatus(tMsg);
         const payload = {
           scene_index: sIdx + 1,
           items: scene.map((c) => ({
@@ -465,21 +468,22 @@ export function Phase2Panel({ maxCps = 4.0, onMaxCpsChange }: Phase2PanelProps) 
       setTranslatedCues(cues);
 
       if (translatedCount < sourceCues.length) {
-        setNotice({
-          type: "err",
-          text: `一部のみ翻訳されました（${translatedCount}/${sourceCues.length} 件）。残りは原文のままです。`,
-        });
+        const msg = `一部のみ翻訳されました（${translatedCount}/${sourceCues.length} 件）。残りは原文のままです。`;
+        setNotice({ type: "err", text: msg });
+        addLog("warning", "日本語翻訳", msg);
       } else {
-        setNotice({
-          type: "ok",
-          text:
-            compactedCount > 0
-              ? `日本語翻訳・文字数調整が完了しました（${scenes.length} 場面 / ${cues.length} 件 / 圧縮 ${compactedCount} 件）。下の「日本語 SRT 保存」から保存できます。`
-              : `日本語翻訳が完了しました（${scenes.length} 場面 / ${cues.length} 件）。下の「日本語 SRT 保存」から保存できます。`,
-        });
+        const msg =
+          compactedCount > 0
+            ? `日本語翻訳・文字数調整が完了しました（${scenes.length} 場面 / ${cues.length} 件 / 圧縮 ${compactedCount} 件）。下の「日本語 SRT 保存」から保存できます。`
+            : `日本語翻訳が完了しました（${scenes.length} 場面 / ${cues.length} 件）。下の「日本語 SRT 保存」から保存できます。`;
+        setNotice({ type: "ok", text: msg });
+        setPipelineStatus(msg);
+        addLog("success", "日本語翻訳", msg);
       }
     } catch (e) {
-      setNotice({ type: "err", text: `日本語翻訳に失敗しました: ${String(e)}` });
+      const errMsg = `日本語翻訳に失敗しました: ${String(e)}`;
+      setNotice({ type: "err", text: errMsg });
+      addLog("error", "日本語翻訳", errMsg);
     } finally {
       setBusy(false);
     }

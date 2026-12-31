@@ -862,6 +862,38 @@ mod tests {
         assert_eq!(norm_in, norm_out);
         assert_eq!(segs.len(), 3);
     }
+
+    #[test]
+    fn test_punctuation_only_cue_merged_into_preceding_same_speaker() {
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0001".into(),
+                start_secs: 0.0,
+                end_secs: 5.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "你好。".into(),
+                tokens: vec![
+                    AlignTokenDto { text: "你".into(), start_ms: 1000, end_ms: 1200 },
+                    AlignTokenDto { text: "好".into(), start_ms: 1200, end_ms: 1500 },
+                ],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0002".into(),
+                start_secs: 5.0,
+                end_secs: 6.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "。".into(),
+                tokens: vec![AlignTokenDto { text: "。".into(), start_ms: 5100, end_ms: 5200 }],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start_ms, 1000);
+        assert_eq!(segs[0].end_ms, 1500);
+        assert_eq!(segs[0].text, "你好。。");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1265,7 +1297,23 @@ fn align_chunks_with_tokens_and_speakers(
                 chunk_utts[i].end_ms = next_start;
             }
         }
-        out.extend(chunk_utts);
+        // Merge standalone punctuation-only cues into the preceding same-speaker utterance
+        // without altering speech start_ms/end_ms or crossing speaker boundaries.
+        for utt in chunk_utts {
+            let is_punct_only = utt.text.chars().all(is_punct_or_space);
+            if is_punct_only {
+                if let Some(prev) = out.last_mut() {
+                    let same_or_unknown = prev.speaker_id == utt.speaker_id
+                        || prev.speaker_id.is_none()
+                        || utt.speaker_id.is_none();
+                    if same_or_unknown {
+                        prev.text.push_str(&utt.text);
+                        continue;
+                    }
+                }
+            }
+            out.push(utt);
+        }
     }
     // Enforce monotonic start_ms for same-speaker adjacent utterances without removing
     // genuine overlapping speech between different speakers.

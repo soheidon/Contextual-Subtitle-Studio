@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Copy, ArrowLeft, Subtitles, FolderOpen, Save, Clock } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { getPipelineAutoSettings } from "../../lib/pipelineAutoSettings";
 import { useTranscribeInputStore, type SharedTranscriptDocument } from "../../stores/useTranscribeInputStore";
@@ -260,6 +261,8 @@ export function CanonicalEditorPage() {
   const clearAllCorrectionHistory = useTranscribeInputStore((s) => s.clearAllCorrectionHistory);
   const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
   const setAutoTranslatePending = useTranscribeInputStore((s) => s.setAutoTranslatePending);
+  const pipelineStatus = useTranscribeInputStore((s) => s.pipelineStatus);
+  const setPipelineStatus = useTranscribeInputStore((s) => s.setPipelineStatus);
 
   const [editedMap, setEditedMap] = useState<Record<string, string>>({});
   const [aligning, setAligning] = useState(false);
@@ -350,8 +353,10 @@ export function CanonicalEditorPage() {
 
   const handleAlignAndDiarize = async () => {
     if (!audioPath || !(lastResult1 || lastResult2)) return;
+    const addLog = useAppLogStore.getState().addLog;
     setAligning(true);
     setNotice(null);
+    addLog("info", "時刻合わせ", "話者分離＋Forced Aligner を開始しました");
     try {
       const workDir = useProjectStore.getState().baseDir;
       const hasRealTimestamps =
@@ -378,12 +383,13 @@ export function CanonicalEditorPage() {
       setAlignedSegments(res.segments);
       setEditedMap({});
       clearAllCorrectionHistory();
-      setNotice({
-        type: "ok",
-        text: `実測時刻・話者分離を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。`,
-      });
+      const okMsg = `実測時刻・話者分離を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。`;
+      setNotice({ type: "ok", text: okMsg });
+      addLog("success", "時刻合わせ", okMsg);
     } catch (e) {
-      setNotice({ type: "err", text: `話者分離・時刻合わせ失敗: ${String(e)}` });
+      const errMsg = `話者分離・時刻合わせ失敗: ${String(e)}`;
+      setNotice({ type: "err", text: errMsg });
+      addLog("error", "時刻合わせ", errMsg);
     } finally {
       setAligning(false);
     }
@@ -521,9 +527,12 @@ export function CanonicalEditorPage() {
     autoNavigateOnComplete = false,
   ) => {
     if (targetScenes.length === 0) return;
+    const addLog = useAppLogStore.getState().addLog;
     setBatchCorrecting(true);
     setNotice(null);
     let updatedTotal = 0;
+    const totalItems = targetScenes.reduce((sum, sc) => sum + sc.length, 0);
+    addLog("info", "LLM補正", `${label}を開始しました（${targetScenes.length} 場面 / ${totalItems} 件）`);
 
     const systemPrompt = [
       "あなたはドラマ字幕の原語校正者です。",
@@ -539,10 +548,9 @@ export function CanonicalEditorPage() {
     try {
       for (let sIdx = 0; sIdx < targetScenes.length; sIdx++) {
         const scene = targetScenes[sIdx];
-        setNotice({
-          type: "ok",
-          text: `${label}: 場面 ${sIdx + 1}/${targetScenes.length}（${scene.length}件）を補正中...`,
-        });
+        const stepMsg = `${label}: 場面 ${sIdx + 1}/${targetScenes.length}（${scene.length}件）を補正中...`;
+        setNotice({ type: "ok", text: stepMsg });
+        setPipelineStatus(stepMsg);
         const scenePayload = scene.map((seg) => {
           const cmp = compareRows[seg.id];
           return {
@@ -573,17 +581,21 @@ export function CanonicalEditorPage() {
           });
           updatedTotal++;
         }
+        addLog("info", "LLM補正", `${label}: 場面 ${sIdx + 1}/${targetScenes.length} 完了（累計更新 ${updatedTotal} 件）`);
       }
-      setNotice({
-        type: "ok",
-        text: `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`,
-      });
+      const doneMsg = `${label} が完了しました（${targetScenes.length} 場面 / ${updatedTotal} 件更新）。`;
+      setNotice({ type: "ok", text: doneMsg });
+      setPipelineStatus(doneMsg);
+      addLog("success", "LLM補正", doneMsg);
       if (autoNavigateOnComplete && getPipelineAutoSettings().autoTranslateAfterCorrect) {
         setAutoTranslatePending(true);
         navigate("/subtitles");
       }
     } catch (e) {
-      setNotice({ type: "err", text: `${label} に失敗しました: ${String(e)}` });
+      const errMsg = `${label} に失敗しました: ${String(e)}`;
+      setNotice({ type: "err", text: errMsg });
+      setPipelineStatus(errMsg);
+      addLog("error", "LLM補正", errMsg);
     } finally {
       setBatchCorrecting(false);
     }
@@ -617,6 +629,8 @@ export function CanonicalEditorPage() {
         if (audioPath && alignedSegments.length === 0) {
           setAligning(true);
           setNotice({ type: "ok", text: "話者分離＋実測時刻合わせ（Forced Aligner）を実行中..." });
+          setPipelineStatus("話者分離＋実測時刻合わせ（Forced Aligner）を実行中...");
+          useAppLogStore.getState().addLog("info", "時刻合わせ", "自動パイプライン: 話者分離＋Forced Aligner を開始しました");
           try {
             const workDir = useProjectStore.getState().baseDir;
             const res = await pipelineAlignAndDiarize({
@@ -643,15 +657,14 @@ export function CanonicalEditorPage() {
             if (freshSegs.length > 0) {
               targetScenes = groupSegmentsIntoScenes(freshSegs);
             }
-            setNotice({
-              type: "ok",
-              text: `実測時刻を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。続いて自動LLM補正を開始します...`,
-            });
+            const alignMsg = `実測時刻を反映しました（話者区間: ${res.diarizationSegments} / トークン: ${res.alignerTokens} / 0ms補間: ${res.interpolatedTokens}）。`;
+            setNotice({ type: "ok", text: `${alignMsg}続いて自動LLM補正を開始します...` });
+            setPipelineStatus(`${alignMsg}続いて自動LLM補正を開始します...`);
+            useAppLogStore.getState().addLog("success", "時刻合わせ", alignMsg);
           } catch (e) {
-            setNotice({
-              type: "err",
-              text: `自動時刻合わせ（Forced Aligner）に失敗したため、自動処理を停止しました。暫定時刻での字幕生成は行いません。再試行するか、手動で補正してください: ${String(e)}`,
-            });
+            const errMsg = `自動時刻合わせ（Forced Aligner）に失敗したため、自動処理を停止しました。暫定時刻での字幕生成は行いません。再試行するか、手動で補正してください: ${String(e)}`;
+            setNotice({ type: "err", text: errMsg });
+            useAppLogStore.getState().addLog("error", "時刻合わせ", errMsg);
             return;
           } finally {
             setAligning(false);
@@ -849,6 +862,18 @@ export function CanonicalEditorPage() {
               検出シーン: {scenes.length}区間（無音間隔・会話の流れ単位でLLM補正）
             </span>
           </div>
+        )}
+        {pipelineStatus && !notice && (
+          <p
+            style={{
+              fontSize: 12,
+              margin: "10px 0 0",
+              color: "var(--primary)",
+              fontWeight: 600,
+            }}
+          >
+            {pipelineStatus}
+          </p>
         )}
         {notice && (
           <p

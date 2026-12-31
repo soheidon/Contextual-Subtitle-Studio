@@ -111,6 +111,7 @@ interface TranscribeInputState {
   isTranscribing: boolean;
   transcribeStatusMessage: string | null;
   transcribeError: string | null;
+  pipelineStatus: string | null;
   setAudioPath: (path: string) => void;
   setDurationSecs: (secs: number | null) => void;
   setMode: (mode: TranscribeMode) => void;
@@ -137,6 +138,7 @@ interface TranscribeInputState {
   setIsTranscribing: (running: boolean) => void;
   setTranscribeStatusMessage: (msg: string | null) => void;
   setTranscribeError: (err: string | null) => void;
+  setPipelineStatus: (msg: string | null) => void;
   reset: () => void;
 }
 
@@ -165,6 +167,7 @@ const INITIAL_STATE = {
   isTranscribing: false,
   transcribeStatusMessage: null as string | null,
   transcribeError: null as string | null,
+  pipelineStatus: null as string | null,
 };
 
 export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
@@ -209,6 +212,7 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
   setIsTranscribing: (isTranscribing) => set({ isTranscribing }),
   setTranscribeStatusMessage: (transcribeStatusMessage) => set({ transcribeStatusMessage }),
   setTranscribeError: (transcribeError) => set({ transcribeError }),
+  setPipelineStatus: (pipelineStatus) => set({ pipelineStatus }),
   reset: () =>
     set({
       ...INITIAL_STATE,

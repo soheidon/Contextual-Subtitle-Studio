@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
 import { useProjectStore } from "../../stores/useProjectStore";
+import { canApplyCorrectionEntry } from "./CanonicalEditorPage";
 import { getServiceSettings } from "../../lib/tauri";
 import { isUncPath, joinDirPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
 import { Phase2Panel } from "./Phase2Panel";
@@ -194,6 +195,7 @@ export function SubtitleCreatorPage() {
   const lastResult1 = useTranscribeInputStore((s) => s.lastResult1);
   const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
   const translatedCues = useTranscribeInputStore((s) => s.translatedCues);
+  const correctionHistory = useTranscribeInputStore((s) => s.correctionHistory);
 
   const [jpMaxChars, setJpMaxChars] = useState(24);
   const [jpMaxLines, setJpMaxLines] = useState(3);
@@ -222,6 +224,12 @@ export function SubtitleCreatorPage() {
         return { ...cue, endSecs: displayEnd };
       });
     };
+    const resolveSourceText = (s: (typeof alignedSegments)[number]): string => {
+      const hist = correctionHistory[s.id];
+      return canApplyCorrectionEntry(hist, s.text, s.startMs, s.endMs, audioPath)
+        ? hist.afterText
+        : s.text;
+    };
     if (translatedCues.length > 0) {
       const hasMatchingAligned = alignedSegments.length === translatedCues.length;
       return applyDisplayLinger(
@@ -233,7 +241,9 @@ export function SubtitleCreatorPage() {
             endSecs: (a ? a.endMs : c.endMs) / 1000,
             speakerId: a ? a.speakerId : c.speakerId,
             text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
-            sourceText: c.sourceText,
+            // Single source of truth: always derive sourceText from canonical aligned+corrected segments
+            // so source SRT is identical whether Japanese translation has run or not.
+            sourceText: a ? resolveSourceText(a) : c.sourceText,
           };
         }),
       );
@@ -246,7 +256,7 @@ export function SubtitleCreatorPage() {
           endSecs: s.endMs / 1000,
           speakerId: s.speakerId,
           text: "",
-          sourceText: s.text,
+          sourceText: resolveSourceText(s),
         })),
       );
     }
@@ -255,7 +265,7 @@ export function SubtitleCreatorPage() {
       sourceText: c.text,
       text: "",
     }));
-  }, [alignedSegments, durationSecs, endLingerSecs, jpMaxChars, jpMaxLines, lastResult1, srcMaxChars, translatedCues]);
+  }, [alignedSegments, audioPath, correctionHistory, durationSecs, endLingerSecs, jpMaxChars, jpMaxLines, lastResult1, srcMaxChars, translatedCues]);
 
   const cueScenes = useMemo(() => groupCuesIntoScenes(cues), [cues]);
   const overCpsCount = useMemo(
