@@ -631,33 +631,49 @@ export function TranscribePage() {
         onResumeStage={(stageId, cascade, projState) => {
           if (stageId === "alignment") {
             void (async () => {
-              try {
-                const asr1Path = projState.stages["asr_1"]?.outputPath;
-                const asr2Path = projState.stages["asr_2"]?.outputPath;
-                if (asr1Path) {
+              let loadedText = false;
+              const asr1Path = projState.stages["asr_1"]?.outputPath;
+              const asr2Path = projState.stages["asr_2"]?.outputPath;
+              if (asr1Path) {
+                try {
                   const raw1 = await invoke<string>("read_context_text_file", { path: asr1Path });
                   const parsed1 = JSON.parse(raw1) as { text?: string; language?: string };
                   if (typeof parsed1.text === "string" && parsed1.text.trim()) {
                     setResult1(parsed1.text.trim());
+                    loadedText = true;
                   }
                   if (typeof parsed1.language === "string" && parsed1.language.trim()) {
                     setLanguage(parsed1.language.trim());
                   }
+                } catch (e) {
+                  addLog("error", "文字起こし", `ASR 1 読み込み失敗 (${asr1Path}): ${String(e)}`);
                 }
-                if (asr2Path) {
+              }
+              if (asr2Path) {
+                try {
                   const raw2 = await invoke<string>("read_context_text_file", { path: asr2Path });
                   const parsed2 = JSON.parse(raw2) as { text?: string };
                   if (typeof parsed2.text === "string" && parsed2.text.trim()) {
                     setResult2(parsed2.text.trim());
+                    loadedText = true;
                   }
+                } catch (e) {
+                  addLog("warning", "文字起こし", `ASR 2 読み込み失敗 (${asr2Path}): ${String(e)}`);
                 }
-                addLog("info", "文字起こし", `保存済み ASR 結果を読み込みました (project=${projState.projectId})`);
-                if (cascade) {
-                  setAutoCorrectPending(true);
-                }
-              } catch (e) {
-                addLog("error", "文字起こし", `保存済み ASR 結果の読み込みに失敗: ${String(e)}`);
               }
+              const currentHasText =
+                loadedText ||
+                Boolean(useTranscribeInputStore.getState().lastResult1.trim()) ||
+                Boolean(useTranscribeInputStore.getState().lastResult2.trim());
+              if (!currentHasText) {
+                setError("保存済み ASR 結果が見つからないため、Forced Aligner を開始できませんでした。");
+                return;
+              }
+              setAlignedSegments([]);
+              setTranslatedCues([]);
+              clearAllCorrectionHistory();
+              addLog("info", "文字起こし", `保存済み ASR 結果を読み込みました (project=${projState.projectId}) — Forced Aligner を開始します`);
+              setAutoCorrectPending(true);
               navigate("/editor");
             })();
             return;

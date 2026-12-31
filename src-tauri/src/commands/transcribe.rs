@@ -259,7 +259,7 @@ pub fn export_transcript_bundle(
 }
 
 fn validate_context_text_path(path: &str) -> Result<PathBuf, String> {
-    const ALLOWED_EXTS: &[&str] = &["csv", "tsv", "txt", "md"];
+    const ALLOWED_EXTS: &[&str] = &["csv", "tsv", "txt", "md", "json"];
     const FORBIDDEN_COMPONENTS: &[&str] = &[
         ".ssh",
         ".aws",
@@ -301,18 +301,18 @@ fn validate_context_text_path(path: &str) -> Result<PathBuf, String> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if !ALLOWED_EXTS.contains(&ext.as_str()) {
-        return Err("辞書・背景情報として許可されていない拡張子です（csv/tsv/txt/md のみ）。".to_string());
+        return Err("読み込みが許可されていない拡張子です（csv/tsv/txt/md/json のみ）。".to_string());
     }
     Ok(canonical)
 }
 
 #[tauri::command]
 pub fn read_context_text_file(path: String) -> Result<String, String> {
-    const MAX_BYTES: u64 = 512 * 1024;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
     let canonical = validate_context_text_path(&path)?;
     let meta = std::fs::metadata(&canonical).map_err(|e| format!("ファイル確認失敗: {e}"))?;
     if meta.len() > MAX_BYTES {
-        return Err("ファイルサイズが上限 (512 KB) を超えています。".to_string());
+        return Err("ファイルサイズが上限 (8 MB) を超えています。".to_string());
     }
     std::fs::read_to_string(&canonical).map_err(|e| format!("ファイル読み込み失敗: {e}"))
 }
