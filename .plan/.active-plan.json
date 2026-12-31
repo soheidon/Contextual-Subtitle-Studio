@@ -1,5 +1,5 @@
 {
-  "last_updated_unix": 1798663561,
+  "last_updated_unix": 1798722763,
   "role_assignments": {},
   "surfaces": {
     "codex": {
@@ -10,7 +10,7 @@
       },
       "canonical_repo_root": "\\\\?\\C:\\Users\\Sohei\\dev\\Contextual-Subtitle-Studio",
       "project_id": "proj_7b916b7d32367e18",
-      "registry_synced_unix": 1798663561
+      "registry_synced_unix": 1798722758
     },
     "antigravity": {
       "active_slot_id": "primary",
@@ -20,7 +20,7 @@
       },
       "canonical_repo_root": "\\\\?\\C:\\Users\\Sohei\\dev\\Contextual-Subtitle-Studio",
       "project_id": "proj_7b916b7d32367e18",
-      "registry_synced_unix": 1798663557
+      "registry_synced_unix": 1798722763
     }
   }
 }
