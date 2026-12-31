@@ -269,12 +269,26 @@ export function SubtitleCreatorPage() {
   const handleExport = async (fmt: "srt" | "ass", targetLang: "source" | "jp") => {
     if (cues.length === 0) return;
     if (targetLang === "jp" && translatedCues.length === 0) return;
+    const hasDurationOverflow =
+      durationSecs != null &&
+      durationSecs > 0 &&
+      cues.some((c) => c.endSecs > durationSecs + 2.0);
+    const hasInvalidOrder = cues.some((c, i) => c.endSecs <= c.startSecs || (i > 0 && c.startSecs < cues[i - 1].startSecs));
     const isProvisional =
       alignedSegments.length === 0 ||
+      hasDurationOverflow ||
+      hasInvalidOrder ||
       alignedSegments.some((s) => s.timestampSource === "estimated" || s.timestampSource === "unresolved");
     if (isProvisional) {
+      const reasons: string[] = [];
+      if (alignedSegments.length === 0) reasons.push("実測タイムスタンプ未取得");
+      if (alignedSegments.some((s) => s.timestampSource === "estimated" || s.timestampSource === "unresolved")) {
+        reasons.push("暫定・未解決（estimated / unresolved）時刻を含む");
+      }
+      if (hasDurationOverflow) reasons.push(`動画長（${durationSecs?.toFixed(1)}秒）を超過する字幕あり`);
+      if (hasInvalidOrder) reasons.push("終了<=開始 または順序逆転あり");
       const ok = window.confirm(
-        "実測タイムスタンプ（Forced Aligner）が未取得または暫定時刻を含みます。\n動画と大きくズレる可能性がありますが、参考用の暫定字幕として書き出しますか？",
+        `正式字幕の整合性チェックで問題を検出しました：\n- ${reasons.join("\n- ")}\n\n参考用の暫定字幕として書き出しますか？`,
       );
       if (!ok) {
         setNotice({

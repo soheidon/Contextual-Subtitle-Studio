@@ -664,6 +664,129 @@ mod tests {
         assert_eq!(segs[1].end_ms, 5500);
         assert_eq!(segs[1].speaker_id.as_deref(), Some("speaker_1"));
     }
+
+    #[test]
+    fn test_repetition_hallucination_detector_flags_60_chars() {
+        let halluc = format!("正常开头。{}", "撤".repeat(70));
+        let hit = detect_repetition_hallucination(&halluc, 6, 4);
+        assert!(hit.is_some());
+        assert!(hit.unwrap().contains("char_repeat:撤"));
+        // Normal speech with slight emphasis should NOT trigger.
+        assert!(detect_repetition_hallucination("不要不要，快走！", 6, 4).is_none());
+    }
+
+    #[test]
+    fn test_chunk_isolation_no_drift_after_hallucination_or_length_mismatch() {
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0001".into(),
+                start_secs: 10.0,
+                end_secs: 20.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: format!("{}。后面还有。", "撤".repeat(65)),
+                tokens: vec![
+                    AlignTokenDto { text: "撤".into(), start_ms: 10000, end_ms: 10200 },
+                ],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0002".into(),
+                start_secs: 25.0,
+                end_secs: 30.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "你好。".into(),
+                tokens: vec![
+                    AlignTokenDto { text: "你".into(), start_ms: 25100, end_ms: 25300 },
+                    AlignTokenDto { text: "好".into(), start_ms: 25300, end_ms: 25600 },
+                ],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 450, 24);
+        let last = segs.last().unwrap();
+        assert_eq!(last.text, "你好。");
+        assert_eq!(last.start_ms, 25100);
+        assert_eq!(last.end_ms, 25600);
+        assert_eq!(last.timestamp_source, "forced_alignment");
+        // Verify chunk-0001's exhausted tokens are explicitly unresolved (zero drift to chunk-0002).
+        assert!(segs.iter().any(|s| s.text == "后面还有。" && s.timestamp_source == "unresolved"));
+    }
+
+    #[test]
+    fn test_unresolved_middle_chunk_does_not_affect_next_chunk() {
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0001".into(),
+                start_secs: 0.0,
+                end_secs: 5.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "甲。".into(),
+                tokens: vec![AlignTokenDto { text: "甲".into(), start_ms: 1000, end_ms: 1400 }],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0002".into(),
+                start_secs: 6.0,
+                end_secs: 10.0,
+                status: "unresolved".into(),
+                timestamp_source: "unresolved".into(),
+                text: "乙。".into(),
+                tokens: vec![],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "chunk-0003".into(),
+                start_secs: 12.0,
+                end_secs: 15.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "丙。".into(),
+                tokens: vec![AlignTokenDto { text: "丙".into(), start_ms: 12300, end_ms: 12700 }],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 450, 24);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].start_ms, 1000);
+        assert_eq!(segs[1].timestamp_source, "unresolved");
+        assert_eq!(segs[2].start_ms, 12300);
+        assert_eq!(segs[2].end_ms, 12700);
+        assert_eq!(segs[2].timestamp_source, "forced_alignment");
+    }
+
+    #[test]
+    fn test_token_exhaustion_marks_unresolved_without_1500ms_fallback() {
+        let tokens = vec![AlignTokenDto { text: "你".into(), start_ms: 1000, end_ms: 1200 }];
+        let segs = align_sentences_with_tokens_and_speakers("你。再见。", &tokens, &[]);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].timestamp_source, "forced_alignment");
+        assert_eq!(segs[1].timestamp_source, "unresolved");
+        assert_eq!(segs[1].start_ms, 1200);
+        assert_eq!(segs[1].end_ms, 1200);
+    }
+
+    #[test]
+    fn test_validate_cues_rejects_duration_overflow_and_unresolved() {
+        let cues = vec![
+            AlignedUtterance {
+                id: "seg-000001".into(),
+                start_ms: 1000,
+                end_ms: 2000,
+                speaker_id: None,
+                text: "正常".into(),
+                timestamp_source: "forced_alignment".into(),
+            },
+            AlignedUtterance {
+                id: "seg-000002".into(),
+                start_ms: 2678000,
+                end_ms: 2714630,
+                speaker_id: None,
+                text: "超过视频".into(),
+                timestamp_source: "unresolved".into(),
+            },
+        ];
+        let issues = validate_export_cues(&cues, Some(2677000));
+        assert!(issues.iter().any(|s| s.contains("unresolved")));
+        assert!(issues.iter().any(|s| s.contains("動画長超過")));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -686,9 +809,29 @@ struct AlignTokenDto {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AlignChunkOutputDto {
+    chunk_id: String,
+    #[serde(default)]
+    start_secs: f64,
+    #[serde(default)]
+    end_secs: f64,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    timestamp_source: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    tokens: Vec<AlignTokenDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AlignOutputDto {
     #[serde(default)]
     interpolated_count: usize,
+    #[serde(default)]
+    chunks: Vec<AlignChunkOutputDto>,
     #[serde(default)]
     tokens: Vec<AlignTokenDto>,
 }
@@ -827,6 +970,202 @@ fn dominant_speaker(start_ms: u64, end_ms: u64, activities: &[SpeakerActivity]) 
     best.map(|(_, s)| s.to_string())
 }
 
+pub fn detect_repetition_hallucination(
+    text: &str,
+    min_char_run: usize,
+    min_phrase_repeats: usize,
+) -> Option<String> {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let char_thresh = min_char_run.max(3);
+    let mut run = 1usize;
+    for i in 1..chars.len() {
+        if chars[i] == chars[i - 1] {
+            run += 1;
+            if run >= char_thresh {
+                return Some(format!("char_repeat:{}x{}", chars[i], run));
+            }
+        } else {
+            run = 1;
+        }
+    }
+    let phrase_thresh = min_phrase_repeats.max(3);
+    for n in 2..=4 {
+        if chars.len() < n * phrase_thresh {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + n * phrase_thresh <= chars.len() {
+            let pat = &chars[i..i + n];
+            let mut reps = 1usize;
+            while i + (reps + 1) * n <= chars.len()
+                && &chars[i + reps * n..i + (reps + 1) * n] == pat
+            {
+                reps += 1;
+            }
+            if reps >= phrase_thresh {
+                let s: String = pat.iter().collect();
+                return Some(format!("phrase_repeat:{s}x{reps}"));
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn validate_export_cues(
+    cues: &[AlignedUtterance],
+    media_duration_ms: Option<u64>,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    let mut prev_start = 0u64;
+    for (idx, cue) in cues.iter().enumerate() {
+        let num = idx + 1;
+        if cue.timestamp_source == "unresolved" || cue.timestamp_source == "estimated" {
+            issues.push(format!("#{num}: timestamp_source={}（未確定または暫定時刻）", cue.timestamp_source));
+        }
+        if cue.end_ms <= cue.start_ms {
+            issues.push(format!("#{num}: end_ms({}) <= start_ms({})", cue.end_ms, cue.start_ms));
+        }
+        if idx > 0 && cue.start_ms < prev_start {
+            issues.push(format!("#{num}: 時刻順序逆転 ({} < {})", cue.start_ms, prev_start));
+        }
+        if let Some(dur) = media_duration_ms {
+            if cue.end_ms > dur.saturating_add(2000) {
+                issues.push(format!("#{num}: 動画長超過 (end={}ms > duration={}ms)", cue.end_ms, dur));
+            }
+        }
+        prev_start = cue.start_ms;
+    }
+    issues
+}
+
+fn align_chunks_with_tokens_and_speakers(
+    chunks: &[AlignChunkOutputDto],
+    activities: &[SpeakerActivity],
+    pause_threshold_ms: u64,
+    max_cue_chars: usize,
+) -> Vec<AlignedUtterance> {
+    let mut out: Vec<AlignedUtterance> = Vec::new();
+    let mut seg_num = 1usize;
+
+    for chunk in chunks {
+        let text = chunk.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let chunk_start_ms = (chunk.start_secs.max(0.0) * 1000.0).round() as u64;
+        if chunk.status != "ok" || chunk.tokens.is_empty() {
+            // Isolate unresolved chunk strictly to itself; never affect subsequent chunks.
+            out.push(AlignedUtterance {
+                id: format!("seg-{:06}", seg_num),
+                start_ms: chunk_start_ms,
+                end_ms: chunk_start_ms,
+                speaker_id: dominant_speaker(chunk_start_ms, chunk_start_ms, activities),
+                text: text.to_string(),
+                timestamp_source: "unresolved".to_string(),
+            });
+            seg_num += 1;
+            continue;
+        }
+
+        // Speech-driven splitting inside this chunk only:
+        // 1. speaker change  2. silence gap >= pause_threshold_ms  3. sentence punct  4. max_cue_chars
+        let mut tok_idx = 0usize;
+        let sentences = split_sentences_for_align(text);
+        let mut chunk_utts: Vec<AlignedUtterance> = Vec::new();
+        let mut prev_tok_end: Option<u64> = None;
+        let mut prev_speaker: Option<String> = None;
+
+        for sent in sentences {
+            let char_count = sent.chars().filter(|c| !is_punct_or_space(*c)).count().max(1);
+            let mut matched = 0usize;
+            let mut start_ms: Option<u64> = None;
+            let mut end_ms: Option<u64> = None;
+            let mut first_speaker: Option<String> = None;
+
+            while tok_idx < chunk.tokens.len() && matched < char_count {
+                let tok = &chunk.tokens[tok_idx];
+                let tok_chars = tok.text.chars().filter(|c| !is_punct_or_space(*c)).count().max(1);
+                if start_ms.is_none() {
+                    start_ms = Some(tok.start_ms);
+                    first_speaker = dominant_speaker(tok.start_ms, tok.end_ms, activities);
+                }
+                end_ms = Some(tok.end_ms.max(tok.start_ms));
+                matched += tok_chars;
+                tok_idx += 1;
+            }
+
+            if let (Some(s), Some(e)) = (start_ms, end_ms) {
+                let gap = prev_tok_end.map(|pe| s.saturating_sub(pe)).unwrap_or(0);
+                let speaker_changed = prev_speaker.is_some()
+                    && first_speaker.is_some()
+                    && prev_speaker != first_speaker;
+                // Merge tiny adjacent fragments only if same speaker, short gap, and within max_cue_chars.
+                if let Some(last) = chunk_utts.last_mut() {
+                    let combined_len = last.text.chars().count() + sent.chars().count();
+                    let last_is_sent_end = last
+                        .text
+                        .chars()
+                        .last()
+                        .map(|c| matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';'))
+                        .unwrap_or(false);
+                    if !speaker_changed
+                        && gap < pause_threshold_ms
+                        && !last_is_sent_end
+                        && combined_len <= max_cue_chars
+                    {
+                        last.text.push_str(&sent);
+                        last.end_ms = last.end_ms.max(e);
+                        prev_tok_end = Some(last.end_ms);
+                        continue;
+                    }
+                }
+                let spk = dominant_speaker(s, e, activities).or(first_speaker);
+                prev_tok_end = Some(e);
+                prev_speaker = spk.clone();
+                chunk_utts.push(AlignedUtterance {
+                    id: format!("seg-{:06}", seg_num),
+                    start_ms: s,
+                    end_ms: e.max(s + 1),
+                    speaker_id: spk,
+                    text: sent,
+                    timestamp_source: "forced_alignment".to_string(),
+                });
+                seg_num += 1;
+            } else {
+                // Tokens exhausted inside THIS chunk: mark unresolved, NEVER fabricate +1500ms.
+                chunk_utts.push(AlignedUtterance {
+                    id: format!("seg-{:06}", seg_num),
+                    start_ms: prev_tok_end.unwrap_or(chunk_start_ms),
+                    end_ms: prev_tok_end.unwrap_or(chunk_start_ms),
+                    speaker_id: None,
+                    text: sent,
+                    timestamp_source: "unresolved".to_string(),
+                });
+                seg_num += 1;
+            }
+        }
+
+        // Clamp non-overlapping consecutive utterances within the chunk.
+        for i in 0..chunk_utts.len().saturating_sub(1) {
+            if chunk_utts[i].timestamp_source != "forced_alignment"
+                || chunk_utts[i + 1].timestamp_source != "forced_alignment"
+            {
+                continue;
+            }
+            let next_start = chunk_utts[i + 1].start_ms;
+            if next_start > chunk_utts[i].start_ms + 1 && chunk_utts[i].end_ms > next_start {
+                chunk_utts[i].end_ms = next_start;
+            }
+        }
+        out.extend(chunk_utts);
+    }
+    out
+}
+
 fn align_sentences_with_tokens_and_speakers(
     text: &str,
     tokens: &[AlignTokenDto],
@@ -859,31 +1198,40 @@ fn align_sentences_with_tokens_and_speakers(
                 tok_idx += 1;
             }
 
-            let timestamp_source = if start_ms.is_some() {
-                "forced_alignment"
+            if let (Some(s), Some(e)) = (start_ms, end_ms) {
+                last_end = e;
+                let speaker_id = dominant_speaker(s, e, activities);
+                AlignedUtterance {
+                    id: format!("seg-{:06}", i + 1),
+                    start_ms: s,
+                    end_ms: e.max(s + 1),
+                    speaker_id,
+                    text: sent,
+                    timestamp_source: "forced_alignment".to_string(),
+                }
             } else {
-                "unresolved"
-            }
-            .to_string();
-            let s = start_ms.unwrap_or(last_end);
-            let e = end_ms.unwrap_or(s + 1500).max(s + 200);
-            last_end = e;
-            let speaker_id = dominant_speaker(s, e, activities);
-            AlignedUtterance {
-                id: format!("seg-{:06}", i + 1),
-                start_ms: s,
-                end_ms: e,
-                speaker_id,
-                text: sent,
-                timestamp_source,
+                // Abolished +1500ms synthetic fallback: mark unresolved explicitly.
+                AlignedUtterance {
+                    id: format!("seg-{:06}", i + 1),
+                    start_ms: last_end,
+                    end_ms: last_end,
+                    speaker_id: None,
+                    text: sent,
+                    timestamp_source: "unresolved".to_string(),
+                }
             }
         })
         .collect();
 
     // Prevent non-overlapping consecutive utterances from lingering past the next start.
     for i in 0..utterances.len().saturating_sub(1) {
+        if utterances[i].timestamp_source != "forced_alignment"
+            || utterances[i + 1].timestamp_source != "forced_alignment"
+        {
+            continue;
+        }
         let next_start = utterances[i + 1].start_ms;
-        if next_start > utterances[i].start_ms + 200 && utterances[i].end_ms > next_start {
+        if next_start > utterances[i].start_ms + 1 && utterances[i].end_ms > next_start {
             utterances[i].end_ms = next_start;
         }
     }
@@ -1385,11 +1733,20 @@ pub async fn pipeline_align_and_diarize(
     let parsed: AlignOutputDto =
         serde_json::from_str(&align_raw).map_err(|e| format!("alignment.json 解析失敗: {e}"))?;
 
-    let segments = align_sentences_with_tokens_and_speakers(
-        &trimmed_text,
-        &parsed.tokens,
-        &artifact.speaker_activities,
-    );
+    let segments = if !parsed.chunks.is_empty() {
+        align_chunks_with_tokens_and_speakers(
+            &parsed.chunks,
+            &artifact.speaker_activities,
+            450,
+            24,
+        )
+    } else {
+        align_sentences_with_tokens_and_speakers(
+            &trimmed_text,
+            &parsed.tokens,
+            &artifact.speaker_activities,
+        )
+    };
 
     Ok(AlignedPipelineResult {
         segments,

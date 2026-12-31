@@ -12,7 +12,9 @@ Features:
 - Preserves all characters by interpolating 0ms tokens instead of dropping them.
 """
 import argparse
+import hashlib
 import json
+import re
 import sys
 import tempfile
 import time
@@ -79,6 +81,14 @@ def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]
         tok["timestampSource"] = "estimated"
 
     return out
+
+
+_NORM_RE = re.compile(r"[\s，。！？；：、,.!?;:\"'「」『』（）()—\-…·]+")
+
+
+def text_hash12(text: str) -> str:
+    norm = _NORM_RE.sub("", text or "")
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -163,6 +173,7 @@ def main() -> None:
     print(f"[INFO] Loaded in {load_secs:.2f}s", file=sys.stderr, flush=True)
 
     all_tokens: list[dict[str, Any]] = []
+    chunk_records: list[dict[str, Any]] = []
     total_interpolated = 0
     unresolved_chunks = 0
     resumed_count = 0
@@ -173,6 +184,17 @@ def main() -> None:
             all_tokens, total_interpolated = align_one_segment(
                 aligner, args.input, text, lang_label, 0
             )
+            chunk_records.append({
+                "chunkId": "chunk-0001",
+                "status": "ok" if all_tokens else "unresolved",
+                "timestampSource": "forced_alignment" if all_tokens else "unresolved",
+                "startSecs": 0.0,
+                "endSecs": round(total_dur_secs, 3),
+                "text": text,
+                "textHash": text_hash12(text),
+                "interpolatedCount": total_interpolated,
+                "tokens": all_tokens,
+            })
     else:
         total = len(segments)
         start_wall = time.monotonic()
@@ -183,27 +205,46 @@ def main() -> None:
                 start_sec = max(0.0, float(seg["startSecs"]))
                 end_sec = min(total_dur_secs, float(seg["endSecs"]))
                 text = (seg.get("rawText") or seg.get("text") or "").strip()
+                cur_hash = text_hash12(text)
                 c_path = chunk_dir / f"{cid}.json"
 
                 if args.resume and c_path.exists():
                     try:
                         existing = json.loads(c_path.read_text(encoding="utf-8"))
-                        if existing.get("status") == "ok":
-                            all_tokens.extend(existing.get("tokens") or [])
+                        if existing.get("status") == "ok" and existing.get("textHash", cur_hash) == cur_hash:
+                            existing_toks = existing.get("tokens") or []
+                            all_tokens.extend(existing_toks)
                             total_interpolated += int(existing.get("interpolatedCount", 0))
+                            chunk_records.append({
+                                "chunkId": cid,
+                                "status": "ok",
+                                "timestampSource": existing.get("timestampSource", "forced_alignment"),
+                                "startSecs": round(start_sec, 3),
+                                "endSecs": round(end_sec, 3),
+                                "text": existing.get("text", text),
+                                "textHash": cur_hash,
+                                "interpolatedCount": int(existing.get("interpolatedCount", 0)),
+                                "tokens": existing_toks,
+                            })
                             resumed_count += 1
                             continue
                     except Exception:
                         pass
 
                 if not text or not any(ch.isalnum() for ch in text) or end_sec <= start_sec:
-                    write_json_atomic(c_path, {
+                    rec = {
                         "chunkId": cid,
                         "status": "ok",
                         "timestampSource": "forced_alignment",
+                        "startSecs": round(start_sec, 3),
+                        "endSecs": round(end_sec, 3),
+                        "text": text,
+                        "textHash": cur_hash,
                         "interpolatedCount": 0,
                         "tokens": [],
-                    })
+                    }
+                    write_json_atomic(c_path, rec)
+                    chunk_records.append(rec)
                     continue
 
                 s0 = max(0, int(round(start_sec * sr)))
@@ -223,6 +264,7 @@ def main() -> None:
                             "status": "unresolved",
                             "timestampSource": "unresolved",
                             "text": text,
+                            "textHash": cur_hash,
                             "startSecs": round(start_sec, 3),
                             "endSecs": round(end_sec, 3),
                             "interpolatedCount": 0,
@@ -233,6 +275,8 @@ def main() -> None:
                             "chunkId": cid,
                             "status": "ok",
                             "timestampSource": "forced_alignment",
+                            "text": text,
+                            "textHash": cur_hash,
                             "startSecs": round(start_sec, 3),
                             "endSecs": round(end_sec, 3),
                             "interpolatedCount": interp,
@@ -248,6 +292,7 @@ def main() -> None:
                         "status": "unresolved",
                         "timestampSource": "unresolved",
                         "text": text,
+                        "textHash": cur_hash,
                         "startSecs": round(start_sec, 3),
                         "endSecs": round(end_sec, 3),
                         "error": str(exc),
@@ -255,6 +300,7 @@ def main() -> None:
                         "tokens": [],
                     }
                 write_json_atomic(c_path, rec)
+                chunk_records.append(rec)
                 elapsed = time.monotonic() - start_wall
                 eta = (elapsed / idx) * max(0, total - idx)
                 print(
@@ -272,10 +318,11 @@ def main() -> None:
         "language": args.language,
         "timestampSource": "forced_alignment",
         "loadSecs": round(load_secs, 3),
-        "chunkCount": len(segments),
+        "chunkCount": len(chunk_records),
         "resumedCount": resumed_count,
         "unresolvedChunks": unresolved_chunks,
         "interpolatedCount": total_interpolated,
+        "chunks": chunk_records,
         "tokens": all_tokens,
     }
     write_json_atomic(out_path, payload)

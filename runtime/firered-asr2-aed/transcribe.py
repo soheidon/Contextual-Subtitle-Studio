@@ -137,6 +137,40 @@ def detect_truncation(text: str) -> bool:
     return bool(re.search(r"(.{4,12})\1{4,}", text))
 
 
+def detect_repetition_hallucination(
+    text: str,
+    char_repeat_threshold: int = 6,
+    phrase_repeat_threshold: int = 4,
+) -> tuple[bool, str]:
+    """Detect abnormal character/phrase loops WITHOUT deleting genuine speech."""
+    if not text:
+        return False, ""
+    run = 1
+    prev = ""
+    for ch in text:
+        if ch == prev and not ch.isspace():
+            run += 1
+            if run >= char_repeat_threshold:
+                return True, f"char_repeat:{ch}x{run}"
+        else:
+            prev = ch
+            run = 1
+    for n in (2, 3, 4):
+        i = 0
+        while i + n * phrase_repeat_threshold <= len(text):
+            pat = text[i : i + n]
+            if not pat.strip():
+                i += 1
+                continue
+            reps = 1
+            while text[i + reps * n : i + (reps + 1) * n] == pat:
+                reps += 1
+            if reps >= phrase_repeat_threshold:
+                return True, f"phrase_repeat:{pat}x{reps}"
+            i += 1
+    return False, ""
+
+
 def transcribe_batch(model, utt_ids: list[str], wav_paths: list[str]) -> list[str]:
     try:
         res = model.transcribe(utt_ids, wav_paths)
@@ -279,6 +313,10 @@ def main() -> None:
                     truncated = True
                     needs_review = True
 
+                rep_flag, rep_detail = detect_repetition_hallucination(text)
+                if rep_flag:
+                    needs_review = True
+
                 rec = {
                     "chunkId": cid,
                     "index": idx,
@@ -289,6 +327,8 @@ def main() -> None:
                     "needsReview": needs_review,
                     "retried": retried,
                     "truncated": truncated,
+                    "repetitionHallucination": rep_flag,
+                    "repetitionDetail": rep_detail,
                     "rms": round(energy, 5),
                 }
                 write_json_atomic(c_path, rec)
@@ -332,6 +372,8 @@ def main() -> None:
             "status": rec.get("status", "ok"),
             "needsReview": bool(rec.get("needsReview", False)),
             "truncated": bool(rec.get("truncated", False)),
+            "repetitionHallucination": bool(rec.get("repetitionHallucination", False)),
+            "repetitionDetail": rec.get("repetitionDetail", ""),
         })
         if raw_text:
             prev_raw = raw_text
