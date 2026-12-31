@@ -9,10 +9,12 @@ use contextual_subtitle_studio_lib::commands::pipeline::{
 use contextual_subtitle_studio_lib::commands::transcribe::get_audio_duration_secs;
 use contextual_subtitle_studio_lib::pipeline::job::compute_job_id;
 use contextual_subtitle_studio_lib::pipeline::scene_pipeline::{
-    apply_outputs_non_mutating, detect_changed_chunks_for_realign, detect_screen_line_overflows,
-    map_asr2_to_utterances, render_ass_unified, render_srt_unified, run_scene_compaction_pipeline,
-    run_scene_llm_pipeline, validate_render_utterances, Asr2SegmentRef, CleanupPolicy,
-    SceneItemOutput, SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS,
+    apply_outputs_non_mutating, detect_screen_line_overflows,
+    filter_valid_utterances_for_provisional, map_asr2_to_utterances,
+    recover_unresolved_with_audio_evidence, render_ass_unified, render_srt_unified,
+    run_scene_compaction_pipeline, run_scene_llm_pipeline, select_realign_target_ids,
+    validate_render_utterances, write_unresolved_report, Asr2SegmentRef, AudioChunkWindow,
+    CleanupPolicy, SceneItemOutput, SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS,
     DEFAULT_SCENE_MAX_ITEMS,
 };
 use serde::{Deserialize, Serialize};
@@ -1025,10 +1027,12 @@ async fn execute_run(args: RunArgs) -> ExitCode {
         }
     }
 
+    let mut prior_valid_utts: Vec<SceneUtterance> = Vec::new();
     if plan.stages.contains(&PipelineStageArg::Correction) && !aligned_utterances.is_empty() {
         if let Some(model) = args.correction_model.as_deref() {
             log_event(args.log_format, args.quiet, "info", "correction", &format!("場面単位 JSON 補正開始: {model}"));
             let mut scene_utts = build_scene_utterances(&aligned_utterances);
+            prior_valid_utts = scene_utts.clone();
             let a2_refs: Vec<Asr2SegmentRef> = asr2_segments
                 .iter()
                 .map(|s| Asr2SegmentRef {
@@ -1271,7 +1275,9 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                             end_ms: u.end_ms,
                             speaker_id: u.speaker_id,
                             text: u.text,
-                            timestamp_source: "forced_alignment".to_string(),
+                            timestamp_source: u
+                                .timestamp_source
+                                .unwrap_or_else(|| "unresolved".to_string()),
                         })
                         .collect();
                 }
@@ -1284,7 +1290,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
     }
 
     if plan.stages.contains(&PipelineStageArg::Export) && !aligned_utterances.is_empty() {
-        let check_utts: Vec<SceneUtterance> = aligned_utterances
+        let mut check_utts: Vec<SceneUtterance> = aligned_utterances
             .iter()
             .map(|u| SceneUtterance {
                 id: u.id.clone(),
@@ -1297,17 +1303,77 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 timestamp_source: Some(u.timestamp_source.clone()),
             })
             .collect();
-        let has_provisional = check_utts.iter().any(|u| {
-            matches!(
-                u.timestamp_source.as_deref(),
-                Some("estimated") | Some("unresolved")
-            )
-        });
+        // Stage 2: Audio-grounded recovery & persistent unresolved_report.json
+        let orig_chunks: Vec<AudioChunkWindow> = std::fs::read_to_string(plan.job_dir.join("chunks.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let rec = recover_unresolved_with_audio_evidence(&check_utts, &prior_valid_utts, &[], &[], &orig_chunks);
+        if !rec.unresolved.is_empty() {
+            let _ = write_unresolved_report(&plan.job_dir, &rec.unresolved, &rec.stats);
+            log_event(
+                args.log_format,
+                false,
+                "warning",
+                "recovery",
+                &format!(
+                    "未解決発話 {} 件を alignment/unresolved_report.json に保存しました（削除なし）",
+                    rec.unresolved.len()
+                ),
+            );
+        }
+        check_utts = rec.utterances;
+        // Propagate recovered timestamps & provenance back into both export bundles!
+        let rec_map: std::collections::HashMap<String, &SceneUtterance> = check_utts
+            .iter()
+            .map(|u| (u.id.clone(), u))
+            .collect();
+        for u in aligned_utterances.iter_mut() {
+            if let Some(r) = rec_map.get(&u.id) {
+                u.start_ms = r.start_ms;
+                u.end_ms = r.end_ms;
+                if let Some(ref ts) = r.timestamp_source {
+                    u.timestamp_source = ts.clone();
+                }
+            }
+        }
+        for u in translated_utterances.iter_mut() {
+            if let Some(r) = rec_map.get(&u.id) {
+                u.start_ms = r.start_ms;
+                u.end_ms = r.end_ms;
+                if let Some(ref ts) = r.timestamp_source {
+                    u.timestamp_source = ts.clone();
+                }
+            }
+        }
+        let has_provisional = !rec.unresolved.is_empty()
+            || check_utts.iter().any(|u| {
+                u.end_ms <= u.start_ms
+                    || matches!(
+                        u.timestamp_source.as_deref(),
+                        Some("estimated") | Some("unresolved")
+                    )
+            });
         let probed_duration = match args.duration_secs {
             Some(d) => Some(d),
             None => get_audio_duration_secs(plan.input.to_string_lossy().to_string()).await.ok(),
         };
-        if let Err(err) = validate_render_utterances(&check_utts, probed_duration, shared_cfg.allow_provisional) {
+        if has_provisional && !shared_cfg.allow_provisional {
+            log_event(
+                args.log_format,
+                false,
+                "error",
+                "export",
+                "未解決・暫定時刻が残っているため正式字幕の出力を拒否しました（--allow-provisional で参考出力可）",
+            );
+            return ExitCode::from(5);
+        }
+        let valid_only_for_prov = if has_provisional && shared_cfg.allow_provisional {
+            filter_valid_utterances_for_provisional(&check_utts)
+        } else {
+            check_utts.clone()
+        };
+        if let Err(err) = validate_render_utterances(&valid_only_for_prov, probed_duration, false) {
             log_event(args.log_format, false, "error", "export", &err);
             return ExitCode::from(5);
         }
@@ -1318,7 +1384,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 false,
                 "warning",
                 "export",
-                "provisional=true: 暫定時刻を含む参考用字幕として _provisional サフィックス付きで出力します（正式成功ではありません）",
+                "provisional=true: 有効確定キューのみ参考用字幕として _provisional サフィックス付きで出力します（正式成功ではありません）",
             );
         }
         let target_dirs = resolve_export_dirs(
@@ -1343,7 +1409,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 vec![(local_lang.as_str(), aligned_utterances.as_slice(), shared_cfg.src_max_chars, shared_cfg.src_max_lines)]
             };
             for (suffix, cues, max_chars, max_lines) in bundles {
-                let scene_export_utts: Vec<SceneUtterance> = cues
+                let raw_export_utts: Vec<SceneUtterance> = cues
                     .iter()
                     .map(|u| SceneUtterance {
                         id: u.id.clone(),
@@ -1356,6 +1422,11 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                         timestamp_source: Some(u.timestamp_source.clone()),
                     })
                     .collect();
+                let scene_export_utts = if is_provisional_export {
+                    filter_valid_utterances_for_provisional(&raw_export_utts)
+                } else {
+                    raw_export_utts
+                };
                 let overflows = detect_screen_line_overflows(
                     &scene_export_utts,
                     max_chars,
@@ -1570,29 +1641,71 @@ where
     F: FnOnce(String, Vec<AlignInputSegment>) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<AlignedUtterance>, String>>,
 {
-    let changed_chunks = detect_changed_chunks_for_realign(scene_utts, outputs);
+    let after_utts: Vec<SceneUtterance> = scene_utts
+        .iter()
+        .map(|u| match outputs.get(&u.id) {
+            Some(out) => {
+                let mut c = u.clone();
+                c.text = out.text.clone();
+                c
+            }
+            None => u.clone(),
+        })
+        .collect();
+    let target_ids = select_realign_target_ids(scene_utts, &after_utts);
     for u in aligned_utterances.iter_mut() {
         if let Some(out) = outputs.get(&u.id) {
             u.text = out.text.clone();
         }
     }
-    if changed_chunks.is_empty() {
+    if target_ids.is_empty() {
         return Ok(0);
     }
+    let target_set: std::collections::HashSet<&str> =
+        target_ids.iter().map(|s| s.as_str()).collect();
     let corrected_full: String = aligned_utterances.iter().map(|u| u.text.as_str()).collect();
     let realign_segs: Vec<AlignInputSegment> = aligned_utterances
         .iter()
         .enumerate()
-        .map(|(idx, u)| AlignInputSegment {
-            start_secs: u.start_ms as f64 / 1000.0,
-            end_secs: u.end_ms as f64 / 1000.0,
-            text: u.text.clone(),
-            chunk_id: Some(format!("seg-{:04}", idx + 1)),
+        .map(|(idx, u)| {
+            let is_dummy = u.timestamp_source == "unresolved"
+                || u.timestamp_source == "estimated"
+                || u.end_ms.saturating_sub(u.start_ms) < 200;
+            let prev_end = if idx > 0 && aligned_utterances[idx - 1].end_ms > aligned_utterances[idx - 1].start_ms {
+                aligned_utterances[idx - 1].end_ms
+            } else {
+                0
+            };
+            let next_start = if idx + 1 < aligned_utterances.len() && aligned_utterances[idx + 1].start_ms > u.start_ms {
+                aligned_utterances[idx + 1].start_ms
+            } else {
+                u.end_ms.saturating_add(2000)
+            };
+            let (s_ms, e_ms) = if is_dummy && target_set.contains(u.id.as_str()) {
+                let s = u.start_ms.min(prev_end);
+                (s, next_start.max(s.saturating_add(500)))
+            } else {
+                (u.start_ms, u.end_ms)
+            };
+            AlignInputSegment {
+                start_secs: s_ms as f64 / 1000.0,
+                end_secs: e_ms as f64 / 1000.0,
+                text: u.text.clone(),
+                chunk_id: Some(format!("seg-{:04}", idx + 1)),
+            }
         })
         .collect();
     let realigned = realign_fn(corrected_full, realign_segs).await?;
-    *aligned_utterances = realigned;
-    Ok(changed_chunks.len())
+    if realigned.len() == aligned_utterances.len() {
+        for (idx, r) in realigned.into_iter().enumerate() {
+            if target_set.contains(aligned_utterances[idx].id.as_str()) {
+                aligned_utterances[idx] = r;
+            }
+        }
+    } else {
+        *aligned_utterances = realigned;
+    }
+    Ok(target_ids.len())
 }
 
 #[tokio::main]

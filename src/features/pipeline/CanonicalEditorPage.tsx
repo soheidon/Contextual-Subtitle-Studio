@@ -16,7 +16,11 @@ import {
   loadEngineSelection,
   saveEngineSelection,
 } from "./engineSelectionStore";
-import { detectChangedChunksForRealign, runSharedSceneCorrection } from "./sharedScenePipeline";
+import {
+  recoverSharedUnresolvedAlignments,
+  runSharedSceneCorrection,
+  selectSharedRealignTargets,
+} from "./sharedScenePipeline";
 import { CanonicalEditorView, type CompareSegmentRow } from "./CanonicalEditorView";
 import type { TranscriptDocument as CanonicalTranscriptDocument, TranscriptSegment } from "./transcript";
 
@@ -552,19 +556,39 @@ export function CanonicalEditorPage() {
           sourceAudioPath: audioPath,
         });
       }
-      // Phase B: Differential re-alignment for modified chunks only (when audioPath is available).
-      const changedChunks = await detectChangedChunksForRealign({
-        before: beforeUtts,
-        outputs: summary.outputs,
+      // Section 24: True differential re-alignment (changed ∪ unresolved, deduplicated).
+      const afterUtts = beforeUtts.map((u) => {
+        const res = summary.outputs[u.id];
+        return res ? { ...u, text: res.text } : u;
       });
-      if (changedChunks.length > 0 && audioPath && alignedSegments.length > 0) {
-        addLog("info", "時刻合わせ", `補正変更 ${changedChunks.length} チャンクの差分再アラインメントを実行中...`);
+      const targetIds = await selectSharedRealignTargets({
+        before: beforeUtts,
+        after: afterUtts,
+      });
+      let updatedAligned = alignedSegments;
+      if (targetIds.length > 0 && audioPath && alignedSegments.length > 0) {
+        const targetSet = new Set(targetIds);
+        addLog("info", "時刻合わせ", `差分再アラインメント対象 ${targetIds.length} 件（変更 ∪ 未解決・重複排除）を実行中...`);
         const realignInput = canonicalDoc.segments.map((seg, idx) => {
           const corr = summary.outputs[seg.id];
+          const aligned = alignedSegments[idx];
+          const durSecs = aligned ? (aligned.endMs - aligned.startMs) / 1000 : seg.end - seg.start;
+          const isDummy =
+            aligned?.timestampSource === "unresolved" ||
+            aligned?.timestampSource === "estimated" ||
+            durSecs < 0.2;
+          const prevValid = idx > 0 && alignedSegments[idx - 1].endMs > alignedSegments[idx - 1].startMs
+            ? alignedSegments[idx - 1].endMs / 1000
+            : 0;
+          const nextValid = idx + 1 < alignedSegments.length && alignedSegments[idx + 1].startMs > (aligned?.startMs ?? 0)
+            ? alignedSegments[idx + 1].startMs / 1000
+            : seg.end + 2;
+          const startSecs = isDummy && targetSet.has(seg.id) ? Math.max(0, Math.min(seg.start, prevValid)) : seg.start;
+          const endSecs = isDummy && targetSet.has(seg.id) ? Math.max(startSecs + 0.5, nextValid) : seg.end;
           return {
             chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
-            startSecs: seg.start,
-            endSecs: seg.end,
+            startSecs,
+            endSecs,
             text: corr ? corr.text : seg.text,
           };
         });
@@ -576,12 +600,55 @@ export function CanonicalEditorPage() {
           segments: realignInput,
           resume: true,
         });
-        setAlignedSegments(realigned.segments);
+        if (realigned.segments && realigned.segments.length === alignedSegments.length) {
+          updatedAligned = alignedSegments.map((orig, idx) => {
+            const segId = canonicalDoc.segments[idx]?.id;
+            if (segId && !targetSet.has(segId)) return orig;
+            return realigned.segments[idx] ?? orig;
+          });
+        }
       }
-      const doneMsg = `${label} が完了しました（${summary.completedScenes}/${summary.totalScenes} 場面完了 / 再開 ${summary.resumedScenes} / fallback ${summary.fallbackIds.length} 件 / 未知ID無視 ${summary.ignoredUnknownIds.length} 件 / 差分再アライン ${changedChunks.length} 件）。`;
-      setNotice({ type: "ok", text: doneMsg });
+      // Section 24 Stage 2–3: Audio-grounded recovery & persistent unresolved_report.json
+      let unresolvedCount = 0;
+      if (updatedAligned.length > 0 && audioPath) {
+        const currentUtts = updatedAligned.map((a, idx) => ({
+          id: canonicalDoc.segments[idx]?.id ?? a.id,
+          startMs: a.startMs,
+          endMs: a.endMs,
+          speakerId: a.speakerId ?? null,
+          text: summary.outputs[canonicalDoc.segments[idx]?.id ?? ""]?.text ?? a.text,
+          timestampSource: a.timestampSource,
+        }));
+        const rec = await recoverSharedUnresolvedAlignments({
+          current: currentUtts,
+          priorValid: beforeUtts,
+          workDir: workDir || undefined,
+          audioPath,
+        });
+        unresolvedCount = rec.unresolved.length;
+        updatedAligned = updatedAligned.map((orig, idx) => {
+          const r = rec.utterances[idx];
+          if (!r) return orig;
+          return {
+            ...orig,
+            startMs: r.startMs,
+            endMs: r.endMs,
+            timestampSource: (r.timestampSource as typeof orig.timestampSource) ?? orig.timestampSource,
+          };
+        });
+        if (rec.stats.totalUnresolvedBefore > 0) {
+          addLog(
+            unresolvedCount > 0 ? "warning" : "info",
+            "時刻合わせ",
+            `自動復旧結果: 未解決=${rec.stats.totalUnresolvedBefore} → 補正前=${rec.stats.recoveredPriorValidAlignment} / ASR=${rec.stats.recoveredAsrNative} / VAD=${rec.stats.recoveredVadDiarization} / 残存=${unresolvedCount}`,
+          );
+        }
+        setAlignedSegments(updatedAligned);
+      }
+      const doneMsg = `${label} が完了しました（${summary.completedScenes}/${summary.totalScenes} 場面完了 / 再開 ${summary.resumedScenes} / fallback ${summary.fallbackIds.length} 件 / 未知ID無視 ${summary.ignoredUnknownIds.length} 件 / 差分再アライン ${targetIds.length} 件${unresolvedCount > 0 ? ` / 要確認未解決 ${unresolvedCount} 件` : ""}）。`;
+      setNotice({ type: unresolvedCount > 0 ? "err" : "ok", text: doneMsg });
       setPipelineStatus(doneMsg);
-      addLog("success", "LLM補正", doneMsg);
+      addLog(unresolvedCount > 0 ? "warning" : "success", "LLM補正", doneMsg);
       if (autoNavigateOnComplete && getPipelineAutoSettings().autoTranslateAfterCorrect) {
         setAutoTranslatePending(true);
         navigate("/subtitles");

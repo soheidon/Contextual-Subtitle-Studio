@@ -49,6 +49,7 @@ const STATUS_META: Record<VideoFileEntry["status"], { label: string; color: stri
   running: { label: "処理中", color: "var(--primary)", bg: "var(--accent-soft)" },
   resumable: { label: "中断・再開可", color: "#b45309", bg: "#fef3c7" },
   completed: { label: "完了", color: "#15803d", bg: "#dcfce7" },
+  needs_review: { label: "要確認", color: "#b45309", bg: "#fef3c7" },
   error: { label: "エラー", color: "#ba1a1a", bg: "#fee2e2" },
 };
 

@@ -2761,6 +2761,97 @@ pub fn pipeline_detect_screen_line_overflows(
 }
 
 #[tauri::command]
+pub fn pipeline_select_realign_targets(
+    before: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    after: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+) -> Vec<String> {
+    crate::pipeline::scene_pipeline::select_realign_target_ids(&before, &after)
+}
+
+#[tauri::command]
+pub fn pipeline_recover_unresolved_alignments(
+    current: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    prior_valid: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+    asr_native: Option<Vec<crate::pipeline::scene_pipeline::SceneUtterance>>,
+    vad_intervals: Option<Vec<crate::pipeline::scene_pipeline::VadSpeechInterval>>,
+    orig_chunks: Option<Vec<crate::pipeline::scene_pipeline::AudioChunkWindow>>,
+    work_dir: Option<String>,
+    audio_path: Option<String>,
+) -> Result<crate::pipeline::scene_pipeline::RecoveryOutcome, String> {
+    // Load orig chunks from `<work_dir>/_work/<job_id>/chunks.json` if not passed explicitly.
+    let loaded_chunks = if let Some(c) = orig_chunks {
+        c
+    } else if let (Some(wd), Some(ap)) = (work_dir.as_deref(), audio_path.as_deref()) {
+        let wd_t = wd.trim();
+        let ap_t = ap.trim();
+        if !wd_t.is_empty() && !ap_t.is_empty() && !is_unc_windows_path(wd_t) {
+            let job_id = crate::pipeline::job::compute_job_id(std::path::Path::new(ap_t));
+            let cpath = std::path::PathBuf::from(wd_t).join("_work").join(job_id).join("chunks.json");
+            std::fs::read_to_string(&cpath)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<crate::pipeline::scene_pipeline::AudioChunkWindow>>(&s).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let outcome = crate::pipeline::scene_pipeline::recover_unresolved_with_audio_evidence(
+        &current,
+        &prior_valid,
+        asr_native.as_deref().unwrap_or(&[]),
+        vad_intervals.as_deref().unwrap_or(&[]),
+        &loaded_chunks,
+    );
+
+    if let (Some(wd), Some(ap)) = (work_dir.as_deref(), audio_path.as_deref()) {
+        let wd_t = wd.trim();
+        let ap_t = ap.trim();
+        if !wd_t.is_empty() && !ap_t.is_empty() && !is_unc_windows_path(wd_t) {
+            let job_id = crate::pipeline::job::compute_job_id(std::path::Path::new(ap_t));
+            let job_dir = std::path::PathBuf::from(wd_t).join("_work").join(job_id);
+            let _ = crate::pipeline::scene_pipeline::write_unresolved_report(
+                &job_dir,
+                &outcome.unresolved,
+                &outcome.stats,
+            );
+        }
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub fn pipeline_filter_valid_provisional(
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+) -> Vec<crate::pipeline::scene_pipeline::SceneUtterance> {
+    crate::pipeline::scene_pipeline::filter_valid_utterances_for_provisional(&utterances)
+}
+
+#[tauri::command]
+pub fn pipeline_build_preview_cues(
+    inputs: Vec<crate::pipeline::scene_pipeline::PreviewCueInput>,
+    jp_max_chars: Option<usize>,
+    jp_max_lines: Option<usize>,
+    src_max_chars: Option<usize>,
+    src_max_lines: Option<usize>,
+    end_linger_secs: Option<f64>,
+    screen_max_lines: Option<usize>,
+) -> crate::pipeline::scene_pipeline::PreviewBatchResult {
+    let linger_ms = (end_linger_secs.unwrap_or(0.7).clamp(0.0, 2.0) * 1000.0).round() as u64;
+    crate::pipeline::scene_pipeline::build_preview_cues_unified(
+        &inputs,
+        jp_max_chars.unwrap_or(24),
+        jp_max_lines.unwrap_or(3),
+        src_max_chars.unwrap_or(24),
+        src_max_lines.unwrap_or(3),
+        linger_ms,
+        screen_max_lines.unwrap_or(3),
+    )
+}
+
+#[tauri::command]
 pub fn pipeline_render_subtitles(
     utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
     format: String,

@@ -2,11 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AlignedUtterance } from "../pipeline/types";
 import {
-  detectChangedChunksForRealign,
+  detectSharedScreenLineOverflows,
+  filterSharedValidProvisional,
+  recoverSharedUnresolvedAlignments,
   renderSharedSubtitles,
   runSharedSceneCompaction,
   runSharedSceneCorrection,
   runSharedSceneTranslation,
+  selectSharedRealignTargets,
   type Asr2SegmentRefDto,
   type SceneUtteranceDto,
 } from "../pipeline/sharedScenePipeline";
@@ -500,19 +503,33 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             `${activeFileLabel} 原語 LLM 補正完了 (${formatMmSs((Date.now() - corrStart) / 1000)}, 完了=${corrSummary.completedScenes}/${corrSummary.totalScenes}場面, 再開=${corrSummary.resumedScenes}, fallback=${corrSummary.fallbackIds.length}件, 未知ID無視=${corrSummary.ignoredUnknownIds.length}件)`,
           );
 
-          // Phase B: Differential re-alignment for modified chunks only
-          const changedChunks = await detectChangedChunksForRealign({
+          // Phase B / Section 24: True differential re-alignment (changed ∪ unresolved, deduplicated).
+          // Valid unchanged cues are preserved with 0ms change.
+          const afterCorrUtts = toSceneUtterances(cues);
+          const targetIds = await selectSharedRealignTargets({
             before: beforeCorrUtts,
-            outputs: corrSummary.outputs,
+            after: afterCorrUtts,
           });
-          if (changedChunks.length > 0) {
-            addLog("info", LOG_TAG, `${activeFileLabel} 変更チャンク ${changedChunks.length} 件の差分再アラインメントを実行中...`);
-            const realignSegs = cues.map((c, idx) => ({
-              chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
-              startSecs: c.startMs / 1000,
-              endSecs: c.endMs / 1000,
-              text: c.text,
-            }));
+          if (targetIds.length > 0) {
+            const targetSet = new Set(targetIds);
+            addLog("info", LOG_TAG, `${activeFileLabel} 差分再アラインメント対象 ${targetIds.length} 件（変更 ∪ 未解決・重複排除）を実行中...`);
+            // Skip re-sending `< 0.2s` / 1ms dummy intervals verbatim; preserve unchanged valid cues.
+            const realignSegs = cues.map((c, idx) => {
+              const durSecs = (c.endMs - c.startMs) / 1000;
+              const isDummy = c.timestampSource === "unresolved" || c.timestampSource === "estimated" || durSecs < 0.2;
+              const prevValid = idx > 0 && cues[idx - 1].endMs > cues[idx - 1].startMs ? cues[idx - 1].endMs / 1000 : 0;
+              const nextValid = idx + 1 < cues.length && cues[idx + 1].startMs > cues[idx].startMs
+                ? cues[idx + 1].startMs / 1000
+                : (mediaDurationSecs ?? c.endMs / 1000 + 2);
+              const startSecs = isDummy && targetSet.has(c.id) ? Math.max(0, Math.min(c.startMs / 1000, prevValid)) : c.startMs / 1000;
+              const endSecs = isDummy && targetSet.has(c.id) ? Math.max(startSecs + 0.5, nextValid) : c.endMs / 1000;
+              return {
+                chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+                startSecs,
+                endSecs,
+                text: c.text,
+              };
+            });
             const realigned = await invoke<{ segments: AlignedUtterance[] }>("pipeline_align_and_diarize", {
               audioPath: video.path,
               text: cues.map((c) => c.text).join(""),
@@ -521,7 +538,13 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               segments: realignSegs,
               resume: true,
             });
-            cues = realigned.segments ?? cues;
+            if (realigned.segments && realigned.segments.length === cues.length) {
+              cues = cues.map((c, idx) => {
+                // Keep valid unchanged cues untouched (0ms change).
+                if (!targetSet.has(c.id)) return c;
+                return realigned.segments[idx] ?? c;
+              });
+            }
           }
         } else if (settings.enableLlmCorrection && cues.length === 0) {
           currentSteps = markStep(currentSteps, "correction", "skipped");
@@ -529,19 +552,59 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
         }
         if (signal.aborted) break;
 
+        // Section 24 Stage 2–3: Fully automated audio-grounded recovery (no dialogs, no blocking).
+        let exportUtts = toSceneUtterances(cues);
+        let unresolvedCount = 0;
+        let provSuffix = "";
+        if (cues.length > 0) {
+          const rec = await recoverSharedUnresolvedAlignments({
+            current: exportUtts,
+            priorValid: beforeCorrUtts,
+            workDir,
+            audioPath: video.path,
+          });
+          if (rec.stats.totalUnresolvedBefore > 0) {
+            addLog(
+              rec.stats.remainingUnresolved > 0 ? "warning" : "info",
+              LOG_TAG,
+              `${activeFileLabel} 自動復旧結果: 未解決=${rec.stats.totalUnresolvedBefore} → 補正前時刻復旧=${rec.stats.recoveredPriorValidAlignment} / ASRネイティブ=${rec.stats.recoveredAsrNative} / VAD話者=${rec.stats.recoveredVadDiarization} / 残存=${rec.stats.remainingUnresolved}`,
+            );
+          }
+          if (rec.unresolved.length > 0) {
+            unresolvedCount = rec.unresolved.length;
+            provSuffix = "_provisional";
+            exportUtts = await filterSharedValidProvisional(rec.utterances);
+            addLog(
+              "warning",
+              LOG_TAG,
+              `${activeFileLabel} 復旧不能発話 ${unresolvedCount} 件を alignment/unresolved_report.json に保持し、有効確定キュー ${exportUtts.length} 件で参考用字幕 (_provisional) の原語・日本語生成を継続します（ダイアログ停止なし）`,
+            );
+          } else {
+            exportUtts = rec.utterances;
+          }
+        }
+
         const outDirs = resolveFinalOutputDirs(outputDest, video.path, workDir);
         const stem = baseFileNameWithoutExt(video.path);
         const endLingerSecs = Math.max(0, Math.min(2, settings.endLingerSecs));
         let savedSrc = video.hasSourceSubtitle;
         let savedJp = video.hasJapaneseSubtitle;
 
-        if (settings.saveSourceSubtitle && cues.length > 0 && outDirs.length > 0) {
+        if (settings.saveSourceSubtitle && exportUtts.length > 0 && outDirs.length > 0) {
           setStage("save_source", "原語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
-          addLog("info", LOG_TAG, `${activeFileLabel} 原語字幕を保存中 (${outDirs.length} 箇所)`);
-          const srcUtts = toSceneUtterances(cues);
+          addLog("info", LOG_TAG, `${activeFileLabel} 原語字幕を保存中 (${outDirs.length} 箇所${provSuffix ? "・参考用 _provisional" : ""})`);
+          const srcOverflows = await detectSharedScreenLineOverflows({
+            utterances: exportUtts,
+            maxChars: settings.srcMaxChars,
+            maxLines: settings.srcMaxLines,
+            screenMaxLines: 3,
+          });
+          if (srcOverflows.length > 0) {
+            addLog("warning", LOG_TAG, `${activeFileLabel} 原語字幕で同時発話の画面全体行数上限 (3 行) 超過区間が ${srcOverflows.length} 件あります（発話削除・時刻変更なし）`);
+          }
           if (settings.formatSrt) {
             const srt = await renderSharedSubtitles({
-              utterances: srcUtts,
+              utterances: exportUtts,
               format: "srt",
               maxChars: settings.srcMaxChars,
               maxLines: settings.srcMaxLines,
@@ -549,12 +612,12 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}.srt`, srt);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${provSuffix}.srt`, srt);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           if (settings.formatAss) {
             const ass = await renderSharedSubtitles({
-              utterances: srcUtts,
+              utterances: exportUtts,
               format: "ass",
               maxChars: settings.srcMaxChars,
               maxLines: settings.srcMaxLines,
@@ -562,24 +625,24 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}.ass`, ass);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${provSuffix}.ass`, ass);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           savedSrc = true;
           finishStage("save_source");
-        } else if (settings.saveSourceSubtitle && (cues.length === 0 || outDirs.length === 0)) {
+        } else if (settings.saveSourceSubtitle && (exportUtts.length === 0 || outDirs.length === 0)) {
           currentSteps = markStep(currentSteps, "save_source", "skipped");
-          addLog("warning", LOG_TAG, `${activeFileLabel} 原語字幕の保存をスキップしました (cues=${cues.length}, dirs=${outDirs.length})`);
+          addLog("warning", LOG_TAG, `${activeFileLabel} 原語字幕の保存をスキップしました (cues=${exportUtts.length}, dirs=${outDirs.length})`);
         }
 
         if (settings.saveJapaneseSubtitle && !settings.enableTranslation) {
           addLog("warning", LOG_TAG, `${activeFileLabel} 日本語翻訳がOFFのため日本語字幕の保存をスキップしました: ${video.fileName}`);
-        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && cues.length > 0 && outDirs.length > 0) {
+        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && exportUtts.length > 0 && outDirs.length > 0) {
           const transStart = Date.now();
           const transLabel = formatEngineLabel(settings.translationEngine);
-          setStage("translation", "日本語翻訳", `${cues.length} 件を場面単位 ID付き JSON で翻訳中...`, null);
-          addLog("info", LOG_TAG, `${activeFileLabel} 日本語翻訳開始（共通 Rust 場面パイプライン）: ${transLabel} (${cues.length} 件)`);
-          const srcUtts = toSceneUtterances(cues);
+          setStage("translation", "日本語翻訳", `${exportUtts.length} 件を場面単位 ID付き JSON で翻訳中...`, null);
+          addLog("info", LOG_TAG, `${activeFileLabel} 日本語翻訳開始（共通 Rust 場面パイプライン）: ${transLabel} (${exportUtts.length} 件${provSuffix ? "・参考用 _provisional" : ""})`);
+          const srcUtts = exportUtts;
           const transSummary = await runSharedSceneTranslation({
             utterances: srcUtts,
             llm: settings.translationEngine,
@@ -632,6 +695,15 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
 
           setStage("save_jp", "日本語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
           addLog("info", LOG_TAG, `${activeFileLabel} 日本語字幕を保存中 (${outDirs.length} 箇所)`);
+          const jpOverflows = await detectSharedScreenLineOverflows({
+            utterances: jpUtts,
+            maxChars: settings.jpMaxChars,
+            maxLines: settings.jpMaxLines,
+            screenMaxLines: 3,
+          });
+          if (jpOverflows.length > 0) {
+            addLog("warning", LOG_TAG, `${activeFileLabel} 日本語字幕で同時発話の画面全体行数上限 (3 行) 超過区間が ${jpOverflows.length} 件あります（発話削除・時刻変更なし）`);
+          }
           if (settings.formatSrt) {
             const srt = await renderSharedSubtitles({
               utterances: jpUtts,
@@ -642,7 +714,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_jp.srt`, srt);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${provSuffix}.srt`, srt);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           if (settings.formatAss) {
@@ -655,7 +727,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_jp.ass`, ass);
+            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${provSuffix}.ass`, ass);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           savedJp = true;
@@ -682,22 +754,39 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
           }
         }
 
-        completed += 1;
         const fileDur = (Date.now() - currentFileStartedAt) / 1000;
-        completedDurationSum += fileDur;
-        const avgPerFile = completedDurationSum / completed;
-        const remaining = Math.max(0, targets.length - (i + 1));
-        store.updateVideoStatus(video.path, "completed", {
-          hasSourceSubtitle: savedSrc,
-          hasJapaneseSubtitle: savedJp,
-        });
-        store.setRunProgress({
-          completedCount: completed,
-          currentFilePct: 100,
-          stageSteps: currentSteps,
-          etaTotalSecs: remaining > 0 ? Math.round(avgPerFile * remaining) : 0,
-        });
-        addLog("info", LOG_TAG, `${activeFileLabel} 完了: ${video.fileName} (${formatMmSs(fileDur)})`);
+        if (unresolvedCount > 0) {
+          store.updateVideoStatus(video.path, "needs_review", {
+            hasSourceSubtitle: savedSrc,
+            hasJapaneseSubtitle: savedJp,
+            lastError: `要確認: 未解決発話 ${unresolvedCount} 件（alignment/unresolved_report.json を参照。参考用 _provisional 字幕を保存済み）`,
+          });
+          store.setRunProgress({
+            currentFilePct: 100,
+            stageSteps: currentSteps,
+          });
+          addLog(
+            "warning",
+            LOG_TAG,
+            `${activeFileLabel} 要確認完了（未解決 ${unresolvedCount} 件・参考用 _provisional 字幕保存済み・次の動画へ自動継続）: ${video.fileName} (${formatMmSs(fileDur)})`,
+          );
+        } else {
+          completed += 1;
+          completedDurationSum += fileDur;
+          const avgPerFile = completedDurationSum / completed;
+          const remaining = Math.max(0, targets.length - (i + 1));
+          store.updateVideoStatus(video.path, "completed", {
+            hasSourceSubtitle: savedSrc,
+            hasJapaneseSubtitle: savedJp,
+          });
+          store.setRunProgress({
+            completedCount: completed,
+            currentFilePct: 100,
+            stageSteps: currentSteps,
+            etaTotalSecs: remaining > 0 ? Math.round(avgPerFile * remaining) : 0,
+          });
+          addLog("info", LOG_TAG, `${activeFileLabel} 完了: ${video.fileName} (${formatMmSs(fileDur)})`);
+        }
       } catch (e) {
         errorCount += 1;
         const msg = String(e);

@@ -215,9 +215,70 @@ export async function renderSharedSubtitles(params: {
 export interface ScreenLineOverflowDto {
   startMs: number;
   endMs: number;
+  durationMs: number;
   totalLines: number;
   screenMaxLines: number;
   utteranceIds: string[];
+  chunkIds: string[];
+  speakerCount: number;
+  causeCandidates: string[];
+}
+
+export interface ScreenLineOverflowSummaryDto {
+  overflowCount: number;
+  totalOverflowDurationMs: number;
+  maxSimultaneousLines: number;
+  items: ScreenLineOverflowDto[];
+}
+
+export interface PreviewCueInputDto {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speakerId?: string | null;
+  chunkId?: string | null;
+  sourceText: string;
+  jpText: string;
+  timestampSource?: string | null;
+}
+
+export interface PreviewCueOutputDto {
+  index: number;
+  id: string;
+  actualStartMs: number;
+  actualEndMs: number;
+  displayStartMs: number;
+  displayEndMs: number;
+  speakerId?: string | null;
+  chunkId?: string | null;
+  wrappedSourceText: string;
+  wrappedJpText: string;
+  cps: number | null;
+}
+
+export interface PreviewBatchResultDto {
+  cues: PreviewCueOutputDto[];
+  overflowSummary: ScreenLineOverflowSummaryDto;
+}
+
+export async function buildSharedPreviewCues(params: {
+  inputs: PreviewCueInputDto[];
+  jpMaxChars: number;
+  jpMaxLines: number;
+  srcMaxChars: number;
+  srcMaxLines: number;
+  endLingerSecs: number;
+  screenMaxLines?: number;
+}): Promise<PreviewBatchResultDto> {
+  return invoke<PreviewBatchResultDto>("pipeline_build_preview_cues", {
+    inputs: params.inputs,
+    jpMaxChars: params.jpMaxChars,
+    jpMaxLines: params.jpMaxLines,
+    srcMaxChars: params.srcMaxChars,
+    srcMaxLines: params.srcMaxLines,
+    endLingerSecs: params.endLingerSecs,
+    screenMaxLines: params.screenMaxLines ?? 3,
+  });
 }
 
 export async function applySharedDisplayLinger(
@@ -241,5 +302,65 @@ export async function detectSharedScreenLineOverflows(params: {
     maxChars: params.maxChars,
     maxLines: params.maxLines,
     screenMaxLines: params.screenMaxLines ?? 3,
+  });
+}
+
+export interface UnresolvedUtteranceEntryDto {
+  id: string;
+  chunkId?: string | null;
+  text: string;
+  sourceChunkStartMs?: number | null;
+  sourceChunkEndMs?: number | null;
+  nearestPrevEndMs?: number | null;
+  nearestNextStartMs?: number | null;
+  reason: string;
+}
+
+export interface RecoveryStatsDto {
+  totalUnresolvedBefore: number;
+  recoveredForcedAlignment: number;
+  recoveredPriorValidAlignment: number;
+  recoveredAsrNative: number;
+  recoveredVadDiarization: number;
+  remainingUnresolved: number;
+}
+
+export interface RecoveryOutcomeDto {
+  utterances: SceneUtteranceDto[];
+  unresolved: UnresolvedUtteranceEntryDto[];
+  stats: RecoveryStatsDto;
+}
+
+export async function selectSharedRealignTargets(params: {
+  before: SceneUtteranceDto[];
+  after: SceneUtteranceDto[];
+}): Promise<string[]> {
+  return invoke<string[]>("pipeline_select_realign_targets", {
+    before: params.before,
+    after: params.after,
+  });
+}
+
+export async function recoverSharedUnresolvedAlignments(params: {
+  current: SceneUtteranceDto[];
+  priorValid: SceneUtteranceDto[];
+  asrNative?: SceneUtteranceDto[];
+  workDir?: string;
+  audioPath?: string;
+}): Promise<RecoveryOutcomeDto> {
+  return invoke<RecoveryOutcomeDto>("pipeline_recover_unresolved_alignments", {
+    current: params.current,
+    priorValid: params.priorValid,
+    asrNative: params.asrNative,
+    workDir: params.workDir,
+    audioPath: params.audioPath,
+  });
+}
+
+export async function filterSharedValidProvisional(
+  utterances: SceneUtteranceDto[],
+): Promise<SceneUtteranceDto[]> {
+  return invoke<SceneUtteranceDto[]>("pipeline_filter_valid_provisional", {
+    utterances,
   });
 }

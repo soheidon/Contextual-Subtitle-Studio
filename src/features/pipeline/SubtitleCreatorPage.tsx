@@ -1,15 +1,22 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Download } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
+import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { canApplyCorrectionEntry } from "./CanonicalEditorPage";
 import { getServiceSettings } from "../../lib/tauri";
 import { joinDirPath, resolveFinalOutputDirs } from "../../lib/pathUtils";
 import { Phase2Panel } from "./Phase2Panel";
-import { renderSharedSubtitles } from "./sharedScenePipeline";
+import {
+  buildSharedPreviewCues,
+  detectSharedScreenLineOverflows,
+  filterSharedValidProvisional,
+  renderSharedSubtitles,
+  type PreviewCueInputDto,
+} from "./sharedScenePipeline";
 
 interface PreviewCue {
   index: number;
@@ -37,35 +44,6 @@ function calcCueCps(cue: PreviewCue): number | null {
   if (!cue.text) return null;
   const dur = Math.max(0.1, cue.endSecs - cue.startSecs);
   return countSubtitleChars(cue.text) / dur;
-}
-
-/**
- * Wrap Japanese subtitle text into readable lines honoring `maxChars` without dropping content.
- */
-function wrapSubtitleText(text: string, maxChars: number, maxLines: number): string {
-  const limit = Math.max(8, maxChars);
-  const cleaned = text.replace(/\r\n/g, "\n").trim();
-  if (!cleaned) return "";
-  if (cleaned.includes("\n") || cleaned.length <= limit) return cleaned;
-
-  const lines: string[] = [];
-  let rest = cleaned;
-  while (rest.length > limit && lines.length < Math.max(1, maxLines) - 1) {
-    // Prefer breaking at natural punctuation inside [limit * 0.5, limit].
-    let splitAt = -1;
-    const minPos = Math.max(4, Math.floor(limit * 0.5));
-    for (let i = limit; i >= minPos; i--) {
-      if ("、。！？!?；; ,".includes(rest[i - 1])) {
-        splitAt = i;
-        break;
-      }
-    }
-    if (splitAt === -1) splitAt = limit;
-    lines.push(rest.slice(0, splitAt).trim());
-    rest = rest.slice(splitAt).trim();
-  }
-  if (rest) lines.push(rest);
-  return lines.join("\n");
 }
 
 function formatSrtTime(secs: number): string {
@@ -168,25 +146,8 @@ export function SubtitleCreatorPage() {
   const [endLingerSecs, setEndLingerSecs] = useState(0.7);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
-  const cues = useMemo<PreviewCue[]>(() => {
-    const safeJpMaxChars = Math.max(8, jpMaxChars);
-    const safeJpMaxLines = Math.max(1, jpMaxLines);
-    const safeSrcMaxChars = Math.max(8, srcMaxChars);
-    const safeLinger = Math.max(0, Math.min(2.0, endLingerSecs));
-    const applyDisplayLinger = (raw: PreviewCue[]): PreviewCue[] => {
-      if (safeLinger <= 0 || raw.length === 0) return raw;
-      return raw.map((cue, idx) => {
-        const next = raw[idx + 1];
-        const extended = cue.endSecs + safeLinger;
-        // Preserve genuine overlapping speech; only cap linger extension at next cue's start.
-        const isAlreadyOverlapping = next ? cue.endSecs > next.startSecs : false;
-        const displayEnd =
-          next && !isAlreadyOverlapping
-            ? Math.max(cue.endSecs, Math.min(extended, next.startSecs))
-            : extended;
-        return { ...cue, endSecs: displayEnd };
-      });
-    };
+  // Raw actual-speech inputs (never mutated by preview linger or wrapping).
+  const rawPreviewInputs = useMemo<PreviewCueInputDto[]>(() => {
     const resolveSourceText = (s: (typeof alignedSegments)[number]): string => {
       const hist = correctionHistory[s.id];
       return canApplyCorrectionEntry(hist, s.text, s.startMs, s.endMs, audioPath)
@@ -195,40 +156,94 @@ export function SubtitleCreatorPage() {
     };
     if (translatedCues.length > 0) {
       const hasMatchingAligned = alignedSegments.length === translatedCues.length;
-      return applyDisplayLinger(
-        translatedCues.map((c, idx) => {
-          const a = hasMatchingAligned ? alignedSegments[idx] : undefined;
-          return {
-            index: idx + 1,
-            startSecs: (a ? a.startMs : c.startMs) / 1000,
-            endSecs: (a ? a.endMs : c.endMs) / 1000,
-            speakerId: a ? a.speakerId : c.speakerId,
-            text: wrapSubtitleText(c.text, safeJpMaxChars, safeJpMaxLines),
-            // Single source of truth: always derive sourceText from canonical aligned+corrected segments
-            // so source SRT is identical whether Japanese translation has run or not.
-            sourceText: a ? resolveSourceText(a) : c.sourceText,
-          };
-        }),
-      );
+      return translatedCues.map((c, idx) => {
+        const a = hasMatchingAligned ? alignedSegments[idx] : undefined;
+        return {
+          id: a ? a.id : `cue-${String(idx + 1).padStart(4, "0")}`,
+          startMs: a ? a.startMs : c.startMs,
+          endMs: a ? a.endMs : c.endMs,
+          speakerId: a ? a.speakerId : c.speakerId,
+          chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+          sourceText: a ? resolveSourceText(a) : (c.sourceText ?? ""),
+          jpText: c.text,
+          timestampSource: a ? a.timestampSource : "forced_alignment",
+        };
+      });
     }
     if (alignedSegments.length > 0) {
-      return applyDisplayLinger(
-        alignedSegments.map((s, idx) => ({
-          index: idx + 1,
-          startSecs: s.startMs / 1000,
-          endSecs: s.endMs / 1000,
-          speakerId: s.speakerId,
-          text: "",
-          sourceText: resolveSourceText(s),
-        })),
-      );
+      return alignedSegments.map((s, idx) => ({
+        id: s.id,
+        startMs: s.startMs,
+        endMs: s.endMs,
+        speakerId: s.speakerId,
+        chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
+        sourceText: resolveSourceText(s),
+        jpText: "",
+        timestampSource: s.timestampSource,
+      }));
     }
-    return splitIntoCues(lastResult1, safeSrcMaxChars, durationSecs ?? 0).map((c) => ({
-      ...c,
+    return splitIntoCues(lastResult1, Math.max(8, srcMaxChars), durationSecs ?? 0).map((c, idx) => ({
+      id: `cue-${String(idx + 1).padStart(4, "0")}`,
+      startMs: Math.round(c.startSecs * 1000),
+      endMs: Math.round(c.endSecs * 1000),
+      speakerId: c.speakerId ?? null,
+      chunkId: `seg-${String(idx + 1).padStart(4, "0")}`,
       sourceText: c.text,
-      text: "",
+      jpText: "",
+      timestampSource: "estimated",
     }));
-  }, [alignedSegments, audioPath, correctionHistory, durationSecs, endLingerSecs, jpMaxChars, jpMaxLines, lastResult1, srcMaxChars, translatedCues]);
+  }, [alignedSegments, audioPath, correctionHistory, durationSecs, lastResult1, srcMaxChars, translatedCues]);
+
+  // Unified Rust preview state with 75ms debounce and stale-response cancellation.
+  const [cues, setCues] = useState<PreviewCue[]>([]);
+  const previewReqIdRef = useRef(0);
+
+  useEffect(() => {
+    const reqId = ++previewReqIdRef.current;
+    if (rawPreviewInputs.length === 0) {
+      setCues([]);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void buildSharedPreviewCues({
+        inputs: rawPreviewInputs,
+        jpMaxChars: Math.max(8, jpMaxChars),
+        jpMaxLines: Math.max(1, Math.min(3, jpMaxLines)),
+        srcMaxChars: Math.max(8, srcMaxChars),
+        srcMaxLines: Math.max(1, Math.min(3, srcMaxLines)),
+        endLingerSecs: Math.max(0, Math.min(2.0, endLingerSecs)),
+        screenMaxLines: 3,
+      })
+        .then((res) => {
+          if (reqId !== previewReqIdRef.current) return;
+          setCues(
+            res.cues.map((c) => ({
+              index: c.index,
+              startSecs: c.displayStartMs / 1000,
+              endSecs: c.displayEndMs / 1000,
+              speakerId: c.speakerId,
+              text: c.wrappedJpText,
+              sourceText: c.wrappedSourceText,
+            })),
+          );
+        })
+        .catch(() => {
+          if (reqId !== previewReqIdRef.current) return;
+          // Non-Tauri unit test fallback: render raw actual speech timestamps without TS linger/wrap math.
+          setCues(
+            rawPreviewInputs.map((i, idx) => ({
+              index: idx + 1,
+              startSecs: i.startMs / 1000,
+              endSecs: i.endMs / 1000,
+              speakerId: i.speakerId,
+              text: i.jpText,
+              sourceText: i.sourceText,
+            })),
+          );
+        });
+    }, 75);
+    return () => window.clearTimeout(timer);
+  }, [rawPreviewInputs, jpMaxChars, jpMaxLines, srcMaxChars, srcMaxLines, endLingerSecs]);
 
   const cueScenes = useMemo(() => groupCuesIntoScenes(cues), [cues]);
   const overCpsCount = useMemo(
@@ -285,28 +300,43 @@ export function SubtitleCreatorPage() {
             : "zh";
     const suffix = targetLang === "jp" ? "_jp" : `_${srcLangTag}`;
     const defaultName = `${stem}${suffix}${isProvisional ? "_provisional" : ""}.${fmt}`;
-    // Single-point linger: always feed ACTUAL speech timestamps to Rust and let Rust apply endLingerSecs once.
-    const sourceUtts = cues.map((c, idx) => {
-      const seg = alignedSegments[idx];
-      return {
-        id: `cue-${String(idx + 1).padStart(4, "0")}`,
-        startMs: seg ? seg.startMs : Math.round(c.startSecs * 1000),
-        endMs: seg ? seg.endMs : Math.round(c.endSecs * 1000),
-        speakerId: c.speakerId ?? null,
-        text: targetLang === "jp" ? c.text || c.sourceText || "" : c.sourceText || c.text || "",
-        timestampSource: seg?.timestampSource ?? "estimated",
-      };
-    });
+    // Single-point Rust formatting: always feed raw actual speech timestamps & unwrapped text.
+    const sourceUtts = rawPreviewInputs.map((i) => ({
+      id: i.id,
+      startMs: i.startMs,
+      endMs: i.endMs,
+      speakerId: i.speakerId ?? null,
+      chunkId: i.chunkId ?? undefined,
+      text: targetLang === "jp" ? i.jpText || i.sourceText || "" : i.sourceText || i.jpText || "",
+      timestampSource: i.timestampSource ?? "estimated",
+    }));
     const label = targetLang === "jp" ? "日本語" : "原語";
     try {
+      const targetMaxChars = targetLang === "jp" ? Math.max(8, jpMaxChars) : Math.max(8, srcMaxChars);
+      const targetMaxLines = targetLang === "jp" ? Math.max(1, Math.min(3, jpMaxLines)) : Math.max(1, Math.min(3, srcMaxLines));
+      // Section 24: when exporting provisional reference subtitles, strictly exclude 0ms / unresolved cues.
+      const exportUtts = isProvisional ? await filterSharedValidProvisional(sourceUtts) : sourceUtts;
+      const overflows = await detectSharedScreenLineOverflows({
+        utterances: exportUtts,
+        maxChars: targetMaxChars,
+        maxLines: targetMaxLines,
+        screenMaxLines: 3,
+      });
+      if (overflows.length > 0) {
+        useAppLogStore.getState().addLog(
+          "warning",
+          "字幕出力",
+          `同時発話の画面全体行数上限 (3 行) を超過した区間が ${overflows.length} 件あります（発話削除・時刻変更は行っていません）`,
+        );
+      }
       const content = await renderSharedSubtitles({
-        utterances: sourceUtts,
+        utterances: exportUtts,
         format: fmt,
-        maxChars: targetLang === "jp" ? Math.max(8, jpMaxChars) : Math.max(8, srcMaxChars),
-        maxLines: targetLang === "jp" ? Math.max(1, Math.min(3, jpMaxLines)) : Math.max(1, Math.min(3, srcMaxLines)),
+        maxChars: targetMaxChars,
+        maxLines: targetMaxLines,
         endLingerSecs: Math.max(0, Math.min(2, endLingerSecs)),
         durationSecs,
-        allowProvisional: isProvisional,
+        allowProvisional: false,
       });
       let finalOutputDest: "both" | "work_dir" | "source_dir" = "both";
       let tempFileCleanup: "keep" | "after_transcribe" | "after_export" = "keep";

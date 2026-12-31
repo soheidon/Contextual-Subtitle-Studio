@@ -34,7 +34,7 @@ export interface VideoFileEntry {
   relativePath: string;
   sizeBytes: number;
   modifiedUnixSecs: number;
-  status: "pending" | "running" | "resumable" | "completed" | "error";
+  status: "pending" | "running" | "resumable" | "completed" | "needs_review" | "error";
   projectId: string | null;
   completedStages: number;
   hasSourceSubtitle: boolean;

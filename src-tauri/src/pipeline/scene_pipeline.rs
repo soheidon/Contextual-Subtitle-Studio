@@ -110,32 +110,175 @@ impl SharedPipelineConfig {
 pub struct ScreenLineOverflow {
     pub start_ms: u64,
     pub end_ms: u64,
+    pub duration_ms: u64,
     pub total_lines: usize,
     pub screen_max_lines: usize,
     pub utterance_ids: Vec<String>,
+    pub chunk_ids: Vec<String>,
+    pub speaker_count: usize,
+    pub cause_candidates: Vec<String>,
 }
 
-/// Detect simultaneous-speech intervals where combined display lines exceed `screen_max_lines`.
-/// Non-destructive: never deletes speech or shifts timestamps.
-pub fn detect_screen_line_overflows(
-    utterances: &[SceneUtterance],
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenLineOverflowSummary {
+    pub overflow_count: usize,
+    pub total_overflow_duration_ms: u64,
+    pub max_simultaneous_lines: usize,
+    pub items: Vec<ScreenLineOverflow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCueInput {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    pub source_text: String,
+    pub jp_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewCueOutput {
+    pub index: usize,
+    pub id: String,
+    pub actual_start_ms: u64,
+    pub actual_end_ms: u64,
+    pub display_start_ms: u64,
+    pub display_end_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    pub wrapped_source_text: String,
+    pub wrapped_jp_text: String,
+    pub cps: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBatchResult {
+    pub cues: Vec<PreviewCueOutput>,
+    pub overflow_summary: ScreenLineOverflowSummary,
+}
+
+/// Unified batch preview builder shared with SRT/ASS export logic.
+/// Keeps actual speech timestamps strictly separate from display-adjusted timestamps
+/// (single-point `apply_display_linger_ms` — zero double-linger).
+pub fn build_preview_cues_unified(
+    inputs: &[PreviewCueInput],
+    jp_max_chars: usize,
+    jp_max_lines: usize,
+    src_max_chars: usize,
+    src_max_lines: usize,
+    linger_ms: u64,
+    screen_max_lines: usize,
+) -> PreviewBatchResult {
+    let raw_utts: Vec<SceneUtterance> = inputs
+        .iter()
+        .map(|i| SceneUtterance {
+            id: i.id.clone(),
+            start_ms: i.start_ms,
+            end_ms: i.end_ms,
+            speaker_id: i.speaker_id.clone(),
+            text: if !i.jp_text.trim().is_empty() {
+                i.jp_text.clone()
+            } else {
+                i.source_text.clone()
+            },
+            chunk_id: i.chunk_id.clone(),
+            asr2_text: None,
+            timestamp_source: i.timestamp_source.clone(),
+        })
+        .collect();
+    let adjusted = apply_display_linger_ms(&raw_utts, linger_ms);
+    let mut cues = Vec::with_capacity(inputs.len());
+    for (idx, inp) in inputs.iter().enumerate() {
+        let adj = &adjusted[idx];
+        let wrapped_jp = if inp.jp_text.trim().is_empty() {
+            String::new()
+        } else {
+            wrap_subtitle_lines(&inp.jp_text, jp_max_chars.max(8), jp_max_lines.clamp(1, 3))
+        };
+        let wrapped_src = if inp.source_text.trim().is_empty() {
+            String::new()
+        } else {
+            wrap_subtitle_lines(&inp.source_text, src_max_chars.max(8), src_max_lines.clamp(1, 3))
+        };
+        let dur_secs = (adj.end_ms.saturating_sub(adj.start_ms) as f64 / 1000.0).max(0.1);
+        let cps = if wrapped_jp.is_empty() {
+            None
+        } else {
+            Some(count_subtitle_chars(&wrapped_jp) as f64 / dur_secs)
+        };
+        cues.push(PreviewCueOutput {
+            index: idx + 1,
+            id: inp.id.clone(),
+            actual_start_ms: inp.start_ms,
+            actual_end_ms: inp.end_ms,
+            display_start_ms: adj.start_ms,
+            display_end_ms: adj.end_ms,
+            speaker_id: inp.speaker_id.clone(),
+            chunk_id: inp.chunk_id.clone(),
+            wrapped_source_text: wrapped_src,
+            wrapped_jp_text: wrapped_jp,
+            cps,
+        });
+    }
+    let items = detect_screen_line_overflows_with_cause(
+        &raw_utts,
+        &adjusted,
+        jp_max_chars.max(8),
+        jp_max_lines.clamp(1, 3),
+        screen_max_lines.clamp(1, 3),
+    );
+    let total_overflow_duration_ms = items.iter().map(|it| it.duration_ms).sum();
+    let max_simultaneous_lines = items.iter().map(|it| it.total_lines).max().unwrap_or(0);
+    let overflow_summary = ScreenLineOverflowSummary {
+        overflow_count: items.len(),
+        total_overflow_duration_ms,
+        max_simultaneous_lines,
+        items,
+    };
+    PreviewBatchResult {
+        cues,
+        overflow_summary,
+    }
+}
+
+/// Detect simultaneous-speech intervals where combined display lines exceed `screen_max_lines`,
+/// recording structured diagnostics and cause candidates without deleting speech or shifting times.
+pub fn detect_screen_line_overflows_with_cause(
+    actual_utterances: &[SceneUtterance],
+    display_utterances: &[SceneUtterance],
     max_chars: usize,
     max_lines: usize,
     screen_max_lines: usize,
 ) -> Vec<ScreenLineOverflow> {
-    if utterances.is_empty() || screen_max_lines == 0 {
+    if display_utterances.is_empty() || screen_max_lines == 0 {
         return Vec::new();
     }
-    let line_counts: Vec<usize> = utterances
+    let line_counts: Vec<usize> = display_utterances
         .iter()
         .map(|u| {
             let wrapped = wrap_subtitle_lines(&u.text, max_chars, max_lines);
-            wrapped.lines().count().max(1)
+            if wrapped.trim().is_empty() {
+                0
+            } else {
+                wrapped.lines().count()
+            }
         })
         .collect();
 
-    let mut boundaries: Vec<u64> = Vec::with_capacity(utterances.len() * 2);
-    for u in utterances {
+    let mut boundaries: Vec<u64> = Vec::with_capacity(display_utterances.len() * 2);
+    for u in display_utterances {
         if u.end_ms > u.start_ms {
             boundaries.push(u.start_ms);
             boundaries.push(u.end_ms);
@@ -152,23 +295,81 @@ pub fn detect_screen_line_overflows(
         }
         let mut total_lines = 0usize;
         let mut ids: Vec<String> = Vec::new();
-        for (i, u) in utterances.iter().enumerate() {
+        let mut chunk_ids: Vec<String> = Vec::new();
+        let mut speakers: HashSet<String> = HashSet::new();
+        let mut actual_active = 0usize;
+        let mut has_long_wrap = false;
+        let mut has_linger_extension = false;
+
+        for (i, u) in display_utterances.iter().enumerate() {
+            if line_counts[i] == 0 {
+                continue;
+            }
             if u.start_ms < e && u.end_ms > s {
                 total_lines += line_counts[i];
                 ids.push(u.id.clone());
+                if let Some(ref cid) = u.chunk_id {
+                    if !chunk_ids.contains(cid) {
+                        chunk_ids.push(cid.clone());
+                    }
+                }
+                if let Some(ref spk) = u.speaker_id {
+                    speakers.insert(spk.clone());
+                }
+                if line_counts[i] >= 3 {
+                    has_long_wrap = true;
+                }
+                if let Some(act) = actual_utterances.get(i) {
+                    if act.start_ms < e && act.end_ms > s {
+                        actual_active += 1;
+                    } else if u.end_ms > act.end_ms {
+                        has_linger_extension = true;
+                    }
+                }
             }
         }
         if total_lines > screen_max_lines {
+            let mut causes: Vec<String> = Vec::new();
+            if actual_active >= 2 {
+                causes.push("overlapping_speech".to_string());
+            }
+            if has_linger_extension {
+                causes.push("display_linger".to_string());
+            }
+            if has_long_wrap {
+                causes.push("long_wrap".to_string());
+            }
+            if ids.len() == 1 && total_lines > screen_max_lines {
+                causes.push("under_split".to_string());
+            }
+            if causes.is_empty() {
+                causes.push("overlapping_speech".to_string());
+            }
             overflows.push(ScreenLineOverflow {
                 start_ms: s,
                 end_ms: e,
+                duration_ms: e.saturating_sub(s),
                 total_lines,
                 screen_max_lines,
                 utterance_ids: ids,
+                chunk_ids,
+                speaker_count: speakers.len(),
+                cause_candidates: causes,
             });
         }
     }
     overflows
+}
+
+/// Detect simultaneous-speech intervals where combined display lines exceed `screen_max_lines`.
+/// Non-destructive: never deletes speech or shifts timestamps.
+pub fn detect_screen_line_overflows(
+    utterances: &[SceneUtterance],
+    max_chars: usize,
+    max_lines: usize,
+    screen_max_lines: usize,
+) -> Vec<ScreenLineOverflow> {
+    detect_screen_line_overflows_with_cause(utterances, utterances, max_chars, max_lines, screen_max_lines)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,6 +1241,328 @@ pub fn validate_render_utterances(
     Ok(())
 }
 
+/// True if an utterance requires local alignment recovery.
+pub fn is_unresolved_utterance(u: &SceneUtterance) -> bool {
+    u.end_ms <= u.start_ms
+        || matches!(
+            u.timestamp_source.as_deref(),
+            Some("unresolved") | Some("estimated")
+        )
+}
+
+/// Select the deduplicated union of `changed_ids ∪ unresolved_ids` preserving order.
+/// Valid unchanged utterances are never modified or re-aligned.
+pub fn select_realign_target_ids(
+    before: &[SceneUtterance],
+    after: &[SceneUtterance],
+) -> Vec<String> {
+    let before_map: HashMap<&str, &SceneUtterance> =
+        before.iter().map(|u| (u.id.as_str(), u)).collect();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for u in after {
+        let changed = before_map
+            .get(u.id.as_str())
+            .map(|b| b.text.trim() != u.text.trim())
+            .unwrap_or(true);
+        let unresolved = is_unresolved_utterance(u);
+        if (changed || unresolved) && seen.insert(u.id.clone()) {
+            targets.push(u.id.clone());
+        }
+    }
+    targets
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioChunkWindow {
+    pub chunk_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VadSpeechInterval {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnresolvedUtteranceEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chunk_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chunk_end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_prev_end_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_next_start_ms: Option<u64>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryStats {
+    pub total_unresolved_before: usize,
+    pub recovered_forced_alignment: usize,
+    pub recovered_prior_valid_alignment: usize,
+    pub recovered_asr_native: usize,
+    pub recovered_vad_diarization: usize,
+    pub remaining_unresolved: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryOutcome {
+    pub utterances: Vec<SceneUtterance>,
+    pub unresolved: Vec<UnresolvedUtteranceEntry>,
+    pub stats: RecoveryStats,
+}
+
+/// Build an expanded local search window for Stage 1 re-alignment.
+/// Never returns a `< 200ms` or `1ms` dummy window when neighbor/chunk context exists.
+pub fn build_expanded_search_window(
+    utt: &SceneUtterance,
+    nearest_prev_end_ms: Option<u64>,
+    nearest_next_start_ms: Option<u64>,
+    orig_chunks: &[AudioChunkWindow],
+    pad_ms: u64,
+    use_full_orig_chunk: bool,
+    media_duration_ms: Option<u64>,
+) -> (u64, u64) {
+    let clamp_end = |e: u64| match media_duration_ms {
+        Some(dur) if dur > 0 => e.min(dur),
+        _ => e,
+    };
+    let matching_chunk = orig_chunks.iter().find(|c| {
+        utt.start_ms >= c.start_ms && utt.start_ms <= c.end_ms
+            || (c.start_ms <= utt.end_ms && c.end_ms >= utt.start_ms)
+    });
+    if use_full_orig_chunk {
+        if let Some(c) = matching_chunk {
+            if c.end_ms > c.start_ms {
+                return (c.start_ms, clamp_end(c.end_ms));
+            }
+        }
+    }
+    let mut s = utt.start_ms.saturating_sub(pad_ms);
+    let mut e = clamp_end(utt.end_ms.saturating_add(pad_ms));
+    if let Some(pe) = nearest_prev_end_ms {
+        s = s.min(pe).max(pe.saturating_sub(pad_ms));
+    }
+    if let Some(ns) = nearest_next_start_ms {
+        e = clamp_end(e.max(ns));
+    }
+    if e.saturating_sub(s) < 200 {
+        if let Some(c) = matching_chunk {
+            if c.end_ms > c.start_ms {
+                return (c.start_ms, clamp_end(c.end_ms));
+            }
+        }
+        e = clamp_end(s.saturating_add(2000));
+    }
+    (s, e.max(s.saturating_add(1)))
+}
+
+fn find_neighbors(utterances: &[SceneUtterance], idx: usize) -> (Option<u64>, Option<u64>) {
+    let prev = utterances[..idx]
+        .iter()
+        .rev()
+        .find(|u| !is_unresolved_utterance(u))
+        .map(|u| u.end_ms);
+    let next = utterances[idx + 1..]
+        .iter()
+        .find(|u| !is_unresolved_utterance(u))
+        .map(|u| u.start_ms);
+    (prev, next)
+}
+
+fn interval_overlaps_any(start_ms: u64, end_ms: u64, claimed: &[(u64, u64)]) -> bool {
+    claimed.iter().any(|&(cs, ce)| start_ms < ce && end_ms > cs)
+}
+
+fn fits_bracket(start_ms: u64, end_ms: u64, prev_end: Option<u64>, next_start: Option<u64>) -> bool {
+    if end_ms <= start_ms {
+        return false;
+    }
+    if let Some(pe) = prev_end {
+        if start_ms < pe {
+            return false;
+        }
+    }
+    if let Some(ns) = next_start {
+        if end_ms > ns {
+            return false;
+        }
+    }
+    true
+}
+
+/// Stage 2 audio-grounded fallback recovery with strict anti-mismatch guards:
+/// Priority: `prior_valid_alignment` > `asr_native` > `vad_diarization`.
+/// - Valid existing `forced_alignment` cues are NEVER modified (0ms change).
+/// - Candidate intervals must be non-zero, monotonically inside `[prev_end, next_start]`,
+///   and non-overlapping with any already-claimed valid cue interval.
+/// - For `vad_diarization`, ONLY an unambiguous unique candidate is accepted;
+///   multiple candidates (e.g. repeated shouts) fail closed to `unresolved_report.json`.
+/// - Ungrounded character-ratio estimation is strictly forbidden.
+pub fn recover_unresolved_with_audio_evidence(
+    current: &[SceneUtterance],
+    prior_valid: &[SceneUtterance],
+    asr_native: &[SceneUtterance],
+    vad_intervals: &[VadSpeechInterval],
+    orig_chunks: &[AudioChunkWindow],
+) -> RecoveryOutcome {
+    let mut out = current.to_vec();
+    let prior_map: HashMap<&str, &SceneUtterance> =
+        prior_valid.iter().map(|u| (u.id.as_str(), u)).collect();
+    let asr_map: HashMap<&str, &SceneUtterance> =
+        asr_native.iter().map(|u| (u.id.as_str(), u)).collect();
+
+    let mut claimed: Vec<(u64, u64)> = out
+        .iter()
+        .filter(|u| !is_unresolved_utterance(u))
+        .map(|u| (u.start_ms, u.end_ms))
+        .collect();
+
+    let mut stats = RecoveryStats::default();
+    let mut unresolved = Vec::new();
+
+    for i in 0..out.len() {
+        if !is_unresolved_utterance(&out[i]) {
+            continue;
+        }
+        stats.total_unresolved_before += 1;
+        let (prev_end, next_start) = find_neighbors(&out, i);
+        let utt_id = out[i].id.clone();
+
+        // 1. prior_valid_alignment (only if text matches or id matches and fits bracket uniquely)
+        if let Some(p) = prior_map.get(utt_id.as_str()) {
+            if !is_unresolved_utterance(p)
+                && fits_bracket(p.start_ms, p.end_ms, prev_end, next_start)
+                && !interval_overlaps_any(p.start_ms, p.end_ms, &claimed)
+            {
+                out[i].start_ms = p.start_ms;
+                out[i].end_ms = p.end_ms;
+                out[i].timestamp_source = Some("prior_valid_alignment".to_string());
+                claimed.push((p.start_ms, p.end_ms));
+                stats.recovered_prior_valid_alignment += 1;
+                continue;
+            }
+        }
+
+        // 2. asr_native (must be valid, fit bracket, and not overlap claimed cues)
+        if let Some(a) = asr_map.get(utt_id.as_str()) {
+            if a.end_ms > a.start_ms
+                && fits_bracket(a.start_ms, a.end_ms, prev_end, next_start)
+                && !interval_overlaps_any(a.start_ms, a.end_ms, &claimed)
+            {
+                out[i].start_ms = a.start_ms;
+                out[i].end_ms = a.end_ms;
+                out[i].timestamp_source = Some("asr_native".to_string());
+                claimed.push((a.start_ms, a.end_ms));
+                stats.recovered_asr_native += 1;
+                continue;
+            }
+        }
+
+        // 3. vad_diarization (accept ONLY when unambiguous unique match exists in bracket)
+        let spk = out[i].speaker_id.as_deref();
+        let candidates: Vec<&VadSpeechInterval> = vad_intervals
+            .iter()
+            .filter(|v| {
+                fits_bracket(v.start_ms, v.end_ms, prev_end, next_start)
+                    && !interval_overlaps_any(v.start_ms, v.end_ms, &claimed)
+                    && match (spk, v.speaker_id.as_deref()) {
+                        (Some(s1), Some(s2)) => s1 == s2,
+                        _ => true,
+                    }
+            })
+            .collect();
+        if candidates.len() == 1 {
+            let v = candidates[0];
+            out[i].start_ms = v.start_ms;
+            out[i].end_ms = v.end_ms;
+            out[i].timestamp_source = Some("vad_diarization".to_string());
+            claimed.push((v.start_ms, v.end_ms));
+            stats.recovered_vad_diarization += 1;
+            continue;
+        }
+
+        // Unrecoverable -> preserve verbatim in report without inventing timestamps.
+        let matching_chunk = orig_chunks.iter().find(|c| {
+            out[i].start_ms >= c.start_ms && out[i].start_ms <= c.end_ms
+        });
+        let reason = if candidates.len() > 1 {
+            format!(
+                "VAD 候補区間が複数（{} 件）あり誤対応防止のため自動割当を回避",
+                candidates.len()
+            )
+        } else {
+            "Forced Aligner・補正前時刻・ASR ネイティブ・VAD のいずれでも整合する発話区間を特定できず".to_string()
+        };
+        unresolved.push(UnresolvedUtteranceEntry {
+            id: out[i].id.clone(),
+            chunk_id: out[i].chunk_id.clone(),
+            text: out[i].text.clone(),
+            source_chunk_start_ms: matching_chunk.map(|c| c.start_ms),
+            source_chunk_end_ms: matching_chunk.map(|c| c.end_ms),
+            nearest_prev_end_ms: prev_end,
+            nearest_next_start_ms: next_start,
+            reason,
+        });
+        stats.remaining_unresolved += 1;
+    }
+
+    RecoveryOutcome {
+        utterances: out,
+        unresolved,
+        stats,
+    }
+}
+
+/// Filter strictly to valid, resolved utterances (`end_ms > start_ms`) for `*_provisional.{srt,ass}`.
+/// Guarantees zero 0ms cues and zero invented timestamps.
+pub fn filter_valid_utterances_for_provisional(utterances: &[SceneUtterance]) -> Vec<SceneUtterance> {
+    let mut valid: Vec<SceneUtterance> = utterances
+        .iter()
+        .filter(|u| !is_unresolved_utterance(u))
+        .cloned()
+        .collect();
+    valid.sort_by_key(|u| (u.start_ms, u.end_ms));
+    valid
+}
+
+/// Persist `alignment/unresolved_report.json` under the job directory.
+pub fn write_unresolved_report(
+    job_dir: &Path,
+    unresolved: &[UnresolvedUtteranceEntry],
+    stats: &RecoveryStats,
+) -> Result<PathBuf, String> {
+    let align_dir = job_dir.join("alignment");
+    std::fs::create_dir_all(&align_dir)
+        .map_err(|e| format!("unresolved_report ディレクトリ作成失敗: {e}"))?;
+    let report_path = align_dir.join("unresolved_report.json");
+    let payload = serde_json::json!({
+        "stats": stats,
+        "unresolvedCount": unresolved.len(),
+        "unresolved": unresolved,
+    });
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("unresolved_report シリアライズ失敗: {e}"))?;
+    std::fs::write(&report_path, json)
+        .map_err(|e| format!("unresolved_report 保存失敗: {e}"))?;
+    Ok(report_path)
+}
+
 /// Deterministic SRT renderer shared by Individual GUI, Auto Batch, and CLI.
 pub fn render_srt_unified(
     utterances: &[SceneUtterance],
@@ -1729,5 +2252,176 @@ mod tests {
         assert_eq!(ov[0].end_ms, 1500);
         assert_eq!(ov[0].total_lines, 4);
         assert_eq!(ov[0].utterance_ids, vec!["u1", "u2", "u3"]);
+    }
+
+    #[test]
+    fn test_section24_diff_selection_window_and_audio_grounded_recovery() {
+        let mk = |id: &str, s: u64, e: u64, t: &str, src: &str| SceneUtterance {
+            id: id.to_string(),
+            start_ms: s,
+            end_ms: e,
+            speaker_id: Some("S1".to_string()),
+            text: t.to_string(),
+            chunk_id: Some(format!("seg-{id}")),
+            asr2_text: None,
+            timestamp_source: Some(src.to_string()),
+        };
+
+        // 1. Differential selection: changed ∪ unresolved, deduplicated
+        let before = vec![
+            mk("u1", 1000, 2000, "你好", "forced_alignment"),
+            mk("u2", 3000, 3000, "啊！", "unresolved"),
+            mk("u3", 5000, 6000, "再见", "forced_alignment"),
+        ];
+        let after = vec![
+            mk("u1", 1000, 2000, "您好", "forced_alignment"), // changed
+            mk("u2", 3000, 3000, "啊！", "unresolved"),       // unresolved
+            mk("u3", 5000, 6000, "再见", "forced_alignment"), // unchanged valid
+        ];
+        let targets = select_realign_target_ids(&before, &after);
+        assert_eq!(targets, vec!["u1", "u2"]);
+
+        // 2. Expanded search window never returns 1ms dummy slice when orig chunk exists
+        let chunks = vec![AudioChunkWindow {
+            chunk_id: "chunk-0006".to_string(),
+            start_ms: 121250,
+            end_ms: 146800,
+        }];
+        let dummy = mk("seg-0030", 121250, 121251, "你心里应该有所知晓", "unresolved");
+        let (ws, we) = build_expanded_search_window(&dummy, Some(96680), Some(209320), &chunks, 1500, true, Some(2677000));
+        assert_eq!((ws, we), (121250, 146800));
+
+        // 3. Fallback hierarchy & anti-mismatch guard (valid cues untouched 0ms; ambiguous VAD rejected)
+        let current = vec![
+            mk("u1", 1000, 2000, "甲", "forced_alignment"),
+            mk("u2", 2500, 2500, "啊！", "unresolved"), // resolved via prior_valid
+            mk("u3", 4000, 4000, "撤！", "unresolved"), // ambiguous 2 VAD candidates -> stays unresolved
+            mk("u4", 7000, 8000, "丁", "forced_alignment"),
+        ];
+        let prior = vec![
+            mk("u2", 2600, 3100, "啊！", "forced_alignment"),
+        ];
+        let vad = vec![
+            VadSpeechInterval { start_ms: 4200, end_ms: 4600, speaker_id: Some("S1".to_string()) },
+            VadSpeechInterval { start_ms: 5200, end_ms: 5600, speaker_id: Some("S1".to_string()) },
+        ];
+        let out = recover_unresolved_with_audio_evidence(&current, &prior, &[], &vad, &[]);
+        // u1 & u4 untouched 0ms
+        assert_eq!((out.utterances[0].start_ms, out.utterances[0].end_ms), (1000, 2000));
+        assert_eq!((out.utterances[3].start_ms, out.utterances[3].end_ms), (7000, 8000));
+        // u2 recovered via prior_valid_alignment
+        assert_eq!(out.utterances[1].start_ms, 2600);
+        assert_eq!(out.utterances[1].end_ms, 3100);
+        assert_eq!(out.utterances[1].timestamp_source.as_deref(), Some("prior_valid_alignment"));
+        // u3 stayed unresolved (ambiguous 2 VAD intervals) & preserved verbatim
+        assert_eq!(out.unresolved.len(), 1);
+        assert_eq!(out.unresolved[0].id, "u3");
+        assert_eq!(out.unresolved[0].text, "撤！");
+        assert_eq!(out.stats.recovered_prior_valid_alignment, 1);
+        assert_eq!(out.stats.remaining_unresolved, 1);
+
+        // Provisional filter drops only unresolved 0ms cues
+        let prov = filter_valid_utterances_for_provisional(&out.utterances);
+        assert_eq!(prov.len(), 3);
+        assert!(prov.iter().all(|u| u.end_ms > u.start_ms));
+    }
+
+    #[test]
+    fn test_section25_preview_matches_export_and_structured_overflow_metrics() {
+        let inputs = vec![
+            PreviewCueInput {
+                id: "u1".to_string(),
+                start_ms: 1000,
+                end_ms: 2500,
+                speaker_id: Some("S1".to_string()),
+                chunk_id: Some("seg-0001".to_string()),
+                source_text: "我们在这里等你好久了，快点过来。".to_string(),
+                jp_text: "ずっと待っていたんだ、早く来てくれ。".to_string(),
+                timestamp_source: Some("forced_alignment".to_string()),
+            },
+            PreviewCueInput {
+                id: "u2".to_string(),
+                start_ms: 2200, // overlaps u1
+                end_ms: 3600,
+                speaker_id: Some("S2".to_string()),
+                chunk_id: Some("seg-0002".to_string()),
+                source_text: "知道了，马上就到。".to_string(),
+                jp_text: "分かった、すぐに行くよ。".to_string(),
+                timestamp_source: Some("forced_alignment".to_string()),
+            },
+        ];
+        let prev = build_preview_cues_unified(&inputs, 10, 3, 12, 3, 700, 3);
+        assert_eq!(prev.cues.len(), 2);
+        // Actual timestamps stay untouched (distinct from display timestamps)
+        assert_eq!((prev.cues[0].actual_start_ms, prev.cues[0].actual_end_ms), (1000, 2500));
+        // Genuine overlap preserved without clamping u1 to u2.start_ms
+        assert_eq!(prev.cues[0].display_end_ms, 3200);
+        // Display text and timing match render_srt_unified verbatim (zero double-linger)
+        let export_utts = vec![
+            SceneUtterance {
+                id: "u1".to_string(),
+                start_ms: 1000,
+                end_ms: 2500,
+                speaker_id: Some("S1".to_string()),
+                text: "ずっと待っていたんだ、早く来てくれ。".to_string(),
+                chunk_id: Some("seg-0001".to_string()),
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            },
+            SceneUtterance {
+                id: "u2".to_string(),
+                start_ms: 2200,
+                end_ms: 3600,
+                speaker_id: Some("S2".to_string()),
+                text: "分かった、すぐに行くよ。".to_string(),
+                chunk_id: Some("seg-0002".to_string()),
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            },
+        ];
+        let srt = render_srt_unified(&export_utts, 10, 3, 700);
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,200"));
+        assert!(srt.contains(&prev.cues[0].wrapped_jp_text));
+        // Overflow summary records structured metrics non-destructively
+        assert!(prev.overflow_summary.overflow_count >= 1);
+        assert!(prev.overflow_summary.total_overflow_duration_ms > 0);
+        assert_eq!(prev.overflow_summary.items[0].speaker_count, 2);
+        assert!(prev.overflow_summary.items[0].cause_candidates.contains(&"overlapping_speech".to_string()));
+    }
+
+    #[test]
+    fn test_empty_and_whitespace_subtitles_count_as_zero_lines() {
+        let mk = |id: &str, s: u64, e: u64, t: &str, spk: &str| SceneUtterance {
+            id: id.to_string(),
+            start_ms: s,
+            end_ms: e,
+            speaker_id: Some(spk.to_string()),
+            text: t.to_string(),
+            chunk_id: Some(format!("seg-{id}")),
+            asr2_text: None,
+            timestamp_source: Some("forced_alignment".to_string()),
+        };
+        // 3 visible lines + empty cue + whitespace-only cue = 3 lines total (NOT 5!)
+        let utts = vec![
+            mk("u1", 0, 2000, "一\n二\n三", "S1"),
+            mk("u2", 500, 1500, "", "S2"),
+            mk("u3", 500, 1500, "   \n\t  ", "S3"),
+        ];
+        let ov = detect_screen_line_overflows(&utts, 24, 3, 3);
+        assert!(ov.is_empty(), "empty/whitespace cues must count as 0 lines");
+        // Underlying subtitle records are NOT deleted
+        assert_eq!(utts.len(), 3);
+
+        // Source (3 lines) vs Japanese (4 lines) are measured independently
+        let jp_utts = vec![
+            mk("u1", 0, 2000, "一\n二\n三", "S1"),
+            mk("u2", 500, 1500, "四", "S2"),
+            mk("u3", 500, 1500, "   ", "S3"),
+        ];
+        let ov_jp = detect_screen_line_overflows(&jp_utts, 24, 3, 3);
+        assert_eq!(ov_jp.len(), 1);
+        assert_eq!(ov_jp[0].total_lines, 4);
+        assert_eq!(ov_jp[0].speaker_count, 2);
+        assert_eq!(ov_jp[0].utterance_ids, vec!["u1", "u2"]);
     }
 }
