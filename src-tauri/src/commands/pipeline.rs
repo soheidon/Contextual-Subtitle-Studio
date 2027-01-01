@@ -1191,10 +1191,24 @@ fn split_clauses_for_speech_align(text: &str, max_chars: usize) -> Vec<String> {
 const OUTLIER_GAP_MS: u64 = 2_000;
 const OUTLIER_MAX_CLUSTER_TOKENS: usize = 2;
 const OUTLIER_CHAR_DUR_MS: u64 = 160;
+const DRIFT_LEADING_AVG_MS: u64 = 500;
+const DRIFT_TRAILING_MAX_AVG_MS: u64 = 400;
+
+fn cluster_avg_step_ms(tokens: &[AlignTokenDto], start: usize, end: usize) -> u64 {
+    let count = end.saturating_sub(start) as u64;
+    if count == 0 {
+        return 0;
+    }
+    let span = tokens[end - 1].end_ms.saturating_sub(tokens[start].start_ms);
+    span / count
+}
 
 /// Clamp isolated leading/trailing outlier token clusters separated by `>= OUTLIER_GAP_MS`
-/// (e.g. EP03 `seg-0009` where the first character `天` snapped 17.6s ahead of the rest).
-/// Leaves normal tokens (`gap < 2000ms`) and interior pauses completely untouched.
+/// (e.g. EP03 `seg-0009` where the first character `天` snapped 17.6s ahead of the rest),
+/// and also clamp stretched leading drift clusters (`avg >= 500ms/tok`) separated by
+/// `>= OUTLIER_GAP_MS` from a normal-cadence trailing cluster (`avg < 400ms/tok`, e.g.
+/// EP03 `seg-0008` where `阿楚天雄哥哥你` drifted across 60.1–66.86s before `再这样` at 79.42s).
+/// Leaves normal tokens (`gap < 2000ms`), normal pauses, and interior pauses untouched.
 fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
     let n = tokens.len();
     if n < 2 {
@@ -1217,19 +1231,21 @@ fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
         .unwrap_or(0);
     let mut repaired = 0usize;
 
-    if main_idx == 1 {
+    let clamp_leading_small = main_idx == 1 && (clusters[0].1 - clusters[0].0) <= OUTLIER_MAX_CLUSTER_TOKENS;
+    let clamp_leading_drift = clusters.len() == 2
+        && cluster_avg_step_ms(tokens, clusters[0].0, clusters[0].1) >= DRIFT_LEADING_AVG_MS
+        && cluster_avg_step_ms(tokens, clusters[1].0, clusters[1].1) < DRIFT_TRAILING_MAX_AVG_MS;
+    if clamp_leading_small || clamp_leading_drift {
         let (ls, le) = clusters[0];
-        if le - ls <= OUTLIER_MAX_CLUSTER_TOKENS {
-            let anchor_start = tokens[clusters[1].0].start_ms;
-            for (offset, i) in (ls..le).rev().enumerate() {
-                let end_ms = anchor_start
-                    .saturating_sub((offset as u64) * OUTLIER_CHAR_DUR_MS)
-                    .min(anchor_start);
-                let start_ms = end_ms.saturating_sub(OUTLIER_CHAR_DUR_MS);
-                tokens[i].start_ms = start_ms;
-                tokens[i].end_ms = end_ms;
-                repaired += 1;
-            }
+        let anchor_start = tokens[clusters[1].0].start_ms;
+        for (offset, i) in (ls..le).rev().enumerate() {
+            let end_ms = anchor_start
+                .saturating_sub((offset as u64) * OUTLIER_CHAR_DUR_MS)
+                .min(anchor_start);
+            let start_ms = end_ms.saturating_sub(OUTLIER_CHAR_DUR_MS);
+            tokens[i].start_ms = start_ms;
+            tokens[i].end_ms = end_ms;
+            repaired += 1;
         }
     }
     if main_idx == clusters.len() - 2 {
@@ -1387,21 +1403,26 @@ fn align_chunks_with_tokens_and_speakers(
             out.push(utt);
         }
     }
-    // Deduplicate exact-duplicate unresolved cues (same timestamp range & trimmed text),
-    // e.g. EP03 seg-0006/seg-0007 both emitting `unresolved 24.75..24.751 "啊！"`.
+    // Deduplicate exact-duplicate cues:
+    // - any unresolved duplicate with identical (start_ms, end_ms, trimmed text), or
+    // - adjacent exact duplicates regardless of timestamp_source (e.g. `啊！` / `退け！`).
     let mut deduped: Vec<AlignedUtterance> = Vec::with_capacity(out.len());
     for utt in out {
-        if utt.timestamp_source == "unresolved" {
-            let trimmed = utt.text.trim();
-            let dup = deduped.iter().any(|prev| {
+        let trimmed = utt.text.trim();
+        let adj_dup = deduped.last().map_or(false, |prev| {
+            prev.start_ms == utt.start_ms
+                && prev.end_ms == utt.end_ms
+                && prev.text.trim() == trimmed
+        });
+        let unresolved_dup = utt.timestamp_source == "unresolved"
+            && deduped.iter().any(|prev| {
                 prev.timestamp_source == "unresolved"
                     && prev.start_ms == utt.start_ms
                     && prev.end_ms == utt.end_ms
                     && prev.text.trim() == trimmed
             });
-            if dup {
-                continue;
-            }
+        if adj_dup || unresolved_dup {
+            continue;
         }
         deduped.push(utt);
     }
@@ -3263,5 +3284,99 @@ mod outlier_token_tests {
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].start_ms, 24_750);
         assert_eq!(segs[1].start_ms, 151_900);
+    }
+
+    #[test]
+    fn test_align_chunks_clamps_ep03_seg0008_drifted_leading_cluster() {
+        // Real EP03 seg-0008 (22:58 run): 7 leading tokens drifted across 60.1–66.86s
+        // (~965ms/tok) separated by 12.56s from 3 normal-cadence tokens at 79.42–79.98s.
+        let chunks = vec![AlignChunkOutputDto {
+            chunk_id: "seg-0008".into(),
+            start_secs: 59.98,
+            end_secs: 79.98,
+            status: "ok".into(),
+            timestamp_source: "forced_alignment".into(),
+            text: "阿楚，天雄哥哥，你再这样，".into(),
+            tokens: vec![
+                tok("阿", 60_100, 60_220),
+                tok("楚", 60_220, 61_126),
+                tok("天", 62_033, 62_940),
+                tok("雄", 63_846, 64_753),
+                tok("哥", 65_660, 65_900),
+                tok("哥", 65_980, 66_060),
+                tok("你", 66_060, 66_860),
+                tok("再", 79_420, 79_660),
+                tok("这", 79_660, 79_820),
+                tok("样", 79_900, 79_980),
+            ],
+        }];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start_ms, 78_300);
+        assert_eq!(segs[0].end_ms, 79_980);
+        assert_eq!(segs[0].end_ms - segs[0].start_ms, 1_680);
+
+        // Normal 2-clause pause (both clusters < 400ms/tok) must NOT be clamped.
+        let mut normal_pause = vec![
+            tok("我", 10_000, 10_150),
+            tok("先", 10_150, 10_300),
+            tok("走", 10_300, 10_450),
+            tok("了", 10_450, 10_600),
+            tok("你", 13_000, 13_150),
+            tok("留", 13_150, 13_300),
+            tok("下", 13_300, 13_450),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut normal_pause), 0);
+        assert_eq!(normal_pause[0].start_ms, 10_000);
+
+        // Equal-size 3+3 drift cluster (where main_idx == 1) must still be clamped.
+        let mut equal_drift = vec![
+            tok("阿", 60_000, 60_600),
+            tok("楚", 60_600, 61_200),
+            tok("啊", 61_200, 61_800),
+            tok("再", 70_000, 70_160),
+            tok("这", 70_160, 70_320),
+            tok("样", 70_320, 70_480),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut equal_drift), 3);
+        assert_eq!(equal_drift[0].start_ms, 69_520);
+        assert_eq!(equal_drift[2].end_ms, 70_000);
+    }
+
+    #[test]
+    fn test_align_chunks_deduplicates_adjacent_forced_alignment_dups() {
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "seg-0027".into(),
+                start_secs: 252.27,
+                end_secs: 252.50,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "撤！".into(),
+                tokens: vec![tok("撤", 252_270, 252_500)],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0028".into(),
+                start_secs: 252.27,
+                end_secs: 252.50,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "撤！".into(),
+                tokens: vec![tok("撤", 252_270, 252_500)],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0029".into(),
+                start_secs: 255.00,
+                end_secs: 255.30,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "撤！".into(),
+                tokens: vec![tok("撤", 255_000, 255_300)],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start_ms, 252_270);
+        assert_eq!(segs[1].start_ms, 255_000);
     }
 }

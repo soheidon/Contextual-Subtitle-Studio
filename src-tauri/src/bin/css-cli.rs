@@ -2234,11 +2234,44 @@ where
             }
         }
     } else {
-        // Match GUI (batchRunner.ts): never overwrite all cues when segment count diverges.
+        // Mirror GUI applyRealignedSegments: advance cursor for non-target cues too
+        // so repeated text never steals an earlier non-target timestamp.
+        let mut cursor = 0usize;
+        let mut applied = 0usize;
+        for u in aligned_utterances.iter_mut() {
+            let norm = u.text.trim();
+            if !target_set.contains(u.id.as_str()) {
+                if !norm.is_empty() {
+                    if let Some(pos) = realigned[cursor..]
+                        .iter()
+                        .position(|cand| cand.text.trim() == norm)
+                    {
+                        cursor += pos + 1;
+                    }
+                }
+                continue;
+            }
+            if norm.is_empty() {
+                continue;
+            }
+            if let Some(pos) = realigned[cursor..]
+                .iter()
+                .position(|cand| cand.end_ms > cand.start_ms && cand.text.trim() == norm)
+            {
+                let cand = &realigned[cursor + pos];
+                u.start_ms = cand.start_ms;
+                u.end_ms = cand.end_ms;
+                u.speaker_id = cand.speaker_id.clone();
+                u.timestamp_source = cand.timestamp_source.clone();
+                cursor += pos + 1;
+                applied += 1;
+            }
+        }
         eprintln!(
-            "[warning] [realign] 差分再アラインメントの件数が不一致 ({} != {}) のため既存タイムスタンプを保持しました",
+            "[warning] [realign] 差分再アラインメント件数不一致（入力={} / 結果={}）。テキスト一致で {} 件を安全に反映しました",
+            aligned_utterances.len(),
             realigned.len(),
-            aligned_utterances.len()
+            applied
         );
     }
     Ok(target_ids.len())
