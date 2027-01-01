@@ -16,6 +16,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { joinDirPath } from "../../lib/pathUtils";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import { EngineSelector } from "../pipeline/EngineSelector";
+import { RerunStageSelector } from "../pipeline/RerunStageSelector";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { cancelAutoBatch, runAutoBatch, runHandoffReceiveBatch } from "./batchRunner";
@@ -920,6 +921,20 @@ export function AutoBatchPage() {
                 onChange={(checked) => updateSettings({ continueOnError: checked })}
               />
             </div>
+          </div>
+
+          <div style={{ marginTop: 10 }}>
+            <RerunStageSelector
+              value={settings.rerunFromStage ?? "resume"}
+              forceStages={settings.forceRerunStages}
+              disabled={isRunning}
+              onChange={(nextMode, nextForceStages) =>
+                updateSettings({
+                  rerunFromStage: nextMode,
+                  forceRerunStages: nextForceStages,
+                })
+              }
+            />
           </div>
 
           <div

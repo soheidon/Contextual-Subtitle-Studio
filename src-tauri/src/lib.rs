@@ -388,6 +388,7 @@ pub fn run() {
             commands::pipeline::pipeline_select_realign_targets,
             commands::pipeline::pipeline_recover_unresolved_alignments,
             commands::pipeline::pipeline_filter_valid_provisional,
+            commands::pipeline::pipeline_sanitize_handoff_utterances,
             commands::pipeline::pipeline_build_preview_cues,
             commands::pipeline::pipeline_render_subtitles,
             commands::pipeline::pipeline_export_handoff_bundle,

@@ -1178,6 +1178,65 @@ fn split_clauses_for_speech_align(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+const OUTLIER_GAP_MS: u64 = 2_000;
+const OUTLIER_MAX_CLUSTER_TOKENS: usize = 2;
+const OUTLIER_CHAR_DUR_MS: u64 = 160;
+
+/// Clamp isolated leading/trailing outlier token clusters separated by `>= OUTLIER_GAP_MS`
+/// (e.g. EP03 `seg-0009` where the first character `天` snapped 17.6s ahead of the rest).
+/// Leaves normal tokens (`gap < 2000ms`) and interior pauses completely untouched.
+fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
+    let n = tokens.len();
+    if n < 2 {
+        return 0;
+    }
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..n {
+        if tokens[i].start_ms.saturating_sub(tokens[i - 1].end_ms) >= OUTLIER_GAP_MS {
+            clusters.push((start, i));
+            start = i;
+        }
+    }
+    clusters.push((start, n));
+    if clusters.len() < 2 {
+        return 0;
+    }
+    let main_idx = (0..clusters.len())
+        .max_by_key(|&idx| (clusters[idx].1 - clusters[idx].0, idx))
+        .unwrap_or(0);
+    let mut repaired = 0usize;
+
+    if main_idx == 1 {
+        let (ls, le) = clusters[0];
+        if le - ls <= OUTLIER_MAX_CLUSTER_TOKENS {
+            let anchor_start = tokens[clusters[1].0].start_ms;
+            for (offset, i) in (ls..le).rev().enumerate() {
+                let end_ms = anchor_start
+                    .saturating_sub((offset as u64) * OUTLIER_CHAR_DUR_MS)
+                    .min(anchor_start);
+                let start_ms = end_ms.saturating_sub(OUTLIER_CHAR_DUR_MS);
+                tokens[i].start_ms = start_ms;
+                tokens[i].end_ms = end_ms;
+                repaired += 1;
+            }
+        }
+    }
+    if main_idx == clusters.len() - 2 {
+        let (ts, te) = clusters[clusters.len() - 1];
+        if te - ts <= OUTLIER_MAX_CLUSTER_TOKENS {
+            let anchor_end = tokens[clusters[clusters.len() - 2].1 - 1].end_ms;
+            for (offset, i) in (ts..te).enumerate() {
+                let start_ms = anchor_end + (offset as u64) * OUTLIER_CHAR_DUR_MS;
+                tokens[i].start_ms = start_ms;
+                tokens[i].end_ms = start_ms + OUTLIER_CHAR_DUR_MS;
+                repaired += 1;
+            }
+        }
+    }
+    repaired
+}
+
 fn align_chunks_with_tokens_and_speakers(
     chunks: &[AlignChunkOutputDto],
     activities: &[SpeakerActivity],
@@ -1207,6 +1266,9 @@ fn align_chunks_with_tokens_and_speakers(
             continue;
         }
 
+        let mut cleaned_tokens = chunk.tokens.clone();
+        let _repaired = repair_outlier_tokens_in_place(&mut cleaned_tokens);
+
         // Speech-driven splitting inside this chunk only:
         // 1. speaker change  2. silence gap >= pause_threshold_ms  3. sentence punct  4. max_cue_chars
         let mut tok_idx = 0usize;
@@ -1222,8 +1284,8 @@ fn align_chunks_with_tokens_and_speakers(
             let mut end_ms: Option<u64> = None;
             let mut first_speaker: Option<String> = None;
 
-            while tok_idx < chunk.tokens.len() && matched < char_count {
-                let tok = &chunk.tokens[tok_idx];
+            while tok_idx < cleaned_tokens.len() && matched < char_count {
+                let tok = &cleaned_tokens[tok_idx];
                 let tok_chars = tok.text.chars().filter(|c| !is_punct_or_space(*c)).count().max(1);
                 if start_ms.is_none() {
                     start_ms = Some(tok.start_ms);
@@ -2609,6 +2671,28 @@ async fn invoke_scene_llm_backend(
     }
 }
 
+fn resolve_scene_job_dir(
+    work_dir: Option<&str>,
+    audio_path: Option<&str>,
+    job_dir_override: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if let Some(ov) = job_dir_override {
+        let trimmed = ov.trim();
+        if !trimmed.is_empty() && !is_unc_windows_path(trimmed) {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    match (work_dir, audio_path) {
+        (Some(wd), Some(ap))
+            if !wd.trim().is_empty() && !ap.trim().is_empty() && !is_unc_windows_path(wd) =>
+        {
+            let pid = crate::pipeline::job::compute_job_id(std::path::Path::new(ap.trim()));
+            Some(std::path::Path::new(wd.trim()).join("_work").join(pid))
+        }
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn pipeline_run_scene_correction(
     app: tauri::AppHandle,
@@ -2623,19 +2707,20 @@ pub async fn pipeline_run_scene_correction(
     gap_threshold_ms: Option<u64>,
     max_items: Option<usize>,
     resume: Option<bool>,
+    request_max_items: Option<usize>,
+    concurrency: Option<usize>,
+    job_dir_override: Option<String>,
 ) -> Result<crate::pipeline::scene_pipeline::ScenePipelineSummary, String> {
     use tauri::Emitter;
     let mut mapped = utterances;
     if let Some(ref a2) = asr2_segments {
         crate::pipeline::scene_pipeline::map_asr2_to_utterances(&mut mapped, a2);
     }
-    let job_dir = match (work_dir.as_deref(), audio_path.as_deref()) {
-        (Some(wd), Some(ap)) if !wd.trim().is_empty() && !ap.trim().is_empty() && !is_unc_windows_path(wd) => {
-            let pid = crate::pipeline::job::compute_job_id(std::path::Path::new(ap.trim()));
-            Some(std::path::Path::new(wd.trim()).join("_work").join(pid))
-        }
-        _ => None,
-    };
+    let job_dir = resolve_scene_job_dir(
+        work_dir.as_deref(),
+        audio_path.as_deref(),
+        job_dir_override.as_deref(),
+    );
     let app_ref = app.clone();
     let app_evt = app.clone();
     let mode = correction_mode.unwrap_or_else(|| "standard".to_string());
@@ -2644,18 +2729,32 @@ pub async fn pipeline_run_scene_correction(
         background_hint: background_hint.unwrap_or_default(),
     };
     let hints_opt = if hints.is_empty() { None } else { Some(&hints) };
-    crate::pipeline::scene_pipeline::run_scene_llm_pipeline_with_context(
+    let mut profile = crate::pipeline::scene_pipeline::LlmExecutionProfile::for_backend(
+        &llm.backend,
+        llm.provider.as_deref(),
+    );
+    if let Some(m) = max_items {
+        profile.scene_max_items = m.max(1);
+    }
+    if let Some(rm) = request_max_items {
+        profile.request_max_items = rm.max(1);
+    }
+    if let Some(c) = concurrency {
+        profile.concurrency = c.max(1);
+    }
+    let llm_cfg = llm.clone();
+    crate::pipeline::scene_pipeline::run_scene_llm_pipeline_with_profile(
         "correction",
         &mapped,
         job_dir.as_deref(),
         resume.unwrap_or(true),
         gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
-        max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
         &mode,
         hints_opt,
-        |sys, usr| {
+        &profile,
+        move |sys, usr| {
             let a = app_ref.clone();
-            let c = llm.clone();
+            let c = llm_cfg.clone();
             async move { invoke_scene_llm_backend(Some(&a), &c, sys, usr).await }
         },
         |evt| {
@@ -2677,15 +2776,16 @@ pub async fn pipeline_run_scene_translation(
     gap_threshold_ms: Option<u64>,
     max_items: Option<usize>,
     resume: Option<bool>,
+    request_max_items: Option<usize>,
+    concurrency: Option<usize>,
+    job_dir_override: Option<String>,
 ) -> Result<crate::pipeline::scene_pipeline::ScenePipelineSummary, String> {
     use tauri::Emitter;
-    let job_dir = match (work_dir.as_deref(), audio_path.as_deref()) {
-        (Some(wd), Some(ap)) if !wd.trim().is_empty() && !ap.trim().is_empty() && !is_unc_windows_path(wd) => {
-            let pid = crate::pipeline::job::compute_job_id(std::path::Path::new(ap.trim()));
-            Some(std::path::Path::new(wd.trim()).join("_work").join(pid))
-        }
-        _ => None,
-    };
+    let job_dir = resolve_scene_job_dir(
+        work_dir.as_deref(),
+        audio_path.as_deref(),
+        job_dir_override.as_deref(),
+    );
     let app_ref = app.clone();
     let app_evt = app.clone();
     let hints = crate::pipeline::scene_pipeline::SceneContextHints {
@@ -2693,18 +2793,32 @@ pub async fn pipeline_run_scene_translation(
         background_hint: background_hint.unwrap_or_default(),
     };
     let hints_opt = if hints.is_empty() { None } else { Some(&hints) };
-    crate::pipeline::scene_pipeline::run_scene_llm_pipeline_with_context(
+    let mut profile = crate::pipeline::scene_pipeline::LlmExecutionProfile::for_backend(
+        &llm.backend,
+        llm.provider.as_deref(),
+    );
+    if let Some(m) = max_items {
+        profile.scene_max_items = m.max(1);
+    }
+    if let Some(rm) = request_max_items {
+        profile.request_max_items = rm.max(1);
+    }
+    if let Some(c) = concurrency {
+        profile.concurrency = c.max(1);
+    }
+    let llm_cfg = llm.clone();
+    crate::pipeline::scene_pipeline::run_scene_llm_pipeline_with_profile(
         "translation",
         &utterances,
         job_dir.as_deref(),
         resume.unwrap_or(true),
         gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
-        max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
         "standard",
         hints_opt,
-        |sys, usr| {
+        &profile,
+        move |sys, usr| {
             let a = app_ref.clone();
-            let c = llm.clone();
+            let c = llm_cfg.clone();
             async move { invoke_scene_llm_backend(Some(&a), &c, sys, usr).await }
         },
         |evt| {
@@ -2719,6 +2833,12 @@ pub async fn pipeline_run_scene_translation(
 pub struct SceneCompactionResult {
     pub utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
     pub compacted_count: usize,
+    pub target_count: usize,
+    pub remaining_overflow_count: usize,
+    pub target_scene_count: usize,
+    pub skipped_scene_count: usize,
+    pub resumed_scene_count: usize,
+    pub metrics: crate::pipeline::scene_pipeline::SceneExecutionMetrics,
 }
 
 #[tauri::command]
@@ -2732,8 +2852,19 @@ pub async fn pipeline_run_scene_compaction(
     background_hint: Option<String>,
     gap_threshold_ms: Option<u64>,
     max_items: Option<usize>,
+    work_dir: Option<String>,
+    audio_path: Option<String>,
+    resume: Option<bool>,
+    compaction_max_scenes: Option<usize>,
+    concurrency: Option<usize>,
+    job_dir_override: Option<String>,
 ) -> Result<SceneCompactionResult, String> {
     use tauri::Emitter;
+    let job_dir = resolve_scene_job_dir(
+        work_dir.as_deref(),
+        audio_path.as_deref(),
+        job_dir_override.as_deref(),
+    );
     let app_ref = app.clone();
     let app_evt = app.clone();
     let hints = crate::pipeline::scene_pipeline::SceneContextHints {
@@ -2741,16 +2872,32 @@ pub async fn pipeline_run_scene_compaction(
         background_hint: background_hint.unwrap_or_default(),
     };
     let hints_opt = if hints.is_empty() { None } else { Some(&hints) };
-    let (out, compacted_count) = crate::pipeline::scene_pipeline::run_scene_compaction_pipeline_with_context(
+    let mut profile = crate::pipeline::scene_pipeline::LlmExecutionProfile::for_backend(
+        &llm.backend,
+        llm.provider.as_deref(),
+    );
+    if let Some(m) = max_items {
+        profile.scene_max_items = m.max(1);
+    }
+    if let Some(cs) = compaction_max_scenes {
+        profile.compaction_max_scenes = cs.max(1);
+    }
+    if let Some(c) = concurrency {
+        profile.concurrency = c.max(1);
+    }
+    let llm_cfg = llm.clone();
+    let summary = crate::pipeline::scene_pipeline::run_scene_compaction_pipeline_with_profile(
         &utterances,
         source_texts.as_ref(),
+        job_dir.as_deref(),
+        resume.unwrap_or(true),
         max_cps.unwrap_or(4.0),
         gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
-        max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
         hints_opt,
-        |sys, usr| {
+        &profile,
+        move |sys, usr| {
             let a = app_ref.clone();
-            let c = llm.clone();
+            let c = llm_cfg.clone();
             async move { invoke_scene_llm_backend(Some(&a), &c, sys, usr).await }
         },
         |evt| {
@@ -2759,8 +2906,14 @@ pub async fn pipeline_run_scene_compaction(
     )
     .await?;
     Ok(SceneCompactionResult {
-        utterances: out,
-        compacted_count,
+        utterances: summary.utterances,
+        compacted_count: summary.compacted_count,
+        target_count: summary.target_count,
+        remaining_overflow_count: summary.remaining_overflow_count,
+        target_scene_count: summary.target_scene_count,
+        skipped_scene_count: summary.skipped_scene_count,
+        resumed_scene_count: summary.resumed_scene_count,
+        metrics: summary.metrics,
     })
 }
 
@@ -2871,6 +3024,13 @@ pub fn pipeline_filter_valid_provisional(
 }
 
 #[tauri::command]
+pub fn pipeline_sanitize_handoff_utterances(
+    utterances: Vec<crate::pipeline::scene_pipeline::SceneUtterance>,
+) -> crate::pipeline::scene_pipeline::HandoffSanitizeResult {
+    crate::pipeline::scene_pipeline::sanitize_handoff_utterances(&utterances)
+}
+
+#[tauri::command]
 pub fn pipeline_build_preview_cues(
     inputs: Vec<crate::pipeline::scene_pipeline::PreviewCueInput>,
     jp_max_chars: Option<usize>,
@@ -2950,4 +3110,59 @@ pub fn pipeline_list_handoff_bundles(
         return Err("ハンドオフフォルダが空です。".to_string());
     }
     crate::pipeline::handoff::list_handoff_bundles(std::path::Path::new(trimmed))
+}
+
+#[cfg(test)]
+mod outlier_token_tests {
+    use super::*;
+
+    fn tok(text: &str, start_ms: u64, end_ms: u64) -> AlignTokenDto {
+        AlignTokenDto {
+            text: text.to_string(),
+            start_ms,
+            end_ms,
+        }
+    }
+
+    #[test]
+    fn test_repair_outlier_tokens_clamps_ep03_seg0009_and_preserves_normal() {
+        // Real EP03 seg-0009: `天` snapped 17.6s ahead of `雄哥你再这样`.
+        let mut tokens = vec![
+            tok("天", 60_300, 60_460),
+            tok("雄", 78_060, 78_140),
+            tok("哥", 78_460, 78_780),
+            tok("你", 79_100, 79_420),
+            tok("再", 79_420, 79_660),
+            tok("这", 79_660, 79_820),
+            tok("样", 79_900, 79_980),
+        ];
+        let repaired = repair_outlier_tokens_in_place(&mut tokens);
+        assert_eq!(repaired, 1);
+        assert_eq!(tokens[0].start_ms, 77_900);
+        assert_eq!(tokens[0].end_ms, 78_060);
+        // Main cluster remains untouched.
+        assert_eq!(tokens[1].start_ms, 78_060);
+        assert_eq!(tokens[6].end_ms, 79_980);
+
+        // Trailing single outlier token separated by >= 2s.
+        let mut trailing = vec![
+            tok("你", 10_000, 10_200),
+            tok("好", 10_220, 10_400),
+            tok("吗", 10_420, 10_600),
+            tok("啊", 18_000, 18_160),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut trailing), 1);
+        assert_eq!(trailing[3].start_ms, 10_600);
+        assert_eq!(trailing[3].end_ms, 10_760);
+
+        // Normal speech (< 2s gap) must remain untouched.
+        let mut normal = vec![
+            tok("你", 1_000, 1_200),
+            tok("好", 1_800, 2_000),
+            tok("啊", 2_500, 2_700),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut normal), 0);
+        assert_eq!(normal[0].start_ms, 1_000);
+        assert_eq!(normal[2].end_ms, 2_700);
+    }
 }

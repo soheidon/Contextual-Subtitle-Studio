@@ -10,15 +10,15 @@ use contextual_subtitle_studio_lib::commands::transcribe::get_audio_duration_sec
 use contextual_subtitle_studio_lib::pipeline::handoff::{
     load_handoff_bundle, write_handoff_bundle, HandoffAsrPayload, HandoffExportRequest,
 };
-use contextual_subtitle_studio_lib::pipeline::job::compute_job_id;
+use contextual_subtitle_studio_lib::pipeline::job::{compute_job_id, RerunFromStage};
 use contextual_subtitle_studio_lib::pipeline::scene_pipeline::{
     apply_outputs_non_mutating, detect_screen_line_overflows,
     filter_valid_utterances_for_provisional, map_asr2_to_utterances,
     recover_unresolved_with_audio_evidence, render_ass_unified, render_srt_unified,
-    run_scene_compaction_pipeline_with_context, run_scene_llm_pipeline_with_context,
-    select_realign_target_ids, validate_render_utterances, write_unresolved_report,
-    Asr2SegmentRef, AudioChunkWindow, CleanupPolicy, SceneContextHints, SceneItemOutput,
-    SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS, DEFAULT_SCENE_MAX_ITEMS,
+    run_scene_compaction_pipeline_with_profile, run_scene_llm_pipeline_with_profile,
+    sanitize_handoff_utterances, select_realign_target_ids, validate_render_utterances,
+    write_unresolved_report, Asr2SegmentRef, AudioChunkWindow, CleanupPolicy, LlmExecutionProfile,
+    SceneContextHints, SceneItemOutput, SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -245,6 +245,18 @@ struct RunArgs {
     /// Speaker count hint
     #[arg(long, default_value = "auto")]
     num_speakers: String,
+
+    /// Which stage to force-rerun from: resume | all | alignment | correction | translation | compaction
+    #[arg(long, default_value = "resume")]
+    rerun_from: String,
+
+    /// Comma-separated stages to force-rerun individually (e.g. "alignment,correction")
+    #[arg(long)]
+    force_stages: Option<String>,
+
+    /// Max utterances packed into a single LLM request batch (defaults: Ollama=12, CLI/API=240)
+    #[arg(long)]
+    batch_size: Option<usize>,
 
     /// Pause threshold (ms) for subtitle splitting
     #[arg(long, default_value_t = 450)]
@@ -1049,8 +1061,76 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             asr2_text = a2.text.clone();
             asr2_segments = a2.segments.clone();
         }
-        aligned_utterances = b.aligned.clone();
+        let raw_scene_utts = build_scene_utterances(&b.aligned);
+        let sanitized = sanitize_handoff_utterances(&raw_scene_utts);
+        if !sanitized.dropped_invalid_ids.is_empty() || sanitized.reordered_count > 0 {
+            log_event(
+                args.log_format,
+                false,
+                "warning",
+                "handoff",
+                &format!(
+                    "ハンドオフ発話を事前整形しました: 0ms/不正時刻除外={} 件 (ids={:?}), 開始時刻逆転整列={} 件, 有効={} 件",
+                    sanitized.dropped_invalid_ids.len(),
+                    sanitized.dropped_invalid_ids,
+                    sanitized.reordered_count,
+                    sanitized.utterances.len(),
+                ),
+            );
+        }
+        if sanitized.utterances.is_empty() {
+            log_event(
+                args.log_format,
+                false,
+                "error",
+                "handoff",
+                "ハンドオフバンドルに有効な時刻（end > start）を持つ発話が 0 件のため処理を中断しました。",
+            );
+            return ExitCode::from(2);
+        }
+        aligned_utterances = sanitized
+            .utterances
+            .into_iter()
+            .map(|u| AlignedUtterance {
+                id: u.id,
+                start_ms: u.start_ms,
+                end_ms: u.end_ms,
+                speaker_id: u.speaker_id,
+                text: u.text,
+                timestamp_source: u
+                    .timestamp_source
+                    .unwrap_or_else(|| "unresolved".to_string()),
+            })
+            .collect();
     }
+
+    let rerun_from = match args.rerun_from.trim().to_ascii_lowercase().as_str() {
+        "all" => RerunFromStage::All,
+        "alignment" => RerunFromStage::Alignment,
+        "correction" => RerunFromStage::Correction,
+        "translation" => RerunFromStage::Translation,
+        "compaction" => RerunFromStage::Compaction,
+        _ => RerunFromStage::Resume,
+    };
+    let force_stages_set: Option<std::collections::HashSet<String>> = args
+        .force_stages
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<std::collections::HashSet<String>>()
+        })
+        .filter(|set| !set.is_empty());
+    let effective_resume = |stage: &str| {
+        if !plan.resume {
+            return false;
+        }
+        if let Some(ref set) = force_stages_set {
+            return !set.contains(&stage.to_ascii_lowercase());
+        }
+        rerun_from.should_resume_stage(stage)
+    };
 
     if plan.stages.contains(&PipelineStageArg::Asr1) {
         log_event(args.log_format, args.quiet, "info", "asr_1", &format!("実行開始: {}", args.engine1));
@@ -1067,7 +1147,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 output_formats: Some(vec!["json".to_string()]),
                 work_dir: Some(plan.work_dir.to_string_lossy().to_string()),
                 batch_size: args.batch1,
-                resume: Some(plan.resume),
+                resume: Some(effective_resume("asr_1")),
                 stage_slot: Some("asr_1".to_string()),
                 compute_mode: "gpu".to_string(),
                 default_output_dir: output_dir_default.clone(),
@@ -1109,7 +1189,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 output_formats: Some(vec!["json".to_string()]),
                 work_dir: Some(plan.work_dir.to_string_lossy().to_string()),
                 batch_size: args.batch2,
-                resume: Some(plan.resume),
+                resume: Some(effective_resume("asr_2")),
                 stage_slot: Some("asr_2".to_string()),
                 compute_mode: "gpu".to_string(),
                 default_output_dir: output_dir_default.clone(),
@@ -1179,7 +1259,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             Some(plan.work_dir.to_string_lossy().to_string()),
             Some(plan.job_id.clone()),
             segs_opt,
-            Some(plan.resume),
+            Some(effective_resume("alignment")),
         )
         .await
         {
@@ -1311,16 +1391,35 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             let model_s = model.to_string();
             let effort = args.correction_effort.clone();
             let reasoning = args.correction_reasoning.clone();
-            match run_scene_llm_pipeline_with_context(
+            let mut corr_profile =
+                LlmExecutionProfile::for_backend(&backend, provider.as_deref());
+            if let Some(bs) = args.batch_size {
+                corr_profile.request_max_items = bs.max(1);
+            }
+            log_event(
+                args.log_format,
+                args.quiet,
+                "info",
+                "correction",
+                &format!(
+                    "実行プロファイル: backend={} scene_max={} req_max={} concurrency={} prompt_cap={}",
+                    backend,
+                    corr_profile.scene_max_items,
+                    corr_profile.request_max_items,
+                    corr_profile.concurrency,
+                    corr_profile.max_prompt_chars,
+                ),
+            );
+            match run_scene_llm_pipeline_with_profile(
                 "correction",
                 &scene_utts,
                 Some(&plan.job_dir),
-                plan.resume,
+                effective_resume("correction"),
                 DEFAULT_SCENE_GAP_MS,
-                DEFAULT_SCENE_MAX_ITEMS,
                 "standard",
                 context_hints_opt,
-                |sys, usr| {
+                &corr_profile,
+                move |sys, usr| {
                     let b = backend.clone();
                     let p = provider.clone();
                     let m = model_s.clone();
@@ -1360,6 +1459,25 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             .await
             {
                 Ok(summary) => {
+                    log_event(
+                        args.log_format,
+                        args.quiet,
+                        "info",
+                        "correction",
+                        &format!(
+                            "補正完了: scenes={}/{} resumed={} batches={} requests={} splits={} missing_retries={} rl_backoff={} elapsed_ms={} llm_wait_ms={}",
+                            summary.completed_scenes,
+                            summary.total_scenes,
+                            summary.resumed_scenes,
+                            summary.metrics.batch_count,
+                            summary.metrics.request_count,
+                            summary.metrics.split_retry_count,
+                            summary.metrics.missing_retry_count,
+                            summary.metrics.rate_limit_backoff_count,
+                            summary.metrics.elapsed_ms,
+                            summary.metrics.total_llm_wait_ms,
+                        ),
+                    );
                     if plan.from_handoff.is_some() {
                         let mut changed = 0usize;
                         for u in aligned_utterances.iter_mut() {
@@ -1459,16 +1577,35 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             let model_s = model.to_string();
             let effort = args.translation_effort.clone();
             let reasoning = args.translation_reasoning.clone();
-            match run_scene_llm_pipeline_with_context(
+            let mut trans_profile =
+                LlmExecutionProfile::for_backend(&backend, provider.as_deref());
+            if let Some(bs) = args.batch_size {
+                trans_profile.request_max_items = bs.max(1);
+            }
+            log_event(
+                args.log_format,
+                args.quiet,
+                "info",
+                "translation",
+                &format!(
+                    "実行プロファイル: backend={} scene_max={} req_max={} concurrency={} prompt_cap={}",
+                    backend,
+                    trans_profile.scene_max_items,
+                    trans_profile.request_max_items,
+                    trans_profile.concurrency,
+                    trans_profile.max_prompt_chars,
+                ),
+            );
+            match run_scene_llm_pipeline_with_profile(
                 "translation",
                 &scene_utts,
                 Some(&plan.job_dir),
-                plan.resume,
+                effective_resume("translation"),
                 DEFAULT_SCENE_GAP_MS,
-                DEFAULT_SCENE_MAX_ITEMS,
                 "standard",
                 context_hints_opt,
-                |sys, usr| {
+                &trans_profile,
+                move |sys, usr| {
                     let b = backend.clone();
                     let p = provider.clone();
                     let m = model_s.clone();
@@ -1508,6 +1645,25 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             .await
             {
                 Ok(summary) => {
+                    log_event(
+                        args.log_format,
+                        args.quiet,
+                        "info",
+                        "translation",
+                        &format!(
+                            "翻訳完了: scenes={}/{} resumed={} batches={} requests={} splits={} missing_retries={} rl_backoff={} elapsed_ms={} llm_wait_ms={}",
+                            summary.completed_scenes,
+                            summary.total_scenes,
+                            summary.resumed_scenes,
+                            summary.metrics.batch_count,
+                            summary.metrics.request_count,
+                            summary.metrics.split_retry_count,
+                            summary.metrics.missing_retry_count,
+                            summary.metrics.rate_limit_backoff_count,
+                            summary.metrics.elapsed_ms,
+                            summary.metrics.total_llm_wait_ms,
+                        ),
+                    );
                     let mut jp_utts = apply_outputs_non_mutating(&scene_utts, &summary.outputs);
                     if shared_cfg.max_cps > 0.0 {
                         let c_model = args
@@ -1527,14 +1683,33 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                             .iter()
                             .map(|u| (u.id.clone(), u.text.clone()))
                             .collect();
-                        if let Ok((compacted, cnt)) = run_scene_compaction_pipeline_with_context(
+                        let c_profile = LlmExecutionProfile::for_backend(
+                            &c_backend,
+                            c_provider.as_deref(),
+                        );
+                        log_event(
+                            args.log_format,
+                            args.quiet,
+                            "info",
+                            "compaction",
+                            &format!(
+                                "CPS コンパクト化プロファイル: backend={} scenes_per_req={} concurrency={} prompt_cap={}",
+                                c_backend,
+                                c_profile.compaction_max_scenes,
+                                c_profile.concurrency,
+                                c_profile.max_prompt_chars,
+                            ),
+                        );
+                        match run_scene_compaction_pipeline_with_profile(
                             &jp_utts,
                             Some(&src_map),
+                            Some(&plan.job_dir),
+                            effective_resume("compaction"),
                             shared_cfg.max_cps,
                             DEFAULT_SCENE_GAP_MS,
-                            DEFAULT_SCENE_MAX_ITEMS,
                             context_hints_opt,
-                            |sys, usr| {
+                            &c_profile,
+                            move |sys, usr| {
                                 let b = c_backend.clone();
                                 let p = c_provider.clone();
                                 let m = c_model.clone();
@@ -1550,24 +1725,52 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                                     "info",
                                     "compaction",
                                     &format!(
-                                        "scene {}/{}: {}",
-                                        evt.scene_index, evt.scene_total, evt.status
+                                        "scene {}/{}: {} (resumed={}, fallback={})",
+                                        evt.scene_index,
+                                        evt.scene_total,
+                                        evt.status,
+                                        evt.resumed,
+                                        evt.fallback_count
                                     ),
                                 );
                             },
                         )
                         .await
                         {
-                            if cnt > 0 {
+                            Ok(c_summary) => {
                                 log_event(
                                     args.log_format,
                                     args.quiet,
                                     "info",
                                     "compaction",
-                                    &format!("CPS コンパクト化完了: {cnt} 件圧縮"),
+                                    &format!(
+                                        "CPS コンパクト化完了: compacted={}/{} remaining_overflow={} target_scenes={} skipped_scenes={} resumed={} batches={} requests={} splits={} retries={} rl_backoff={} elapsed_ms={} llm_wait_ms={}",
+                                        c_summary.compacted_count,
+                                        c_summary.target_count,
+                                        c_summary.remaining_overflow_count,
+                                        c_summary.target_scene_count,
+                                        c_summary.skipped_scene_count,
+                                        c_summary.resumed_scene_count,
+                                        c_summary.metrics.batch_count,
+                                        c_summary.metrics.request_count,
+                                        c_summary.metrics.split_retry_count,
+                                        c_summary.metrics.missing_retry_count,
+                                        c_summary.metrics.rate_limit_backoff_count,
+                                        c_summary.metrics.elapsed_ms,
+                                        c_summary.metrics.total_llm_wait_ms,
+                                    ),
+                                );
+                                jp_utts = c_summary.utterances;
+                            }
+                            Err(e) => {
+                                log_event(
+                                    args.log_format,
+                                    false,
+                                    "warning",
+                                    "compaction",
+                                    &format!("CPS コンパクト化に失敗したため翻訳結果をそのまま使用します: {e}"),
                                 );
                             }
-                            jp_utts = compacted;
                         }
                     }
                     translated_utterances = jp_utts
@@ -2148,6 +2351,7 @@ mod tests {
                 text: "原来的台词".to_string(),
                 fell_back_to_original: false,
                 reason: None,
+                untranslated: false,
             },
         );
         let unchanged_res = apply_correction_and_realign_if_changed(
@@ -2169,6 +2373,7 @@ mod tests {
                 text: "修正后的台词".to_string(),
                 fell_back_to_original: false,
                 reason: None,
+                untranslated: false,
             },
         );
         let changed_res = apply_correction_and_realign_if_changed(
@@ -2213,6 +2418,7 @@ mod tests {
                 text: "第二句改".to_string(),
                 fell_back_to_original: false,
                 reason: None,
+                untranslated: false,
             },
         );
         let err_res = apply_correction_and_realign_if_changed(

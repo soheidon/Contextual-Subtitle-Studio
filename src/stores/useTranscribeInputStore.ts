@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { AlignedUtterance } from "../features/pipeline/types";
+import type { RerunnableStageId } from "../features/pipeline/RerunStageSelector";
 
 export type TranscribeMode = "single" | "dual";
 export type CorrectionMode = "minimal" | "conservative" | "standard" | "moderate" | "aggressive";
@@ -95,6 +96,7 @@ interface TranscribeInputState {
   correctionMode: CorrectionMode;
   outputDir: string;
   handoffDir: string;
+  forceRerunStages: RerunnableStageId[];
   outputFileName: string;
   includeDate: boolean;
   includeEngine: boolean;
@@ -121,6 +123,7 @@ interface TranscribeInputState {
   setCorrectionMode: (mode: CorrectionMode) => void;
   setOutputDir: (dir: string) => void;
   setHandoffDir: (dir: string) => void;
+  setForceRerunStages: (stages: RerunnableStageId[]) => void;
   setOutputFileName: (name: string) => void;
   setIncludeDate: (v: boolean) => void;
   setIncludeEngine: (v: boolean) => void;
@@ -159,6 +162,7 @@ const INITIAL_STATE = {
       return "";
     }
   })(),
+  forceRerunStages: [] as RerunnableStageId[],
   outputFileName: "",
   includeDate: true,
   includeEngine: true,
@@ -196,6 +200,7 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
     }
     set({ handoffDir });
   },
+  setForceRerunStages: (forceRerunStages) => set({ forceRerunStages }),
   setOutputFileName: (outputFileName) => set({ outputFileName }),
   setIncludeDate: (includeDate) => set({ includeDate }),
   setIncludeEngine: (includeEngine) => set({ includeEngine }),

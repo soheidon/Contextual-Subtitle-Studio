@@ -433,6 +433,61 @@ impl StageId {
     }
 }
 
+/// Shared rerun-from-stage selector used identically by Individual GUI, Auto Batch GUI, and CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RerunFromStage {
+    /// Reuse existing completed caches wherever valid (default).
+    #[default]
+    Resume,
+    /// Force-rerun every stage from scratch.
+    All,
+    /// Reuse ASR1/ASR2 caches and force-rerun alignment and downstream stages.
+    Alignment,
+    /// Reuse ASR/alignment caches and force-rerun correction and downstream stages.
+    Correction,
+    /// Reuse ASR/alignment/correction caches and force-rerun translation and downstream stages.
+    Translation,
+    /// Reuse translation caches and force-rerun compaction and subtitle export only.
+    Compaction,
+}
+
+impl RerunFromStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::All => "all",
+            Self::Alignment => "alignment",
+            Self::Correction => "correction",
+            Self::Translation => "translation",
+            Self::Compaction => "compaction",
+        }
+    }
+
+    /// Returns true if the given stage (`asr_1`, `asr_2`, `alignment`, `correction`,
+    /// `translation`, `compaction`, `export`) may reuse its existing cached artifacts.
+    pub fn should_resume_stage(self, stage: &str) -> bool {
+        let rank = match stage.trim().to_ascii_lowercase().as_str() {
+            "asr_1" | "asr_2" => 1,
+            "alignment" => 2,
+            "correction" => 3,
+            "translation" => 4,
+            "compaction" => 5,
+            "export" => 6,
+            _ => return true,
+        };
+        let threshold = match self {
+            Self::Resume => return true,
+            Self::All => return false,
+            Self::Alignment => 2,
+            Self::Correction => 3,
+            Self::Translation => 4,
+            Self::Compaction => 5,
+        };
+        rank < threshold
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageStatus {
@@ -946,5 +1001,28 @@ mod tests {
         let edit_path = save_manual_edit(&pdir, "canonical_overrides", r#"{"seg-1":"修正済み"}"#).unwrap();
         assert!(edit_path.exists());
         assert!(edit_path.to_string_lossy().contains("manual_edits"));
+    }
+
+    #[test]
+    fn test_rerun_from_stage_should_resume_matrix() {
+        assert!(RerunFromStage::Resume.should_resume_stage("asr_1"));
+        assert!(RerunFromStage::Resume.should_resume_stage("compaction"));
+        assert!(!RerunFromStage::All.should_resume_stage("asr_1"));
+        assert!(!RerunFromStage::All.should_resume_stage("compaction"));
+
+        assert!(RerunFromStage::Alignment.should_resume_stage("asr_1"));
+        assert!(!RerunFromStage::Alignment.should_resume_stage("alignment"));
+        assert!(!RerunFromStage::Alignment.should_resume_stage("correction"));
+
+        assert!(RerunFromStage::Correction.should_resume_stage("alignment"));
+        assert!(!RerunFromStage::Correction.should_resume_stage("correction"));
+        assert!(!RerunFromStage::Correction.should_resume_stage("translation"));
+
+        assert!(RerunFromStage::Translation.should_resume_stage("correction"));
+        assert!(!RerunFromStage::Translation.should_resume_stage("translation"));
+        assert!(!RerunFromStage::Translation.should_resume_stage("compaction"));
+
+        assert!(RerunFromStage::Compaction.should_resume_stage("translation"));
+        assert!(!RerunFromStage::Compaction.should_resume_stage("compaction"));
     }
 }

@@ -9,6 +9,7 @@ import {
   runSharedSceneCompaction,
   runSharedSceneCorrection,
   runSharedSceneTranslation,
+  sanitizeSharedHandoffUtterances,
   selectSharedRealignTargets,
   type Asr2SegmentRefDto,
   type SceneUtteranceDto,
@@ -18,6 +19,7 @@ import { joinDirPath, resolveFinalOutputDirs, type FinalOutputDest, type TempFil
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { sanitizeOutputTag, type BatchAutoSettings } from "./batchSettings";
+import { shouldResumeStage } from "../pipeline/RerunStageSelector";
 import {
   useAutoBatchStore,
   type AsrChunkProgress,
@@ -396,7 +398,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             numSpeakers: "auto",
             outputFormats: ["json"],
             workDir,
-            resume: true,
+            resume: shouldResumeStage(settings.rerunFromStage, "asr_1", settings.forceRerunStages),
             stageSlot: "asr_1",
           },
         );
@@ -430,7 +432,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               numSpeakers: "auto",
               outputFormats: ["json"],
               workDir,
-              resume: true,
+              resume: shouldResumeStage(settings.rerunFromStage, "asr_2", settings.forceRerunStages),
               stageSlot: "asr_2",
             },
           );
@@ -461,7 +463,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
           language: localLang,
           workDir,
           segments: anchor.segments.length > 0 ? anchor.segments : undefined,
-          resume: true,
+          resume: shouldResumeStage(settings.rerunFromStage, "alignment", settings.forceRerunStages),
         });
         let cues = aligned.segments ?? [];
         finishStage("alignment");
@@ -557,7 +559,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             correctionMode: settings.correctionMode,
             glossaryHint: dictContent || undefined,
             backgroundHint: bgContent || undefined,
-            resume: true,
+            resume: shouldResumeStage(settings.rerunFromStage, "correction", settings.forceRerunStages),
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
               setStage(
@@ -619,7 +621,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               language: localLang,
               workDir,
               segments: realignSegs,
-              resume: true,
+              resume: shouldResumeStage(settings.rerunFromStage, "alignment", settings.forceRerunStages),
             });
             if (realigned.segments && realigned.segments.length === cues.length) {
               cues = cues.map((c, idx) => {
@@ -735,7 +737,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             audioPath: video.path,
             glossaryHint: dictContent || undefined,
             backgroundHint: bgContent || undefined,
-            resume: true,
+            resume: shouldResumeStage(settings.rerunFromStage, "translation", settings.forceRerunStages),
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
               setStage(
@@ -781,6 +783,9 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               sourceTexts: srcMap,
               llm: settings.compactEngine,
               maxCps: settings.maxCps,
+              workDir,
+              audioPath: video.path,
+              resume: shouldResumeStage(settings.rerunFromStage, "compaction", settings.forceRerunStages),
               glossaryHint: dictContent || undefined,
               backgroundHint: bgContent || undefined,
               onProgress: (evt) => {
@@ -1100,35 +1105,56 @@ export async function runHandoffReceiveBatch(
         const rawTag = sanitizeOutputTag(settings.outputTag).replace(/\.\./g, "") || sanitizeOutputTag(bundle.manifest.outputTag).replace(/\.\./g, "");
         const tagSuffix = rawTag ? `_${rawTag}` : "";
         const outDir = joinDirPath(bundle.bundleDir, "output");
+        const receiveJobDir = joinDirPath(bundle.bundleDir, "_work");
         const endLingerSecs = Math.max(0, Math.min(2, settings.endLingerSecs));
         const mediaDurationSecs = bundle.manifest.durationSecs ?? null;
 
-        let cues: AlignedUtterance[] = bundle.aligned ?? [];
+        const rawCues: AlignedUtterance[] = bundle.aligned ?? [];
         const secondarySegs: Asr2SegmentRefDto[] = bundle.asr2?.segments ?? [];
 
-        if (settings.enableLlmCorrection && cues.length > 0) {
-          setStage("correction", "原語 LLM 補正", `${cues.length} 件を補正中...`, null);
+        // Pre-sanitize handoff timestamps BEFORE running LLM correction so invalid 0ms cues
+        // or start-time inversions never waste LLM time and fail at export.
+        let exportUtts: SceneUtteranceDto[] = [];
+        if (rawCues.length > 0) {
+          const sanitized = await sanitizeSharedHandoffUtterances(toSceneUtterances(rawCues));
+          if (sanitized.droppedInvalidIds.length > 0 || sanitized.reorderedCount > 0) {
+            const previewIds = sanitized.droppedInvalidIds.slice(0, 10).join(", ");
+            addLog(
+              "warning",
+              LOG_TAG,
+              `${label} ハンドオフ発話を事前整形しました: 0ms/不正時刻除外=${sanitized.droppedInvalidIds.length} 件${previewIds ? ` (${previewIds}${sanitized.droppedInvalidIds.length > 10 ? " ..." : ""})` : ""}, 開始時刻逆転整列=${sanitized.reorderedCount} 件, 有効=${sanitized.utterances.length} 件`,
+            );
+          }
+          if (sanitized.utterances.length === 0) {
+            throw new Error("ハンドオフバンドルに有効な時刻（end > start）を持つ発話が 0 件です。");
+          }
+          exportUtts = sanitized.utterances;
+        }
+
+        if (settings.enableLlmCorrection && exportUtts.length > 0) {
+          setStage("correction", "原語 LLM 補正", `${exportUtts.length} 件を補正中...`, null);
           const corrSummary = await runSharedSceneCorrection({
-            utterances: toSceneUtterances(cues),
+            utterances: exportUtts,
             asr2Segments: secondarySegs,
             llm: settings.correctionEngine,
+            jobDirOverride: receiveJobDir,
             correctionMode: settings.correctionMode,
             glossaryHint: dictContent || undefined,
             backgroundHint: bgContent || undefined,
-            resume: true,
+            resume: shouldResumeStage(settings.rerunFromStage, "correction", settings.forceRerunStages),
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
               setStage("correction", "原語 LLM 補正", `場面 ${evt.sceneIndex}/${evt.sceneTotal}`, pct);
             },
           });
           let changedCount = 0;
-          cues = cues.map((c) => {
-            const out = corrSummary.outputs[c.id];
-            if (out && out.text !== c.text) {
+          exportUtts = exportUtts.map((u) => {
+            const out = corrSummary.outputs[u.id];
+            if (out && out.text !== u.text) {
               changedCount += 1;
-              return { ...c, text: out.text };
+              return { ...u, text: out.text };
             }
-            return c;
+            return u;
           });
           finishStage("correction");
           if (changedCount > 0) {
@@ -1136,8 +1162,6 @@ export async function runHandoffReceiveBatch(
           }
         }
         if (signal.aborted) break;
-
-        const exportUtts = toSceneUtterances(cues);
 
         if (settings.saveSourceSubtitle && exportUtts.length > 0) {
           setStage("save_source", "原語字幕を保存中", outDir, 50);
@@ -1177,9 +1201,10 @@ export async function runHandoffReceiveBatch(
           const transSummary = await runSharedSceneTranslation({
             utterances: exportUtts,
             llm: settings.translationEngine,
+            jobDirOverride: receiveJobDir,
             glossaryHint: dictContent || undefined,
             backgroundHint: bgContent || undefined,
-            resume: true,
+            resume: shouldResumeStage(settings.rerunFromStage, "translation", settings.forceRerunStages),
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
               setStage("translation", "日本語翻訳", `場面 ${evt.sceneIndex}/${evt.sceneTotal}`, pct);
@@ -1206,6 +1231,8 @@ export async function runHandoffReceiveBatch(
               sourceTexts: srcMap,
               llm: settings.compactEngine,
               maxCps: settings.maxCps,
+              jobDirOverride: receiveJobDir,
+              resume: shouldResumeStage(settings.rerunFromStage, "compaction", settings.forceRerunStages),
               glossaryHint: dictContent || undefined,
               backgroundHint: bgContent || undefined,
               onProgress: (evt) => {

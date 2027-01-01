@@ -1,4 +1,9 @@
 import type { EngineSelection } from "../pipeline/EngineSelector";
+import {
+  deriveForceStagesFromMode,
+  type RerunFromStage,
+  type RerunnableStageId,
+} from "../pipeline/RerunStageSelector";
 import type { CorrectionMode, TranscribeMode } from "../../stores/useTranscribeInputStore";
 
 export type HandoffMode = "local_full" | "handoff_export" | "handoff_receive";
@@ -32,6 +37,8 @@ export interface BatchAutoSettings {
   jpMaxLines: number;
   endLingerSecs: number;
   continueOnError: boolean;
+  rerunFromStage: RerunFromStage;
+  forceRerunStages?: RerunnableStageId[];
   outputTag: string;
   handoffMode: HandoffMode;
   handoffEnabled: boolean;
@@ -88,6 +95,8 @@ export const DEFAULT_BATCH_SETTINGS: BatchAutoSettings = {
   jpMaxLines: 3,
   endLingerSecs: 0.7,
   continueOnError: true,
+  rerunFromStage: "resume",
+  forceRerunStages: [],
   outputTag: "",
   handoffMode: "local_full",
   handoffEnabled: false,
@@ -154,9 +163,18 @@ export function loadBatchSettings(): BatchAutoSettings {
         ? parsed.stopAfterHandoff
         : true
       : true;
+    const rerunFromStage: RerunFromStage =
+      typeof parsed.rerunFromStage === "string"
+        ? (parsed.rerunFromStage as RerunFromStage)
+        : DEFAULT_BATCH_SETTINGS.rerunFromStage;
+    const forceRerunStages: RerunnableStageId[] = Array.isArray(parsed.forceRerunStages)
+      ? parsed.forceRerunStages
+      : deriveForceStagesFromMode(rerunFromStage);
     return {
       ...DEFAULT_BATCH_SETTINGS,
       ...parsed,
+      rerunFromStage,
+      forceRerunStages,
       handoffMode,
       handoffEnabled,
       handoffDir: typeof parsed.handoffDir === "string" ? parsed.handoffDir : "",
@@ -259,6 +277,7 @@ export function buildCssCliCommand(params: {
       if (c.model) rArgs.push("--correction-model", c.model);
       if (c.effort) rArgs.push("--correction-effort", c.effort);
       if (c.reasoning) rArgs.push("--correction-reasoning", c.reasoning);
+      if (c.batchSize && c.batchSize > 0) rArgs.push("--batch-size", String(c.batchSize));
     }
     if (!settings.enableTranslation || !settings.saveJapaneseSubtitle) {
       rArgs.push("--skip-translation");
@@ -275,6 +294,11 @@ export function buildCssCliCommand(params: {
         if (comp.provider) rArgs.push("--compact-provider", comp.provider);
         if (comp.model) rArgs.push("--compact-model", comp.model);
       }
+    }
+    if (settings.forceRerunStages && settings.forceRerunStages.length > 0) {
+      rArgs.push("--force-stages", settings.forceRerunStages.join(","));
+    } else if (settings.rerunFromStage && settings.rerunFromStage !== "resume") {
+      rArgs.push("--rerun-from", settings.rerunFromStage);
     }
     rArgs.push("--resume", "true");
     return `${cdPrefix}${rArgs.join(" ")}`;
@@ -305,6 +329,11 @@ export function buildCssCliCommand(params: {
   }
   if (params.outputDest && !isHandoffOnly) {
     args.push("--output-dest", params.outputDest);
+  }
+  if (settings.forceRerunStages && settings.forceRerunStages.length > 0) {
+    args.push("--force-stages", settings.forceRerunStages.join(","));
+  } else if (settings.rerunFromStage && settings.rerunFromStage !== "resume") {
+    args.push("--rerun-from", settings.rerunFromStage);
   }
   const cleanup = params.cleanupPolicy === "after_export" ? "after_export" : "never";
   args.push("--cleanup", cleanup);

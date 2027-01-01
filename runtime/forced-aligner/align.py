@@ -25,6 +25,67 @@ import numpy as np
 import soundfile as sf
 
 MAX_SINGLE_PASS_SECS = 150.0
+OUTLIER_GAP_MS = 2000
+OUTLIER_MAX_CLUSTER_TOKENS = 2
+OUTLIER_CHAR_DUR_MS = 160
+
+
+def repair_outlier_tokens(tokens: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Clamp isolated leading/trailing outlier token clusters separated by >= OUTLIER_GAP_MS.
+
+    Example: EP03 `seg-0009` ("天雄哥，你再这样，") where `天` snapped 17.6s before `雄哥你再这样`.
+    Only moves small edge clusters (1-2 tokens) adjacent to the dominant cluster; interior pauses
+    and normal speech (< OUTLIER_GAP_MS) are never modified.
+    """
+    n = len(tokens)
+    if n < 2:
+        return tokens, 0
+
+    out = [dict(t) for t in tokens]
+    # Build contiguous clusters split where gap >= OUTLIER_GAP_MS
+    clusters: list[tuple[int, int]] = []
+    start = 0
+    for i in range(1, n):
+        gap = int(out[i]["startMs"]) - int(out[i - 1]["endMs"])
+        if gap >= OUTLIER_GAP_MS:
+            clusters.append((start, i))
+            start = i
+    clusters.append((start, n))
+
+    if len(clusters) < 2:
+        return out, 0
+
+    main_idx = max(range(len(clusters)), key=lambda idx: (clusters[idx][1] - clusters[idx][0], idx))
+    repaired = 0
+
+    # Clamp small leading outlier cluster immediately before main cluster.
+    if main_idx == 1:
+        ls, le = clusters[0]
+        if (le - ls) <= OUTLIER_MAX_CLUSTER_TOKENS:
+            anchor_start = int(out[clusters[1][0]]["startMs"])
+            for offset, i in enumerate(reversed(range(ls, le)), start=1):
+                end_ms = min(anchor_start, max(0, anchor_start - (offset - 1) * OUTLIER_CHAR_DUR_MS))
+                start_ms = max(0, end_ms - OUTLIER_CHAR_DUR_MS)
+                out[i]["startMs"] = start_ms
+                out[i]["endMs"] = end_ms
+                out[i]["interpolated"] = True
+                out[i]["timestampSource"] = "estimated"
+                repaired += 1
+
+    # Clamp small trailing outlier cluster immediately after main cluster.
+    if main_idx == len(clusters) - 2:
+        ts, te = clusters[-1]
+        if (te - ts) <= OUTLIER_MAX_CLUSTER_TOKENS:
+            anchor_end = int(out[clusters[-2][1] - 1]["endMs"])
+            for offset, i in enumerate(range(ts, te)):
+                start_ms = anchor_end + offset * OUTLIER_CHAR_DUR_MS
+                out[i]["startMs"] = start_ms
+                out[i]["endMs"] = start_ms + OUTLIER_CHAR_DUR_MS
+                out[i]["interpolated"] = True
+                out[i]["timestampSource"] = "estimated"
+                repaired += 1
+
+    return out, repaired
 
 
 def interpolate_zero_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -118,7 +179,14 @@ def align_one_segment(
                 }
             )
     tokens = interpolate_zero_tokens(raw_tokens)
+    tokens, outlier_repaired = repair_outlier_tokens(tokens)
     interpolated_count = sum(1 for t in tokens if t.get("interpolated"))
+    if outlier_repaired > 0:
+        print(
+            f"[INFO] Clamped {outlier_repaired} outlier token(s) for text={text!r}",
+            file=sys.stderr,
+            flush=True,
+        )
     # Shift relative chunk times to absolute episode timeline.
     for tok in tokens:
         tok["startMs"] += offset_ms

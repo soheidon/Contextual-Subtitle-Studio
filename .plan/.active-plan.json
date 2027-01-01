@@ -1,26 +1,26 @@
 {
-  "last_updated_unix": 1798775722,
+  "last_updated_unix": 1798798289,
   "role_assignments": {},
   "surfaces": {
-    "codex": {
-      "active_slot_id": "primary",
-      "active_plan_path": ".plan/v0.9.0.md",
-      "slots": {
-        "primary": ".plan/v0.9.0.md"
-      },
-      "canonical_repo_root": "\\\\?\\C:\\Users\\Sohei\\dev\\Contextual-Subtitle-Studio",
-      "project_id": "proj_7b916b7d32367e18",
-      "registry_synced_unix": 1798775722
-    },
     "antigravity": {
       "active_slot_id": "primary",
-      "active_plan_path": ".plan/v0.9.0.md",
+      "active_plan_path": ".plan/v0.10.0.md",
       "slots": {
-        "primary": ".plan/v0.9.0.md"
+        "primary": ".plan/v0.10.0.md"
       },
       "canonical_repo_root": "\\\\?\\C:\\Users\\Sohei\\dev\\Contextual-Subtitle-Studio",
       "project_id": "proj_7b916b7d32367e18",
-      "registry_synced_unix": 1798775718
+      "registry_synced_unix": 1798798289
+    },
+    "codex": {
+      "active_slot_id": "primary",
+      "active_plan_path": ".plan/v0.10.0.md",
+      "slots": {
+        "primary": ".plan/v0.10.0.md"
+      },
+      "canonical_repo_root": "\\\\?\\C:\\Users\\Sohei\\dev\\Contextual-Subtitle-Studio",
+      "project_id": "proj_7b916b7d32367e18",
+      "registry_synced_unix": 1798798284
     }
   }
 }

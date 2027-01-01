@@ -15,6 +15,27 @@ export interface EngineSelection {
   model: string;
   effort: string;
   reasoning: ReasoningToggle;
+  batchSize?: number;
+}
+
+export const CLI_API_BATCH_SIZE_OPTIONS = [
+  30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390, 420, 450, 480,
+];
+
+export const OLLAMA_BATCH_SIZE_OPTIONS = [6, 12, 18, 24, 30];
+
+export function getDefaultBatchSize(backend: EngineBackendKind): number {
+  return backend === "ollama" ? 12 : 240;
+}
+
+export function getBatchSizeOptions(backend: EngineBackendKind): number[] {
+  return backend === "ollama" ? OLLAMA_BATCH_SIZE_OPTIONS : CLI_API_BATCH_SIZE_OPTIONS;
+}
+
+export function getDefaultConcurrency(backend: EngineBackendKind): number {
+  if (backend === "api") return 3;
+  if (backend === "cli") return 2;
+  return 1;
 }
 
 interface ProviderCapabilities {
@@ -261,6 +282,7 @@ export function EngineSelector({
         model: ollamaOptions[0]?.id ?? "",
         effort: "medium",
         reasoning: "off",
+        batchSize: getDefaultBatchSize("ollama"),
       });
       return;
     }
@@ -280,6 +302,7 @@ export function EngineSelector({
       model: savedModel || caps.defaultModel || caps.models[0]?.id || "default",
       effort: savedEffort || caps.defaultEffort || caps.efforts?.[1]?.id || caps.efforts?.[0]?.id || "medium",
       reasoning: nextBackend === "api" ? savedReasoning : (caps.defaultReasoning ?? "off"),
+      batchSize: getDefaultBatchSize(nextBackend),
     });
   };
 
@@ -444,6 +467,46 @@ export function EngineSelector({
             </label>
           )}
         </>
+      )}
+
+      <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11, color: "var(--on-surface-variant)" }}>
+        <span>バッチ</span>
+        <select
+          className="form-input"
+          aria-label={`${labelPrefix}バッチサイズ`}
+          value={value.batchSize ?? getDefaultBatchSize(value.backend)}
+          disabled={disabled}
+          onChange={(e) => onChange({ ...value, batchSize: Number(e.target.value) })}
+          style={{ width: "auto", minWidth: 84 }}
+        >
+          {getBatchSizeOptions(value.backend).map((sz) => (
+            <option key={sz} value={sz}>
+              {sz}発話
+            </option>
+          ))}
+        </select>
+      </label>
+      <span
+        style={{
+          fontSize: 11,
+          color: "var(--on-surface-variant)",
+          padding: "4px 6px",
+          whiteSpace: "nowrap",
+        }}
+        title="シーン境界を維持してバッチを構成します（理論最大同時処理 = バッチ × 並列数）"
+      >
+        並列{getDefaultConcurrency(value.backend)} / 最大{(value.batchSize ?? getDefaultBatchSize(value.backend)) * getDefaultConcurrency(value.backend)}
+      </span>
+      {(value.batchSize ?? getDefaultBatchSize(value.backend)) !== getDefaultBatchSize(value.backend) && (
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={disabled}
+          onClick={() => onChange({ ...value, batchSize: getDefaultBatchSize(value.backend) })}
+          style={{ fontSize: 11, padding: "4px 8px" }}
+        >
+          初期値
+        </button>
       )}
     </div>
   );

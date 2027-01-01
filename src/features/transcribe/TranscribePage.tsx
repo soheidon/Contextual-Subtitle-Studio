@@ -12,6 +12,7 @@ import { getPipelineAutoSettings } from "../../lib/pipelineAutoSettings";
 import { InputFileCard } from "./InputFileCard";
 import { ProjectPipelinePanel } from "./ProjectPipelinePanel";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
+import { RerunStageSelector, shouldResumeStage } from "../pipeline/RerunStageSelector";
 import {
   buildOutputBaseName,
   useTranscribeInputStore,
@@ -94,6 +95,7 @@ interface EngineRunOptions {
   outputFormats: OutputFormat[];
   workDir?: string;
   stageSlot?: "asr_1" | "asr_2";
+  resume?: boolean;
 }
 
 interface EngineRunResult {
@@ -120,6 +122,7 @@ async function runSingleEngine(
         outputFormats: opts.outputFormats,
         workDir: opts.workDir,
         stageSlot: opts.stageSlot,
+        resume: opts.resume ?? true,
       },
     );
     if (!res.ok) throw new Error(res.message || "ローカルASRに失敗しました");
@@ -209,6 +212,8 @@ export function TranscribePage() {
   const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
   const handoffDir = useTranscribeInputStore((s) => s.handoffDir);
   const setHandoffDir = useTranscribeInputStore((s) => s.setHandoffDir);
+  const forceRerunStages = useTranscribeInputStore((s) => s.forceRerunStages);
+  const setForceRerunStages = useTranscribeInputStore((s) => s.setForceRerunStages);
   const setResult1 = useTranscribeInputStore((s) => s.setLastResult1);
   const setAlignedSegments = useTranscribeInputStore((s) => s.setAlignedSegments);
   const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
@@ -432,7 +437,11 @@ export function TranscribePage() {
       let segs2: TranscriptDocument["segments"] = [];
       if (onlySlot === "asr_1") {
         setStatusMessage(`ASR 1 のみ再実行中: ${opt1.label}`);
-        const res1 = await runSingleEngine(opt1, audioPath, { ...runOpts, stageSlot: "asr_1" });
+        const res1 = await runSingleEngine(opt1, audioPath, {
+          ...runOpts,
+          stageSlot: "asr_1",
+          resume: shouldResumeStage(undefined, "asr_1", forceRerunStages),
+        });
         text1 = res1.text;
         segs1 = res1.segments;
         setResult1(text1);
@@ -440,7 +449,11 @@ export function TranscribePage() {
         setSegments(segs1);
       } else if (onlySlot === "asr_2") {
         setStatusMessage(`ASR 2 のみ再実行中: ${opt2.label}`);
-        const res2 = await runSingleEngine(opt2, audioPath, { ...runOpts, stageSlot: "asr_2" });
+        const res2 = await runSingleEngine(opt2, audioPath, {
+          ...runOpts,
+          stageSlot: "asr_2",
+          resume: shouldResumeStage(undefined, "asr_2", forceRerunStages),
+        });
         text2 = res2.text;
         segs2 = res2.segments;
         setResult2(text2);
@@ -466,7 +479,11 @@ export function TranscribePage() {
         }
         setSegments(anchorEngine === "2" ? segs2 : segs1);
       } else if (mode === "single") {
-        const res1 = await runSingleEngine(opt1, audioPath, runOpts);
+        const res1 = await runSingleEngine(opt1, audioPath, {
+          ...runOpts,
+          stageSlot: "asr_1",
+          resume: shouldResumeStage(undefined, "asr_1", forceRerunStages),
+        });
         text1 = res1.text;
         segs1 = res1.segments;
         setResult1(text1);
@@ -474,13 +491,21 @@ export function TranscribePage() {
       } else {
         // VRAM 16GB 制約対応: 並列実行 (Promise.all) を避け、ASR 1 → ASR 2 の順に逐次実行する。
         setStatusMessage(`デュアル文字起こし実行中 (1/2): ${opt1.label}`);
-        const res1 = await runSingleEngine(opt1, audioPath, { ...runOpts, stageSlot: "asr_1" });
+        const res1 = await runSingleEngine(opt1, audioPath, {
+          ...runOpts,
+          stageSlot: "asr_1",
+          resume: shouldResumeStage(undefined, "asr_1", forceRerunStages),
+        });
         text1 = res1.text;
         segs1 = res1.segments;
         setResult1(text1);
 
         setStatusMessage(`デュアル文字起こし実行中 (2/2): ${opt2.label}`);
-        const res2 = await runSingleEngine(opt2, audioPath, { ...runOpts, stageSlot: "asr_2" });
+        const res2 = await runSingleEngine(opt2, audioPath, {
+          ...runOpts,
+          stageSlot: "asr_2",
+          resume: shouldResumeStage(undefined, "asr_2", forceRerunStages),
+        });
         text2 = res2.text;
         segs2 = res2.segments;
         setResult2(text2);
@@ -1037,6 +1062,16 @@ export function TranscribePage() {
         )}
         {error && <p className="transcribe-error-msg">{error}</p>}
 
+        {/* Per-stage force-rerun toggle pills */}
+        <section className="section-card" aria-label="やり直す工程を選択">
+          <RerunStageSelector
+            value="resume"
+            forceStages={forceRerunStages}
+            disabled={running || handoffRunning}
+            onChange={(_nextMode, nextForceStages) => setForceRerunStages(nextForceStages)}
+          />
+        </section>
+
         {/* Google Drive Handoff Export */}
         <section className="section-card" aria-label="クラウド引き渡しモード（ハンドオフ）">
           <div className="section-header">
@@ -1109,7 +1144,7 @@ export function TranscribePage() {
                           text: anchorText,
                           language: normalizeLocalLanguageCode(language),
                           workDir: workDir?.trim() || undefined,
-                          resume: true,
+                          resume: shouldResumeStage(undefined, "alignment", forceRerunStages),
                         },
                       );
                       segs = aligned.segments ?? [];

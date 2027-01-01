@@ -24,9 +24,174 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SCENE_GAP_MS: u64 = 2000;
 pub const DEFAULT_SCENE_MAX_ITEMS: usize = 12;
+
+/// Backend-specific LLM execution profile separating scene segmentation from
+/// LLM request batching, bounded concurrency, and automatic split-on-failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmExecutionProfile {
+    /// Max utterances per persisted logical scene artifact (`scene-XXXX.json`).
+    pub scene_max_items: usize,
+    /// Max utterances packed into a single LLM request across one or more scenes.
+    pub request_max_items: usize,
+    /// Max target-bearing scenes packed into a single compaction LLM request.
+    pub compaction_max_scenes: usize,
+    /// Max concurrent in-flight LLM requests.
+    pub concurrency: usize,
+    /// Whether to split a multi-scene request batch in half on JSON/duplicate failure.
+    pub auto_split_on_failure: bool,
+    /// Soft upper bound on estimated prompt characters (system + user) per request.
+    pub max_prompt_chars: usize,
+    /// Hard upper bound on prompt characters (e.g. CLI arg length / model context guard).
+    #[serde(default = "default_hard_prompt_chars")]
+    pub hard_prompt_chars: usize,
+    /// Base backoff duration (ms) when rate limiting is detected.
+    pub rate_limit_backoff_ms: u64,
+}
+
+fn default_hard_prompt_chars() -> usize {
+    64_000
+}
+
+impl Default for LlmExecutionProfile {
+    fn default() -> Self {
+        Self::ollama()
+    }
+}
+
+impl LlmExecutionProfile {
+    pub fn ollama() -> Self {
+        Self {
+            scene_max_items: DEFAULT_SCENE_MAX_ITEMS,
+            request_max_items: 12,
+            compaction_max_scenes: 1,
+            concurrency: 1,
+            auto_split_on_failure: true,
+            max_prompt_chars: 12_000,
+            hard_prompt_chars: 16_000,
+            rate_limit_backoff_ms: 1_000,
+        }
+    }
+
+    pub fn cli(provider: Option<&str>) -> Self {
+        let is_agy = provider
+            .map(|p| {
+                let low = p.trim().to_ascii_lowercase();
+                low.contains("agy") || low.contains("antigravity")
+            })
+            .unwrap_or(false);
+        Self {
+            scene_max_items: DEFAULT_SCENE_MAX_ITEMS,
+            request_max_items: 240,
+            compaction_max_scenes: 20,
+            concurrency: 2,
+            auto_split_on_failure: true,
+            // `agy --print=...` passes the prompt via CLI args on Windows;
+            // keep the prompt length conservatively below command-line limits.
+            max_prompt_chars: if is_agy { 10_000 } else { 48_000 },
+            hard_prompt_chars: if is_agy { 24_000 } else { 64_000 },
+            rate_limit_backoff_ms: 1_500,
+        }
+    }
+
+    pub fn api() -> Self {
+        Self {
+            scene_max_items: DEFAULT_SCENE_MAX_ITEMS,
+            request_max_items: 240,
+            compaction_max_scenes: 20,
+            concurrency: 3,
+            auto_split_on_failure: true,
+            max_prompt_chars: 80_000,
+            hard_prompt_chars: 120_000,
+            rate_limit_backoff_ms: 1_500,
+        }
+    }
+
+    pub fn for_backend(backend: &str, provider: Option<&str>) -> Self {
+        match backend.trim().to_ascii_lowercase().as_str() {
+            "cli" => Self::cli(provider),
+            "api" => Self::api(),
+            _ => Self::ollama(),
+        }
+    }
+}
+
+/// Optional cache-key identity capturing backend, model, reasoning, prompt version,
+/// and dictionary/background hashes so stale artifacts are automatically invalidated
+/// without invalidating on batch-size or concurrency changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneCacheIdentity {
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+    #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
+    pub prompt_version: String,
+}
+
+impl SceneCacheIdentity {
+    pub fn digest_into(&self, hasher: &mut Sha256, context: Option<&SceneContextHints>) {
+        hasher.update(format!("backend:{}\n", self.backend.trim()).as_bytes());
+        hasher.update(format!("provider:{}\n", self.provider.trim()).as_bytes());
+        hasher.update(format!("model:{}\n", self.model.trim()).as_bytes());
+        hasher.update(format!("effort:{}\n", self.effort.trim()).as_bytes());
+        hasher.update(format!("reasoning:{}\n", self.reasoning.trim()).as_bytes());
+        hasher.update(format!("prompt_v:{}\n", self.prompt_version.trim()).as_bytes());
+        if let Some(ctx) = context {
+            hasher.update(format!("glossary:{}\n", ctx.glossary_hint.trim()).as_bytes());
+            hasher.update(format!("background:{}\n", ctx.background_hint.trim()).as_bytes());
+        }
+    }
+}
+
+/// Execution and retry timing metrics captured for each scene pipeline phase.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneExecutionMetrics {
+    pub request_count: usize,
+    pub batch_count: usize,
+    pub split_retry_count: usize,
+    pub missing_retry_count: usize,
+    pub rate_limit_backoff_count: usize,
+    pub elapsed_ms: u64,
+    pub total_llm_wait_ms: u64,
+    #[serde(default)]
+    pub configured_batch_size: usize,
+    #[serde(default)]
+    pub max_utterances_in_batch: usize,
+    #[serde(default)]
+    pub max_scenes_in_batch: usize,
+    #[serde(default)]
+    pub fallback_count: usize,
+    #[serde(default)]
+    pub cache_hit_count: usize,
+    #[serde(default)]
+    pub cps_overflow_count: usize,
+    #[serde(default)]
+    pub batch_limit_reasons: Vec<String>,
+}
+
+/// Non-destructive CPS diagnostics separating hard overflows from short-cue 4-char floor allowances.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpsDiagnostics {
+    pub overflow_before_count: usize,
+    pub overflow_after_count: usize,
+    pub short_cue_floor_applied_count: usize,
+}
 
 /// Unified transient cleanup policy (independent of local vs UNC paths).
 /// Only direct-child `*.tmp` files are deleted under `after_export`.
@@ -423,6 +588,9 @@ pub struct SceneItemOutput {
     pub reason: Option<String>,
     #[serde(default)]
     pub fell_back_to_original: bool,
+    /// True when translation failed and `text` still holds source-language fallback text.
+    #[serde(default)]
+    pub untranslated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,6 +630,8 @@ pub struct ScenePipelineSummary {
     pub fallback_ids: Vec<String>,
     pub ignored_unknown_ids: Vec<String>,
     pub outputs: BTreeMap<String, SceneItemOutput>,
+    #[serde(default)]
+    pub metrics: SceneExecutionMetrics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -798,6 +968,206 @@ pub fn build_scene_translation_prompts_with_context(
     (system_prompt, user_prompt)
 }
 
+/// A request batch packs one or more logical scenes into a single LLM request
+/// while preserving each scene's identity for per-scene artifact persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneRequestBatch {
+    pub scenes: Vec<SceneBatch>,
+}
+
+impl SceneRequestBatch {
+    pub fn total_items(&self) -> usize {
+        self.scenes.iter().map(|s| s.items.len()).sum()
+    }
+}
+
+pub fn build_batch_scene_prompts(
+    phase: &str,
+    scenes: &[SceneBatch],
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
+) -> (String, String) {
+    let is_translation = phase == "translation";
+    if scenes.len() == 1 {
+        let s = &scenes[0];
+        return if is_translation {
+            build_scene_translation_prompts_with_context(s.scene_index, &s.items, context)
+        } else {
+            build_scene_correction_prompts_with_context(
+                s.scene_index,
+                &s.items,
+                correction_mode,
+                context,
+            )
+        };
+    }
+
+    let mut system_prompt = if is_translation {
+        "あなたはドラマ字幕の日本語翻訳者です。\n\
+         以下に複数の連続した場面（scene_index で区分）のセリフを JSON で渡します。\n\
+         同じ scene_index に属する会話の流れを踏まえて自然な日本語字幕に翻訳し、すべての発話 ID（id）と件数を必ず維持してください。\n\
+         固有名詞（人名・地名・称号・組織名）は辞書・背景情報（glossary_hint / background_hint）の表記を最優先にし、中国語の人名・地名を安易にカタカナ化せず漢字表記を維持してください。\n\
+         話者の性別・一人称（私・俺・僕・あたし等）は辞書・背景情報と文脈に従い、根拠なく「俺」などの強い男性一人称を女性話者や不明話者に使わないでください。\n\
+         空・相槌・ノイズ発話に対して直前セリフの訳を流用しないでください。\n\
+         必ず次の JSON 形式のみで返してください:\n\
+         {\"items\": [{\"id\": \"seg-000001\", \"translated_text\": \"日本語訳\"}]}"
+            .to_string()
+    } else {
+        format!(
+            "あなたはドラマ字幕の原語校正者です。\n\
+             修正幅: {correction_mode}\n\
+             以下に複数の連続した場面（scene_index で区分）のセリフを JSON で渡します。\n\
+             発話 ID（id）と件数を必ず維持し、原語のまま校正してください（日本語への翻訳は禁止）。\n\
+             asr2 は同音異義語・固有名詞確認の参考です。必ず current の 1 発話分のみを校正し、asr2 に含まれる前後の別セリフを取り込んで文を膨張させないでください。\n\
+             辞書・背景情報（glossary_hint / background_hint）が渡されている場合は固有名詞・人名・地名の表記を最優先で統一してください。\n\
+             必ず次の JSON 形式のみで返してください:\n\
+             {{\"items\": [{{\"id\": \"seg-000001\", \"corrected_text\": \"修正後の原語テキスト\", \"reason\": \"修正理由を日本語1文で\"}}]}}"
+        )
+    };
+    append_context_hints(&mut system_prompt, context);
+
+    let mut payload_items: Vec<serde_json::Value> = Vec::new();
+    let mut scene_indices: Vec<usize> = Vec::with_capacity(scenes.len());
+    for scene in scenes {
+        scene_indices.push(scene.scene_index);
+        for u in &scene.items {
+            if is_translation {
+                payload_items.push(serde_json::json!({
+                    "scene_index": scene.scene_index,
+                    "id": u.id,
+                    "speaker": u.speaker_id.as_deref().unwrap_or("unknown"),
+                    "source": u.text,
+                }));
+            } else {
+                let mut obj = serde_json::json!({
+                    "scene_index": scene.scene_index,
+                    "id": u.id,
+                    "speaker": u.speaker_id.as_deref().unwrap_or("unknown"),
+                    "current": u.text,
+                });
+                if let Some(ref a2) = u.asr2_text {
+                    if !a2.trim().is_empty() {
+                        obj["asr2"] = serde_json::Value::String(a2.clone());
+                    }
+                }
+                payload_items.push(obj);
+            }
+        }
+    }
+
+    let user_prompt = serde_json::to_string_pretty(&serde_json::json!({
+        "scene_indices": scene_indices,
+        "items": payload_items,
+    }))
+    .unwrap_or_default();
+    (system_prompt, user_prompt)
+}
+
+/// Estimate prompt size in characters for batching decisions.
+fn estimate_scene_batch_prompt_chars(
+    phase: &str,
+    scenes: &[SceneBatch],
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
+) -> usize {
+    let (sys, usr) = build_batch_scene_prompts(phase, scenes, correction_mode, context);
+    sys.chars().count() + usr.chars().count()
+}
+
+/// Pack logical scenes into request batches honoring `request_max_items`,
+/// `max_prompt_chars`, and `hard_prompt_chars`. Returns both batches and the
+/// limit reasons (`"items"`, `"prompt_chars"`, `"hard_limit"`) that triggered splits.
+pub fn group_scenes_into_request_batches_with_reasons(
+    phase: &str,
+    scenes: &[SceneBatch],
+    profile: &LlmExecutionProfile,
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
+) -> (Vec<SceneRequestBatch>, Vec<String>) {
+    if scenes.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let max_items = profile.request_max_items.max(1);
+    let max_chars = profile.max_prompt_chars.max(2_000);
+    let hard_chars = profile.hard_prompt_chars.max(max_chars);
+    let mut batches: Vec<SceneRequestBatch> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut current: Vec<SceneBatch> = Vec::new();
+    let mut current_items = 0usize;
+
+    for scene in scenes {
+        if !current.is_empty() {
+            let next_items = current_items + scene.items.len();
+            let exceeds_items = next_items > max_items;
+            let mut exceeds_hard = false;
+            let exceeds_chars = if exceeds_items {
+                false
+            } else {
+                let mut candidate = current.clone();
+                candidate.push(scene.clone());
+                let est = estimate_scene_batch_prompt_chars(
+                    phase,
+                    &candidate,
+                    correction_mode,
+                    context,
+                );
+                if est > hard_chars {
+                    exceeds_hard = true;
+                    true
+                } else {
+                    est > max_chars
+                }
+            };
+            if exceeds_items || exceeds_chars {
+                let reason = if exceeds_items {
+                    "items"
+                } else if exceeds_hard {
+                    "hard_limit"
+                } else {
+                    "prompt_chars"
+                };
+                if !reasons.iter().any(|r| r == reason) {
+                    reasons.push(reason.to_string());
+                }
+                batches.push(SceneRequestBatch {
+                    scenes: std::mem::take(&mut current),
+                });
+                current_items = 0;
+            }
+        }
+        current_items += scene.items.len();
+        current.push(scene.clone());
+    }
+
+    if !current.is_empty() {
+        batches.push(SceneRequestBatch { scenes: current });
+    }
+    (batches, reasons)
+}
+
+/// Pack logical scenes into request batches honoring both `request_max_items` and
+/// `max_prompt_chars`. A single scene larger than the limit is kept as its own batch.
+pub fn group_scenes_into_request_batches(
+    phase: &str,
+    scenes: &[SceneBatch],
+    profile: &LlmExecutionProfile,
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
+) -> Vec<SceneRequestBatch> {
+    group_scenes_into_request_batches_with_reasons(phase, scenes, profile, correction_mode, context).0
+}
+
+fn is_rate_limit_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("rate-limit")
+        || low.contains("too many requests")
+        || low.contains("quota exceeded")
+        || low.contains("resource_exhausted")
+}
+
 /// Strictly validate an LLM JSON response strictly by `id`.
 /// Never falls back to array index or line numbers.
 pub fn validate_scene_json_response(
@@ -872,6 +1242,7 @@ pub fn validate_scene_json_response(
                 text: text_val.to_string(),
                 reason,
                 fell_back_to_original: false,
+                untranslated: false,
             },
         );
     }
@@ -1018,6 +1389,7 @@ where
         fallback_ids: Vec::new(),
         ignored_unknown_ids: Vec::new(),
         outputs: BTreeMap::new(),
+        metrics: SceneExecutionMetrics::default(),
     };
 
     for scene in &scenes {
@@ -1189,6 +1561,7 @@ where
                         text: u.text.clone(),
                         reason: Some("補正後の異常膨張を検出したため元テキストを保持".to_string()),
                         fell_back_to_original: true,
+                        untranslated: false,
                     });
                 } else {
                     final_items.push(item);
@@ -1199,6 +1572,7 @@ where
                     text: u.text.clone(),
                     reason: Some("フォールバック（元テキスト保持）".to_string()),
                     fell_back_to_original: true,
+                    untranslated: is_translation,
                 });
             }
         }
@@ -1241,6 +1615,808 @@ where
         });
     }
 
+    Ok(summary)
+}
+
+#[derive(Debug, Default)]
+struct BatchProcessOutcome {
+    artifacts: Vec<SceneArtifact>,
+    request_count: usize,
+    split_retry_count: usize,
+    missing_retry_count: usize,
+    rate_limit_backoff_count: usize,
+    total_llm_wait_ms: u64,
+}
+
+impl BatchProcessOutcome {
+    fn merge(&mut self, other: BatchProcessOutcome) {
+        self.artifacts.extend(other.artifacts);
+        self.request_count += other.request_count;
+        self.split_retry_count += other.split_retry_count;
+        self.missing_retry_count += other.missing_retry_count;
+        self.rate_limit_backoff_count += other.rate_limit_backoff_count;
+        self.total_llm_wait_ms += other.total_llm_wait_ms;
+    }
+}
+
+fn build_scene_artifacts_from_accepted(
+    phase: &str,
+    scenes: &[SceneBatch],
+    accepted: &mut BTreeMap<String, SceneItemOutput>,
+    ignored_unknown_ids: &[String],
+) -> Vec<SceneArtifact> {
+    let is_translation = phase == "translation";
+    let mut artifacts = Vec::with_capacity(scenes.len());
+
+    for (idx, scene) in scenes.iter().enumerate() {
+        let mut final_items: Vec<SceneItemOutput> = Vec::with_capacity(scene.items.len());
+        let mut fallback_ids: Vec<String> = Vec::new();
+        let mut status = SceneBatchStatus::Completed;
+
+        for u in &scene.items {
+            if let Some(item) = accepted.remove(&u.id) {
+                if !is_translation && is_correction_bloated(&u.text, &item.text) {
+                    fallback_ids.push(u.id.clone());
+                    status = SceneBatchStatus::PartialFallback;
+                    final_items.push(SceneItemOutput {
+                        id: u.id.clone(),
+                        text: u.text.clone(),
+                        reason: Some("補正後の異常膨張を検出したため元テキストを保持".to_string()),
+                        fell_back_to_original: true,
+                        untranslated: false,
+                    });
+                } else {
+                    final_items.push(item);
+                }
+            } else {
+                fallback_ids.push(u.id.clone());
+                status = SceneBatchStatus::PartialFallback;
+                final_items.push(SceneItemOutput {
+                    id: u.id.clone(),
+                    text: u.text.clone(),
+                    reason: Some(if is_translation {
+                        "翻訳失敗（未翻訳・原語テキスト保持）".to_string()
+                    } else {
+                        "フォールバック（元テキスト保持）".to_string()
+                    }),
+                    fell_back_to_original: true,
+                    untranslated: is_translation,
+                });
+            }
+        }
+
+        // Attach batch-level unknown IDs to the first scene once so they are not duplicated in summary.
+        let unknown_for_scene = if idx == 0 {
+            ignored_unknown_ids.to_vec()
+        } else {
+            Vec::new()
+        };
+
+        artifacts.push(SceneArtifact {
+            scene_index: scene.scene_index,
+            scene_id: scene.scene_id.clone(),
+            scene_ids_hash: scene.scene_ids_hash.clone(),
+            status,
+            items: final_items,
+            fallback_ids,
+            ignored_unknown_ids: unknown_for_scene,
+        });
+    }
+
+    artifacts
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LlmCallOutcome {
+    Raw(String),
+    RateLimitExhausted(String),
+    BackendError(String),
+}
+
+async fn invoke_llm_with_rate_limit_guard<F, Fut>(
+    call_llm: &F,
+    sys: String,
+    usr: String,
+    base_backoff_ms: u64,
+    rate_limit_cap: &AtomicUsize,
+    serial_gate: &tokio::sync::Mutex<()>,
+    outcome: &mut BatchProcessOutcome,
+) -> LlmCallOutcome
+where
+    F: Fn(String, String) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    let _serial_guard = if rate_limit_cap.load(Ordering::Acquire) <= 1 {
+        Some(serial_gate.lock().await)
+    } else {
+        None
+    };
+
+    let t0 = Instant::now();
+    outcome.request_count += 1;
+    match call_llm(sys.clone(), usr.clone()).await {
+        Ok(raw) => {
+            outcome.total_llm_wait_ms += t0.elapsed().as_millis() as u64;
+            LlmCallOutcome::Raw(raw)
+        }
+        Err(err) => {
+            outcome.total_llm_wait_ms += t0.elapsed().as_millis() as u64;
+            if is_rate_limit_error(&err) {
+                outcome.rate_limit_backoff_count += 1;
+                // Dynamically reduce effective concurrency down to 1 on rate limit.
+                rate_limit_cap.store(1, Ordering::Release);
+                let _retry_serial_guard = if _serial_guard.is_none() {
+                    Some(serial_gate.lock().await)
+                } else {
+                    None
+                };
+                let wait_ms = base_backoff_ms.max(10);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                let t1 = Instant::now();
+                outcome.request_count += 1;
+                match call_llm(sys, usr).await {
+                    Ok(raw) => {
+                        outcome.total_llm_wait_ms += t1.elapsed().as_millis() as u64;
+                        LlmCallOutcome::Raw(raw)
+                    }
+                    Err(err2) => {
+                        outcome.total_llm_wait_ms += t1.elapsed().as_millis() as u64;
+                        if is_rate_limit_error(&err2) {
+                            LlmCallOutcome::RateLimitExhausted(err2)
+                        } else {
+                            LlmCallOutcome::BackendError(err2)
+                        }
+                    }
+                }
+            } else {
+                LlmCallOutcome::BackendError(err)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_request_batch<'a, F, Fut>(
+    phase: &'a str,
+    scenes: Vec<SceneBatch>,
+    correction_mode: &'a str,
+    context: Option<&'a SceneContextHints>,
+    profile: &'a LlmExecutionProfile,
+    rate_limit_cap: Arc<AtomicUsize>,
+    serial_gate: Arc<tokio::sync::Mutex<()>>,
+    call_llm: &'a F,
+) -> Pin<Box<dyn Future<Output = BatchProcessOutcome> + Send + 'a>>
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'a,
+    Fut: Future<Output = Result<String, String>> + Send + 'a,
+{
+    Box::pin(async move {
+        let mut outcome = BatchProcessOutcome::default();
+        if scenes.is_empty() {
+            return outcome;
+        }
+
+        let is_translation = phase == "translation";
+        let primary_field = if is_translation {
+            "translated_text"
+        } else {
+            "corrected_text"
+        };
+        let alt_field = "text";
+
+        let expected_items: Vec<SceneUtterance> = scenes
+            .iter()
+            .flat_map(|s| s.items.iter().cloned())
+            .collect();
+
+        let (sys, usr) = build_batch_scene_prompts(
+            phase,
+            &scenes,
+            correction_mode,
+            context,
+        );
+
+        // Strictly enforce `hard_prompt_chars` before sending to the LLM.
+        // Multi-scene batches split along scene boundaries; single scenes split
+        // by items while preserving the original `scene_index` / `scene_id`.
+        let hard_chars = profile.hard_prompt_chars.max(profile.max_prompt_chars).max(1);
+        let est_chars = sys.chars().count() + usr.chars().count();
+        if est_chars > hard_chars {
+            if scenes.len() > 1 {
+                outcome.split_retry_count += 1;
+                let mid = scenes.len() / 2;
+                let left_out = process_request_batch(
+                    phase,
+                    scenes[..mid].to_vec(),
+                    correction_mode,
+                    context,
+                    profile,
+                    rate_limit_cap.clone(),
+                    serial_gate.clone(),
+                    call_llm,
+                )
+                .await;
+                let right_out = process_request_batch(
+                    phase,
+                    scenes[mid..].to_vec(),
+                    correction_mode,
+                    context,
+                    profile,
+                    rate_limit_cap,
+                    serial_gate,
+                    call_llm,
+                )
+                .await;
+                outcome.merge(left_out);
+                outcome.merge(right_out);
+                return outcome;
+            } else if scenes[0].items.len() > 1 {
+                outcome.split_retry_count += 1;
+                let orig_scene = &scenes[0];
+                let mid = orig_scene.items.len() / 2;
+                let left_scene = SceneBatch {
+                    scene_index: orig_scene.scene_index,
+                    scene_id: orig_scene.scene_id.clone(),
+                    scene_ids_hash: orig_scene.scene_ids_hash.clone(),
+                    items: orig_scene.items[..mid].to_vec(),
+                };
+                let right_scene = SceneBatch {
+                    scene_index: orig_scene.scene_index,
+                    scene_id: orig_scene.scene_id.clone(),
+                    scene_ids_hash: orig_scene.scene_ids_hash.clone(),
+                    items: orig_scene.items[mid..].to_vec(),
+                };
+                let mut left_out = process_request_batch(
+                    phase,
+                    vec![left_scene],
+                    correction_mode,
+                    context,
+                    profile,
+                    rate_limit_cap.clone(),
+                    serial_gate.clone(),
+                    call_llm,
+                )
+                .await;
+                let right_out = process_request_batch(
+                    phase,
+                    vec![right_scene],
+                    correction_mode,
+                    context,
+                    profile,
+                    rate_limit_cap,
+                    serial_gate,
+                    call_llm,
+                )
+                .await;
+                left_out.merge(right_out);
+                // Reassemble into a single artifact for the original scene.
+                let mut merged_items = Vec::with_capacity(orig_scene.items.len());
+                let mut merged_fallbacks = Vec::new();
+                let mut merged_unknown = Vec::new();
+                let mut all_completed = true;
+                for art in left_out.artifacts {
+                    if art.status != SceneBatchStatus::Completed {
+                        all_completed = false;
+                    }
+                    merged_items.extend(art.items);
+                    merged_fallbacks.extend(art.fallback_ids);
+                    merged_unknown.extend(art.ignored_unknown_ids);
+                }
+                outcome.request_count += left_out.request_count;
+                outcome.split_retry_count += left_out.split_retry_count;
+                outcome.missing_retry_count += left_out.missing_retry_count;
+                outcome.rate_limit_backoff_count += left_out.rate_limit_backoff_count;
+                outcome.total_llm_wait_ms += left_out.total_llm_wait_ms;
+                outcome.artifacts = vec![SceneArtifact {
+                    scene_index: orig_scene.scene_index,
+                    scene_id: orig_scene.scene_id.clone(),
+                    scene_ids_hash: orig_scene.scene_ids_hash.clone(),
+                    status: if all_completed {
+                        SceneBatchStatus::Completed
+                    } else {
+                        SceneBatchStatus::PartialFallback
+                    },
+                    items: merged_items,
+                    fallback_ids: merged_fallbacks,
+                    ignored_unknown_ids: merged_unknown,
+                }];
+                return outcome;
+            } else {
+                // Single utterance still exceeds hard limit; do NOT invoke LLM.
+                let mut empty = BTreeMap::new();
+                outcome.artifacts =
+                    build_scene_artifacts_from_accepted(phase, &scenes, &mut empty, &[]);
+                return outcome;
+            }
+        }
+
+        let first_raw = match invoke_llm_with_rate_limit_guard(
+            call_llm,
+            sys.clone(),
+            usr.clone(),
+            profile.rate_limit_backoff_ms,
+            &rate_limit_cap,
+            &serial_gate,
+            &mut outcome,
+        )
+        .await
+        {
+            LlmCallOutcome::Raw(raw) => raw,
+            LlmCallOutcome::RateLimitExhausted(_) | LlmCallOutcome::BackendError(_) => {
+                // Do NOT recursively split on backend/rate-limit exhaustion; fail safely to original text.
+                let mut empty = BTreeMap::new();
+                outcome.artifacts =
+                    build_scene_artifacts_from_accepted(phase, &scenes, &mut empty, &[]);
+                return outcome;
+            }
+        };
+
+        match validate_scene_json_response(&first_raw, &expected_items, primary_field, alt_field) {
+            SceneValidationResult::Complete {
+                mut accepted,
+                ignored_unknown_ids,
+            } => {
+                outcome.artifacts = build_scene_artifacts_from_accepted(
+                    phase,
+                    &scenes,
+                    &mut accepted,
+                    &ignored_unknown_ids,
+                );
+            }
+            SceneValidationResult::PartialMissing {
+                mut accepted,
+                missing_ids,
+                mut ignored_unknown_ids,
+            } => {
+                // Keep valid IDs; retry ONLY missing IDs once while preserving each scene's original scene_index.
+                let missing_set: HashSet<&str> = missing_ids.iter().map(String::as_str).collect();
+                let missing_scenes: Vec<SceneBatch> = scenes
+                    .iter()
+                    .filter_map(|s| {
+                        let items: Vec<SceneUtterance> = s
+                            .items
+                            .iter()
+                            .filter(|u| missing_set.contains(u.id.as_str()))
+                            .cloned()
+                            .collect();
+                        if items.is_empty() {
+                            None
+                        } else {
+                            Some(SceneBatch {
+                                scene_index: s.scene_index,
+                                scene_id: s.scene_id.clone(),
+                                scene_ids_hash: compute_scene_ids_hash(&items),
+                                items,
+                            })
+                        }
+                    })
+                    .collect();
+                let missing_items: Vec<SceneUtterance> = missing_scenes
+                    .iter()
+                    .flat_map(|s| s.items.iter().cloned())
+                    .collect();
+                let (r_sys, r_usr) = build_batch_scene_prompts(
+                    phase,
+                    &missing_scenes,
+                    correction_mode,
+                    context,
+                );
+                if r_sys.chars().count() + r_usr.chars().count() <= hard_chars {
+                    outcome.missing_retry_count += 1;
+                    if let LlmCallOutcome::Raw(retry_raw) = invoke_llm_with_rate_limit_guard(
+                        call_llm,
+                        r_sys,
+                        r_usr,
+                        profile.rate_limit_backoff_ms,
+                        &rate_limit_cap,
+                        &serial_gate,
+                        &mut outcome,
+                    )
+                    .await
+                    {
+                        match validate_scene_json_response(
+                            &retry_raw,
+                            &missing_items,
+                            primary_field,
+                            alt_field,
+                        ) {
+                            SceneValidationResult::Complete {
+                                accepted: ra,
+                                ignored_unknown_ids: ru,
+                            }
+                            | SceneValidationResult::PartialMissing {
+                                accepted: ra,
+                                ignored_unknown_ids: ru,
+                                ..
+                            } => {
+                                accepted.extend(ra);
+                                ignored_unknown_ids.extend(ru);
+                            }
+                            SceneValidationResult::DuplicateIds {
+                                ignored_unknown_ids: ru,
+                                ..
+                            } => {
+                                ignored_unknown_ids.extend(ru);
+                            }
+                            SceneValidationResult::InvalidJson { .. } => {}
+                        }
+                    }
+                }
+                outcome.artifacts = build_scene_artifacts_from_accepted(
+                    phase,
+                    &scenes,
+                    &mut accepted,
+                    &ignored_unknown_ids,
+                );
+            }
+            SceneValidationResult::DuplicateIds {
+                ignored_unknown_ids,
+                ..
+            } => {
+                if profile.auto_split_on_failure && scenes.len() > 1 {
+                    outcome.split_retry_count += 1;
+                    let mid = scenes.len() / 2;
+                    let left = scenes[..mid].to_vec();
+                    let right = scenes[mid..].to_vec();
+                    let left_out = process_request_batch(
+                        phase,
+                        left,
+                        correction_mode,
+                        context,
+                        profile,
+                        rate_limit_cap.clone(),
+                        serial_gate.clone(),
+                        call_llm,
+                    )
+                    .await;
+                    let right_out = process_request_batch(
+                        phase,
+                        right,
+                        correction_mode,
+                        context,
+                        profile,
+                        rate_limit_cap,
+                        serial_gate,
+                        call_llm,
+                    )
+                    .await;
+                    outcome.merge(left_out);
+                    outcome.merge(right_out);
+                } else {
+                    let mut accepted = BTreeMap::new();
+                    let mut all_unknown = ignored_unknown_ids;
+                    if let LlmCallOutcome::Raw(retry_raw) = invoke_llm_with_rate_limit_guard(
+                        call_llm,
+                        sys,
+                        usr,
+                        profile.rate_limit_backoff_ms,
+                        &rate_limit_cap,
+                        &serial_gate,
+                        &mut outcome,
+                    )
+                    .await
+                    {
+                        match validate_scene_json_response(
+                            &retry_raw,
+                            &expected_items,
+                            primary_field,
+                            alt_field,
+                        ) {
+                            SceneValidationResult::Complete {
+                                accepted: ra,
+                                ignored_unknown_ids: ru,
+                            }
+                            | SceneValidationResult::PartialMissing {
+                                accepted: ra,
+                                ignored_unknown_ids: ru,
+                                ..
+                            } => {
+                                accepted = ra;
+                                all_unknown.extend(ru);
+                            }
+                            _ => {}
+                        }
+                    }
+                    outcome.artifacts = build_scene_artifacts_from_accepted(
+                        phase,
+                        &scenes,
+                        &mut accepted,
+                        &all_unknown,
+                    );
+                }
+            }
+            SceneValidationResult::InvalidJson { .. } => {
+                if profile.auto_split_on_failure && scenes.len() > 1 {
+                    outcome.split_retry_count += 1;
+                    let mid = scenes.len() / 2;
+                    let left = scenes[..mid].to_vec();
+                    let right = scenes[mid..].to_vec();
+                    let left_out = process_request_batch(
+                        phase,
+                        left,
+                        correction_mode,
+                        context,
+                        profile,
+                        rate_limit_cap.clone(),
+                        serial_gate.clone(),
+                        call_llm,
+                    )
+                    .await;
+                    let right_out = process_request_batch(
+                        phase,
+                        right,
+                        correction_mode,
+                        context,
+                        profile,
+                        rate_limit_cap,
+                        serial_gate,
+                        call_llm,
+                    )
+                    .await;
+                    outcome.merge(left_out);
+                    outcome.merge(right_out);
+                } else {
+                    let mut accepted = BTreeMap::new();
+                    let mut all_unknown = Vec::new();
+                    if let LlmCallOutcome::Raw(retry_raw) = invoke_llm_with_rate_limit_guard(
+                        call_llm,
+                        sys,
+                        usr,
+                        profile.rate_limit_backoff_ms,
+                        &rate_limit_cap,
+                        &serial_gate,
+                        &mut outcome,
+                    )
+                    .await
+                    {
+                        match validate_scene_json_response(
+                            &retry_raw,
+                            &expected_items,
+                            primary_field,
+                            alt_field,
+                        ) {
+                            SceneValidationResult::Complete {
+                                accepted: ra,
+                                ignored_unknown_ids: ru,
+                            }
+                            | SceneValidationResult::PartialMissing {
+                                accepted: ra,
+                                ignored_unknown_ids: ru,
+                                ..
+                            } => {
+                                accepted = ra;
+                                all_unknown = ru;
+                            }
+                            _ => {}
+                        }
+                    }
+                    outcome.artifacts = build_scene_artifacts_from_accepted(
+                        phase,
+                        &scenes,
+                        &mut accepted,
+                        &all_unknown,
+                    );
+                }
+            }
+        }
+
+        outcome
+    })
+}
+
+/// Unified scene-based LLM runner with backend execution profile:
+/// - Keeps logical scenes (`scene-XXXX.json`) independent from LLM request batching.
+/// - Runs bounded concurrency via `tokio::task::JoinSet` + `Semaphore`.
+/// - Dynamically throttles concurrency to 1 when rate limiting is detected.
+/// - Automatically splits failed multi-scene batches in half before falling back.
+/// - Records request counts, split/missing retries, and timing metrics.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_scene_llm_pipeline_with_profile<F, Fut>(
+    phase: &str,
+    utterances: &[SceneUtterance],
+    job_dir: Option<&Path>,
+    resume: bool,
+    gap_threshold_ms: u64,
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
+    profile: &LlmExecutionProfile,
+    call_llm: F,
+    mut on_progress: impl FnMut(SceneProgressEvent),
+) -> Result<ScenePipelineSummary, String>
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
+    let phase_start = Instant::now();
+    let scenes = group_utterances_into_scenes(
+        utterances,
+        gap_threshold_ms,
+        profile.scene_max_items.max(1),
+    );
+    let total_scenes = scenes.len();
+
+    let mut summary = ScenePipelineSummary {
+        phase: phase.to_string(),
+        total_scenes,
+        completed_scenes: 0,
+        partial_fallback_scenes: 0,
+        resumed_scenes: 0,
+        fallback_ids: Vec::new(),
+        ignored_unknown_ids: Vec::new(),
+        outputs: BTreeMap::new(),
+        metrics: SceneExecutionMetrics::default(),
+    };
+
+    let mut pending_scenes: Vec<SceneBatch> = Vec::new();
+    for scene in scenes {
+        if resume {
+            if let Some(jd) = job_dir {
+                if let Some(cached) = load_reusable_scene_artifact(jd, phase, &scene) {
+                    summary.resumed_scenes += 1;
+                    summary.completed_scenes += 1;
+                    for item in cached.items {
+                        summary.outputs.insert(item.id.clone(), item);
+                    }
+                    on_progress(SceneProgressEvent {
+                        phase: phase.to_string(),
+                        scene_index: scene.scene_index,
+                        scene_total: total_scenes,
+                        status: "resumed".to_string(),
+                        resumed: true,
+                        fallback_count: 0,
+                        unknown_id_count: cached.ignored_unknown_ids.len(),
+                    });
+                    continue;
+                }
+            }
+        }
+        pending_scenes.push(scene);
+    }
+
+    let (batches, batch_limit_reasons) = group_scenes_into_request_batches_with_reasons(
+        phase,
+        &pending_scenes,
+        profile,
+        correction_mode,
+        context,
+    );
+    summary.metrics.batch_count = batches.len();
+    summary.metrics.configured_batch_size = profile.request_max_items;
+    summary.metrics.cache_hit_count = summary.resumed_scenes;
+    summary.metrics.batch_limit_reasons = batch_limit_reasons;
+    summary.metrics.max_utterances_in_batch = batches
+        .iter()
+        .map(|b| b.total_items())
+        .max()
+        .unwrap_or(0);
+    summary.metrics.max_scenes_in_batch = batches
+        .iter()
+        .map(|b| b.scenes.len())
+        .max()
+        .unwrap_or(0);
+
+    let max_concurrency = profile.concurrency.max(1);
+    let call_arc = Arc::new(call_llm);
+    let profile_arc = Arc::new(profile.clone());
+    let context_arc = Arc::new(context.cloned());
+    let phase_str = phase.to_string();
+    let mode_str = correction_mode.to_string();
+    let rate_limit_cap = Arc::new(AtomicUsize::new(max_concurrency));
+    let serial_gate = Arc::new(tokio::sync::Mutex::new(()));
+
+    let mut outcomes: Vec<BatchProcessOutcome> = Vec::with_capacity(batches.len());
+    if max_concurrency <= 1 || batches.len() <= 1 {
+        for batch in batches {
+            let ctx_ref = context_arc.as_ref().as_ref();
+            let out = process_request_batch(
+                &phase_str,
+                batch.scenes,
+                &mode_str,
+                ctx_ref,
+                profile_arc.as_ref(),
+                rate_limit_cap.clone(),
+                serial_gate.clone(),
+                call_arc.as_ref(),
+            )
+            .await;
+            for artifact in &out.artifacts {
+                if let Some(jd) = job_dir {
+                    save_scene_artifact_atomic(jd, phase, artifact)?;
+                }
+                on_progress(SceneProgressEvent {
+                    phase: phase.to_string(),
+                    scene_index: artifact.scene_index,
+                    scene_total: total_scenes,
+                    status: match artifact.status {
+                        SceneBatchStatus::Completed => "completed".to_string(),
+                        SceneBatchStatus::PartialFallback => "partial_fallback".to_string(),
+                    },
+                    resumed: false,
+                    fallback_count: artifact.fallback_ids.len(),
+                    unknown_id_count: artifact.ignored_unknown_ids.len(),
+                });
+            }
+            outcomes.push(out);
+        }
+    } else {
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (batch_idx, batch) in batches.into_iter().enumerate() {
+            let sem_c = sem.clone();
+            let call_c = call_arc.clone();
+            let profile_c = profile_arc.clone();
+            let context_c = context_arc.clone();
+            let phase_c = phase_str.clone();
+            let mode_c = mode_str.clone();
+            let rl_c = rate_limit_cap.clone();
+            let gate_c = serial_gate.clone();
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire().await.expect("semaphore closed");
+                let ctx_ref = context_c.as_ref().as_ref();
+                let out = process_request_batch(
+                    &phase_c,
+                    batch.scenes,
+                    &mode_c,
+                    ctx_ref,
+                    profile_c.as_ref(),
+                    rl_c,
+                    gate_c,
+                    call_c.as_ref(),
+                )
+                .await;
+                (batch_idx, out)
+            });
+        }
+
+        let mut indexed: Vec<(usize, BatchProcessOutcome)> = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            let (batch_idx, out) = res.map_err(|e| format!("並列バッチタスクエラー: {e}"))?;
+            for artifact in &out.artifacts {
+                if let Some(jd) = job_dir {
+                    save_scene_artifact_atomic(jd, phase, artifact)?;
+                }
+                on_progress(SceneProgressEvent {
+                    phase: phase.to_string(),
+                    scene_index: artifact.scene_index,
+                    scene_total: total_scenes,
+                    status: match artifact.status {
+                        SceneBatchStatus::Completed => "completed".to_string(),
+                        SceneBatchStatus::PartialFallback => "partial_fallback".to_string(),
+                    },
+                    resumed: false,
+                    fallback_count: artifact.fallback_ids.len(),
+                    unknown_id_count: artifact.ignored_unknown_ids.len(),
+                });
+            }
+            indexed.push((batch_idx, out));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        outcomes = indexed.into_iter().map(|(_, out)| out).collect();
+    }
+
+    for out in outcomes {
+        summary.metrics.request_count += out.request_count;
+        summary.metrics.split_retry_count += out.split_retry_count;
+        summary.metrics.missing_retry_count += out.missing_retry_count;
+        summary.metrics.rate_limit_backoff_count += out.rate_limit_backoff_count;
+        summary.metrics.total_llm_wait_ms += out.total_llm_wait_ms;
+
+        for artifact in out.artifacts {
+            if artifact.status == SceneBatchStatus::Completed {
+                summary.completed_scenes += 1;
+            } else {
+                summary.partial_fallback_scenes += 1;
+            }
+            summary.fallback_ids.extend(artifact.fallback_ids);
+            summary.ignored_unknown_ids.extend(artifact.ignored_unknown_ids);
+            for item in artifact.items {
+                summary.outputs.insert(item.id.clone(), item);
+            }
+        }
+    }
+
+    summary.metrics.fallback_count = summary.fallback_ids.len();
+    summary.metrics.elapsed_ms = phase_start.elapsed().as_millis() as u64;
     Ok(summary)
 }
 
@@ -1353,11 +2529,17 @@ pub fn validate_render_utterances(
             }
         }
     }
-    let has_invalid = utterances.iter().enumerate().any(|(i, u)| {
-        u.end_ms <= u.start_ms || (i > 0 && u.start_ms < utterances[i - 1].start_ms)
+    let first_invalid = utterances.iter().enumerate().find(|(i, u)| {
+        u.end_ms <= u.start_ms || (*i > 0 && u.start_ms < utterances[*i - 1].start_ms)
     });
-    if has_invalid {
-        reasons.push("終了<=開始 または開始時刻の順序逆転あり".to_string());
+    if let Some((idx, u)) = first_invalid {
+        reasons.push(format!(
+            "終了<=開始 または開始時刻の順序逆転あり (最初の該当: #{} id={} {}ms..{}ms)",
+            idx + 1,
+            u.id,
+            u.start_ms,
+            u.end_ms
+        ));
     }
     if !reasons.is_empty() {
         return Err(format!(
@@ -1366,6 +2548,49 @@ pub fn validate_render_utterances(
         ));
     }
     Ok(())
+}
+
+/// Result of pre-sanitizing handoff utterances prior to LLM correction/translation/export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSanitizeResult {
+    pub utterances: Vec<SceneUtterance>,
+    pub dropped_invalid_ids: Vec<String>,
+    pub reordered_count: usize,
+}
+
+/// Pre-sanitize utterances loaded from a handoff bundle (no audio available on the receiver PC):
+/// - Drops utterances with invalid non-positive duration (`end_ms <= start_ms`) without inventing
+///   fake timestamps, recording their IDs in `dropped_invalid_ids`.
+/// - Stably sorts remaining utterances by `(start_ms, end_ms)` when start-time inversions exist,
+///   recording how many inversions were repaired in `reordered_count`.
+pub fn sanitize_handoff_utterances(utterances: &[SceneUtterance]) -> HandoffSanitizeResult {
+    let mut dropped_invalid_ids: Vec<String> = Vec::new();
+    let mut valid: Vec<SceneUtterance> = Vec::with_capacity(utterances.len());
+
+    for u in utterances {
+        if u.end_ms <= u.start_ms {
+            dropped_invalid_ids.push(u.id.clone());
+        } else {
+            valid.push(u.clone());
+        }
+    }
+
+    let mut reordered_count = 0usize;
+    for i in 1..valid.len() {
+        if valid[i].start_ms < valid[i - 1].start_ms {
+            reordered_count += 1;
+        }
+    }
+    if reordered_count > 0 {
+        valid.sort_by_key(|u| (u.start_ms, u.end_ms));
+    }
+
+    HandoffSanitizeResult {
+        utterances: valid,
+        dropped_invalid_ids,
+        reordered_count,
+    }
 }
 
 /// True if an utterance requires local alignment recovery.
@@ -1907,6 +3132,918 @@ where
     Ok((out, compacted_count))
 }
 
+/// Summary returned by the profile-aware multi-scene compaction pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneCompactionSummary {
+    pub utterances: Vec<SceneUtterance>,
+    pub compacted_count: usize,
+    pub target_count: usize,
+    pub remaining_overflow_count: usize,
+    pub target_scene_count: usize,
+    pub skipped_scene_count: usize,
+    pub resumed_scene_count: usize,
+    #[serde(default)]
+    pub metrics: SceneExecutionMetrics,
+}
+
+#[derive(Debug, Clone)]
+struct CompactionSceneWork {
+    scene: SceneBatch,
+    targets: Vec<SceneUtterance>,
+}
+
+fn is_cps_overflow(u: &SceneUtterance, text: &str, max_cps: f64) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let dur = ((u.end_ms.saturating_sub(u.start_ms)) as f64 / 1000.0).max(0.5);
+    let limit = (dur * max_cps).max(4.0);
+    count_subtitle_chars(text) > limit
+}
+
+fn target_max_chars(u: &SceneUtterance, max_cps: f64) -> usize {
+    let dur = ((u.end_ms.saturating_sub(u.start_ms)) as f64 / 1000.0).max(0.5);
+    ((dur * max_cps).floor() as usize).max(4)
+}
+
+/// Compute a compaction-specific cache hash including IDs, input Japanese texts,
+/// timestamps (`start_ms`, `end_ms`), `max_cps`, minimum 4-char floor, and char-count version
+/// so changing `max_cps`, timestamps, or re-translating invalidates stale compaction artifacts.
+fn compute_compaction_scene_hash(scene: &SceneBatch, max_cps: f64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("max_cps:{:.3}\nmin_chars:4.0\nchar_count_v:1\n", max_cps).as_bytes());
+    let mut items: Vec<&SceneUtterance> = scene.items.iter().collect();
+    items.sort_by_key(|u| u.id.as_str());
+    for u in items {
+        hasher.update(u.id.as_bytes());
+        hasher.update(b"\t");
+        hasher.update(format!("{}:{}\t", u.start_ms, u.end_ms).as_bytes());
+        hasher.update(u.text.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(&hasher.finalize()[..6])
+}
+
+fn extract_compaction_batch_texts(
+    works: &[CompactionSceneWork],
+    all_texts: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut sub = BTreeMap::new();
+    for w in works {
+        for u in &w.scene.items {
+            if let Some(txt) = all_texts.get(&u.id) {
+                sub.insert(u.id.clone(), txt.clone());
+            }
+        }
+    }
+    sub
+}
+
+fn build_compaction_batch_prompts(
+    works: &[CompactionSceneWork],
+    current_texts: &BTreeMap<String, String>,
+    source_texts: Option<&BTreeMap<String, String>>,
+    max_cps: f64,
+    context: Option<&SceneContextHints>,
+    is_overflow_retry: bool,
+) -> (String, String) {
+    let multi = works.len() > 1;
+    let mut system_prompt = if multi {
+        "あなたはプロの日本語映像字幕ライターです。\n\
+         複数の場面（scenes）の全文（full_scene）を文脈として渡します。各場面の会話の流れ・話者関係を総合的に踏まえて、targets に挙げた発話 ID のみを自然な日本語字幕へ短く整え直してください。\n\
+         targets に含まれない発話 ID は出力に含めず、絶対に書き換えないでください。\n\
+         意味の短縮だけを目的とした過剰な情報削除は禁止です。次の情報は必ず保持してください: 肯定・否定、登場人物名・地名・固有名詞、呼称、数値、条件、因果関係、命令・依頼・疑問・推量、敬語・敬称、人物間の関係性・発話の意図。\n\
+         中国語人名・地名は漢字表記を維持し、指定の max_chars 以内に収めてください。CPS を満たすことが不可能な場合は無理に削らないでください。\n\
+         前後のセリフと重複する主語や説明を自然に省くなど、ドラマ字幕として読みやすい日本語にしてください。\n\
+         不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は使わないでください。\n\
+         日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。\n\
+         必ず次の JSON 形式のみで返してください: {\"items\": [{\"id\": \"seg-000001\", \"ja\": \"コンパクト化した日本語\"}]}"
+            .to_string()
+    } else {
+        "あなたはプロの日本語映像字幕ライターです。\n\
+         同じ場面（full_scene）の全セリフと会話の流れ・話者関係を総合的に踏まえて、targets に挙げたセリフのみを自然な日本語字幕へ整え直してください。\n\
+         targets に含まれない発話 ID は出力に含めず、絶対に書き換えないでください。\n\
+         意味の短縮だけを目的とした過剰な情報削除は禁止です。次の情報は必ず保持してください: 肯定・否定、登場人物名・地名・固有名詞、呼称、数値、条件、因果関係、命令・依頼・疑問・推量、敬語・敬称、人物間の関係性・発話の意図。\n\
+         中国語人名・地名は漢字表記を維持し、指定の max_chars 以内に収めてください。CPS を満たすことが不可能な場合は無理に削らないでください。\n\
+         前後のセリフと重複する主語や説明を自然に省くなど、ドラマ字幕として読みやすい日本語にしてください。\n\
+         不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は使わないでください。\n\
+         日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。\n\
+         必ず次の JSON 形式のみで返してください: {\"items\": [{\"id\": \"seg-000001\", \"ja\": \"コンパクト化した日本語\"}]}"
+            .to_string()
+    };
+    if is_overflow_retry {
+        system_prompt.push_str(
+            "\n前回の圧縮後も max_chars を超過しているため、核心の意味を維持したまま必ず max_chars 以内に収まるようさらに簡潔に整えてください。",
+        );
+    }
+    append_context_hints(&mut system_prompt, context);
+
+    let user_prompt = if multi {
+        let scenes_payload: Vec<serde_json::Value> = works
+            .iter()
+            .map(|w| {
+                let full_scene: Vec<serde_json::Value> = w
+                    .scene
+                    .items
+                    .iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "id": u.id,
+                            "speaker": u.speaker_id.as_deref().unwrap_or("unknown"),
+                            "source": source_texts.and_then(|m| m.get(&u.id)).map(String::as_str).unwrap_or(""),
+                            "current_ja": current_texts.get(&u.id).map(String::as_str).unwrap_or(u.text.as_str()),
+                        })
+                    })
+                    .collect();
+                let targets: Vec<serde_json::Value> = w
+                    .targets
+                    .iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "id": u.id,
+                            "speaker": u.speaker_id.as_deref().unwrap_or("unknown"),
+                            "max_chars": target_max_chars(u, max_cps),
+                            "current_ja": current_texts.get(&u.id).map(String::as_str).unwrap_or(u.text.as_str()),
+                            "source": source_texts.and_then(|m| m.get(&u.id)).map(String::as_str).unwrap_or(""),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "scene_index": w.scene.scene_index,
+                    "full_scene": full_scene,
+                    "targets": targets,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "scenes": scenes_payload,
+        }))
+        .unwrap_or_default()
+    } else {
+        let w = &works[0];
+        let full_scene: Vec<serde_json::Value> = w
+            .scene
+            .items
+            .iter()
+            .map(|u| {
+                serde_json::json!({
+                    "id": u.id,
+                    "speaker": u.speaker_id.as_deref().unwrap_or("unknown"),
+                    "source": source_texts.and_then(|m| m.get(&u.id)).map(String::as_str).unwrap_or(""),
+                    "current_ja": current_texts.get(&u.id).map(String::as_str).unwrap_or(u.text.as_str()),
+                })
+            })
+            .collect();
+        let targets: Vec<serde_json::Value> = w
+            .targets
+            .iter()
+            .map(|u| {
+                serde_json::json!({
+                    "id": u.id,
+                    "speaker": u.speaker_id.as_deref().unwrap_or("unknown"),
+                    "max_chars": target_max_chars(u, max_cps),
+                    "current_ja": current_texts.get(&u.id).map(String::as_str).unwrap_or(u.text.as_str()),
+                    "source": source_texts.and_then(|m| m.get(&u.id)).map(String::as_str).unwrap_or(""),
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "scene_index": w.scene.scene_index,
+            "full_scene": full_scene,
+            "targets": targets,
+        }))
+        .unwrap_or_default()
+    };
+
+    (system_prompt, user_prompt)
+}
+
+fn group_compaction_scenes_into_batches(
+    works: &[CompactionSceneWork],
+    current_texts: &BTreeMap<String, String>,
+    source_texts: Option<&BTreeMap<String, String>>,
+    max_cps: f64,
+    profile: &LlmExecutionProfile,
+    context: Option<&SceneContextHints>,
+) -> Vec<Vec<CompactionSceneWork>> {
+    if works.is_empty() {
+        return Vec::new();
+    }
+    let max_scenes = profile.compaction_max_scenes.max(1);
+    let max_chars = profile.max_prompt_chars.max(2_000);
+    let mut batches: Vec<Vec<CompactionSceneWork>> = Vec::new();
+    let mut current: Vec<CompactionSceneWork> = Vec::new();
+
+    for w in works {
+        if !current.is_empty() {
+            let exceeds_scenes = current.len() >= max_scenes;
+            let exceeds_chars = if exceeds_scenes {
+                true
+            } else {
+                let mut candidate = current.clone();
+                candidate.push(w.clone());
+                let (sys, usr) = build_compaction_batch_prompts(
+                    &candidate,
+                    current_texts,
+                    source_texts,
+                    max_cps,
+                    context,
+                    false,
+                );
+                sys.chars().count() + usr.chars().count() > max_chars
+            };
+            if exceeds_scenes || exceeds_chars {
+                batches.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(w.clone());
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+#[derive(Debug, Default)]
+struct CompactionBatchOutcome {
+    /// Updated texts strictly for target IDs that actually became shorter.
+    updates: BTreeMap<String, String>,
+    artifacts: Vec<SceneArtifact>,
+    request_count: usize,
+    split_retry_count: usize,
+    missing_retry_count: usize,
+    rate_limit_backoff_count: usize,
+    total_llm_wait_ms: u64,
+}
+
+impl CompactionBatchOutcome {
+    fn merge(&mut self, other: CompactionBatchOutcome) {
+        self.updates.extend(other.updates);
+        self.artifacts.extend(other.artifacts);
+        self.request_count += other.request_count;
+        self.split_retry_count += other.split_retry_count;
+        self.missing_retry_count += other.missing_retry_count;
+        self.rate_limit_backoff_count += other.rate_limit_backoff_count;
+        self.total_llm_wait_ms += other.total_llm_wait_ms;
+    }
+}
+
+fn build_compaction_artifacts(
+    works: &[CompactionSceneWork],
+    current_texts: &BTreeMap<String, String>,
+    received_target_ids: &HashSet<String>,
+    ignored_unknown_ids: &[String],
+) -> Vec<SceneArtifact> {
+    works
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| {
+            let fallback_ids: Vec<String> = w
+                .targets
+                .iter()
+                .filter(|t| !received_target_ids.contains(&t.id))
+                .map(|t| t.id.clone())
+                .collect();
+            let fallback_set: HashSet<&str> = fallback_ids.iter().map(String::as_str).collect();
+            let status = if fallback_ids.is_empty() {
+                SceneBatchStatus::Completed
+            } else {
+                SceneBatchStatus::PartialFallback
+            };
+            let items: Vec<SceneItemOutput> = w
+                .scene
+                .items
+                .iter()
+                .map(|u| {
+                    let text = current_texts
+                        .get(&u.id)
+                        .cloned()
+                        .unwrap_or_else(|| u.text.clone());
+                    let fell_back = fallback_set.contains(u.id.as_str());
+                    SceneItemOutput {
+                        id: u.id.clone(),
+                        text,
+                        reason: if fell_back {
+                            Some("コンパクト化失敗のため元訳文を保持".to_string())
+                        } else {
+                            None
+                        },
+                        fell_back_to_original: fell_back,
+                        untranslated: false,
+                    }
+                })
+                .collect();
+            SceneArtifact {
+                scene_index: w.scene.scene_index,
+                scene_id: w.scene.scene_id.clone(),
+                scene_ids_hash: w.scene.scene_ids_hash.clone(),
+                status,
+                items,
+                fallback_ids,
+                ignored_unknown_ids: if idx == 0 {
+                    ignored_unknown_ids.to_vec()
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_compaction_batch<'a, F, Fut>(
+    works: Vec<CompactionSceneWork>,
+    base_texts: BTreeMap<String, String>,
+    source_texts: Option<&'a BTreeMap<String, String>>,
+    max_cps: f64,
+    context: Option<&'a SceneContextHints>,
+    profile: &'a LlmExecutionProfile,
+    rate_limit_cap: Arc<AtomicUsize>,
+    serial_gate: Arc<tokio::sync::Mutex<()>>,
+    call_llm: &'a F,
+) -> Pin<Box<dyn Future<Output = CompactionBatchOutcome> + Send + 'a>>
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'a,
+    Fut: Future<Output = Result<String, String>> + Send + 'a,
+{
+    Box::pin(async move {
+        let mut outcome = CompactionBatchOutcome::default();
+        if works.is_empty() {
+            return outcome;
+        }
+
+        let mut working_texts = base_texts;
+        let expected_targets: Vec<SceneUtterance> = works
+            .iter()
+            .flat_map(|w| w.targets.iter().cloned())
+            .collect();
+
+        let (sys, usr) = build_compaction_batch_prompts(
+            &works,
+            &working_texts,
+            source_texts,
+            max_cps,
+            context,
+            false,
+        );
+
+        let hard_chars = profile.hard_prompt_chars.max(profile.max_prompt_chars).max(1);
+        if sys.chars().count() + usr.chars().count() > hard_chars {
+            if profile.auto_split_on_failure && works.len() > 1 {
+                outcome.split_retry_count += 1;
+                let mid = works.len() / 2;
+                let left = works[..mid].to_vec();
+                let right = works[mid..].to_vec();
+                let left_texts = extract_compaction_batch_texts(&left, &working_texts);
+                let right_texts = extract_compaction_batch_texts(&right, &working_texts);
+                let left_out = process_compaction_batch(
+                    left,
+                    left_texts,
+                    source_texts,
+                    max_cps,
+                    context,
+                    profile,
+                    rate_limit_cap.clone(),
+                    serial_gate.clone(),
+                    call_llm,
+                )
+                .await;
+                let right_out = process_compaction_batch(
+                    right,
+                    right_texts,
+                    source_texts,
+                    max_cps,
+                    context,
+                    profile,
+                    rate_limit_cap,
+                    serial_gate,
+                    call_llm,
+                )
+                .await;
+                outcome.merge(left_out);
+                outcome.merge(right_out);
+                return outcome;
+            }
+            // Single compaction scene exceeds hard prompt limit; do NOT invoke LLM.
+            let empty_received = HashSet::new();
+            outcome.artifacts =
+                build_compaction_artifacts(&works, &working_texts, &empty_received, &[]);
+            return outcome;
+        }
+
+        let mut dummy_metrics = BatchProcessOutcome::default();
+        let first_raw = match invoke_llm_with_rate_limit_guard(
+            call_llm,
+            sys,
+            usr,
+            profile.rate_limit_backoff_ms,
+            &rate_limit_cap,
+            &serial_gate,
+            &mut dummy_metrics,
+        )
+        .await
+        {
+            LlmCallOutcome::Raw(raw) => {
+                outcome.request_count += dummy_metrics.request_count;
+                outcome.rate_limit_backoff_count += dummy_metrics.rate_limit_backoff_count;
+                outcome.total_llm_wait_ms += dummy_metrics.total_llm_wait_ms;
+                raw
+            }
+            LlmCallOutcome::RateLimitExhausted(_) | LlmCallOutcome::BackendError(_) => {
+                outcome.request_count += dummy_metrics.request_count;
+                outcome.rate_limit_backoff_count += dummy_metrics.rate_limit_backoff_count;
+                outcome.total_llm_wait_ms += dummy_metrics.total_llm_wait_ms;
+                // Do NOT recursively split on backend/rate-limit exhaustion; mark PartialFallback.
+                let empty_received = HashSet::new();
+                outcome.artifacts =
+                    build_compaction_artifacts(&works, &working_texts, &empty_received, &[]);
+                return outcome;
+            }
+        };
+
+        let mut ignored_unknown: Vec<String> = Vec::new();
+        let mut received_target_ids: HashSet<String> = HashSet::new();
+        let mut first_pass_parse_failed = false;
+
+        match validate_scene_json_response(&first_raw, &expected_targets, "ja", "translated_text") {
+            SceneValidationResult::Complete {
+                accepted,
+                ignored_unknown_ids,
+            }
+            | SceneValidationResult::PartialMissing {
+                accepted,
+                ignored_unknown_ids,
+                ..
+            } => {
+                ignored_unknown.extend(ignored_unknown_ids);
+                for t in &expected_targets {
+                    if let Some(item) = accepted.get(&t.id) {
+                        if !item.text.trim().is_empty() {
+                            received_target_ids.insert(t.id.clone());
+                            let old_ja = working_texts
+                                .get(&t.id)
+                                .map(String::as_str)
+                                .unwrap_or(t.text.as_str());
+                            if count_subtitle_chars(&item.text) < count_subtitle_chars(old_ja) {
+                                working_texts.insert(t.id.clone(), item.text.clone());
+                                outcome.updates.insert(t.id.clone(), item.text.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            SceneValidationResult::DuplicateIds {
+                ignored_unknown_ids,
+                ..
+            } => {
+                ignored_unknown.extend(ignored_unknown_ids);
+                if profile.auto_split_on_failure && works.len() > 1 {
+                    outcome.split_retry_count += 1;
+                    let mid = works.len() / 2;
+                    let left = works[..mid].to_vec();
+                    let right = works[mid..].to_vec();
+                    let left_texts = extract_compaction_batch_texts(&left, &working_texts);
+                    let right_texts = extract_compaction_batch_texts(&right, &working_texts);
+                    let left_out = process_compaction_batch(
+                        left,
+                        left_texts,
+                        source_texts,
+                        max_cps,
+                        context,
+                        profile,
+                        rate_limit_cap.clone(),
+                        serial_gate.clone(),
+                        call_llm,
+                    )
+                    .await;
+                    let right_out = process_compaction_batch(
+                        right,
+                        right_texts,
+                        source_texts,
+                        max_cps,
+                        context,
+                        profile,
+                        rate_limit_cap,
+                        serial_gate,
+                        call_llm,
+                    )
+                    .await;
+                    outcome.merge(left_out);
+                    outcome.merge(right_out);
+                    return outcome;
+                }
+                first_pass_parse_failed = true;
+            }
+            SceneValidationResult::InvalidJson { .. } => {
+                if profile.auto_split_on_failure && works.len() > 1 {
+                    outcome.split_retry_count += 1;
+                    let mid = works.len() / 2;
+                    let left = works[..mid].to_vec();
+                    let right = works[mid..].to_vec();
+                    let left_texts = extract_compaction_batch_texts(&left, &working_texts);
+                    let right_texts = extract_compaction_batch_texts(&right, &working_texts);
+                    let left_out = process_compaction_batch(
+                        left,
+                        left_texts,
+                        source_texts,
+                        max_cps,
+                        context,
+                        profile,
+                        rate_limit_cap.clone(),
+                        serial_gate.clone(),
+                        call_llm,
+                    )
+                    .await;
+                    let right_out = process_compaction_batch(
+                        right,
+                        right_texts,
+                        source_texts,
+                        max_cps,
+                        context,
+                        profile,
+                        rate_limit_cap,
+                        serial_gate,
+                        call_llm,
+                    )
+                    .await;
+                    outcome.merge(left_out);
+                    outcome.merge(right_out);
+                    return outcome;
+                }
+                first_pass_parse_failed = true;
+            }
+        }
+
+        // Re-validate CPS after the first pass and retry ONLY still-overflowing or missing targets once.
+        let retry_works: Vec<CompactionSceneWork> = works
+            .iter()
+            .filter_map(|w| {
+                let still_needed: Vec<SceneUtterance> = w
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        let cur = working_texts
+                            .get(&t.id)
+                            .map(String::as_str)
+                            .unwrap_or(t.text.as_str());
+                        !received_target_ids.contains(&t.id) || is_cps_overflow(t, cur, max_cps)
+                    })
+                    .cloned()
+                    .collect();
+                if still_needed.is_empty() {
+                    None
+                } else {
+                    Some(CompactionSceneWork {
+                        scene: w.scene.clone(),
+                        targets: still_needed,
+                    })
+                }
+            })
+            .collect();
+
+        if !retry_works.is_empty() {
+            let retry_targets: Vec<SceneUtterance> = retry_works
+                .iter()
+                .flat_map(|w| w.targets.iter().cloned())
+                .collect();
+            let (r_sys, r_usr) = build_compaction_batch_prompts(
+                &retry_works,
+                &working_texts,
+                source_texts,
+                max_cps,
+                context,
+                !first_pass_parse_failed,
+            );
+            if r_sys.chars().count() + r_usr.chars().count() <= hard_chars {
+                outcome.missing_retry_count += 1;
+                let mut retry_metrics = BatchProcessOutcome::default();
+                let retry_outcome = invoke_llm_with_rate_limit_guard(
+                    call_llm,
+                    r_sys,
+                    r_usr,
+                    profile.rate_limit_backoff_ms,
+                    &rate_limit_cap,
+                    &serial_gate,
+                    &mut retry_metrics,
+                )
+                .await;
+                outcome.request_count += retry_metrics.request_count;
+                outcome.rate_limit_backoff_count += retry_metrics.rate_limit_backoff_count;
+                outcome.total_llm_wait_ms += retry_metrics.total_llm_wait_ms;
+
+                if let LlmCallOutcome::Raw(retry_raw) = retry_outcome {
+                    if let SceneValidationResult::Complete {
+                        accepted,
+                        ignored_unknown_ids,
+                    }
+                    | SceneValidationResult::PartialMissing {
+                        accepted,
+                        ignored_unknown_ids,
+                        ..
+                    } = validate_scene_json_response(&retry_raw, &retry_targets, "ja", "translated_text")
+                    {
+                        ignored_unknown.extend(ignored_unknown_ids);
+                        for t in &retry_targets {
+                            if let Some(item) = accepted.get(&t.id) {
+                                if !item.text.trim().is_empty() {
+                                    received_target_ids.insert(t.id.clone());
+                                    let old_ja = working_texts
+                                        .get(&t.id)
+                                        .map(String::as_str)
+                                        .unwrap_or(t.text.as_str());
+                                    if count_subtitle_chars(&item.text) < count_subtitle_chars(old_ja) {
+                                        working_texts.insert(t.id.clone(), item.text.clone());
+                                        outcome.updates.insert(t.id.clone(), item.text.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        outcome.artifacts = build_compaction_artifacts(
+            &works,
+            &working_texts,
+            &received_target_ids,
+            &ignored_unknown,
+        );
+        outcome
+    })
+}
+
+/// Independent, profile-aware CPS compaction pipeline:
+/// - Computes CPS on the Rust side and selects ONLY scenes containing overflowing utterances.
+/// - Packs up to `profile.compaction_max_scenes` scenes (default 4 for CLI/API, 1 for Ollama)
+///   per request while honoring `profile.max_prompt_chars`.
+/// - Provides full scene text as context, strictly restricts edits to target IDs (any edits
+///   to non-target IDs are discarded), re-validates CPS, and retries only still-overflowing IDs.
+/// - Persists per-scene artifacts under `compaction/scene-XXXX.json`, strictly separate from
+///   `translation/scene-XXXX.json`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_scene_compaction_pipeline_with_profile<F, Fut>(
+    utterances: &[SceneUtterance],
+    source_texts: Option<&BTreeMap<String, String>>,
+    job_dir: Option<&Path>,
+    resume: bool,
+    max_cps: f64,
+    gap_threshold_ms: u64,
+    context: Option<&SceneContextHints>,
+    profile: &LlmExecutionProfile,
+    call_llm: F,
+    mut on_progress: impl FnMut(SceneProgressEvent),
+) -> Result<SceneCompactionSummary, String>
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
+    let phase_start = Instant::now();
+    if !max_cps.is_finite() || max_cps <= 0.0 || utterances.is_empty() {
+        return Ok(SceneCompactionSummary {
+            utterances: utterances.to_vec(),
+            compacted_count: 0,
+            target_count: 0,
+            remaining_overflow_count: 0,
+            target_scene_count: 0,
+            skipped_scene_count: 0,
+            resumed_scene_count: 0,
+            metrics: SceneExecutionMetrics::default(),
+        });
+    }
+
+    let scenes = group_utterances_into_scenes(
+        utterances,
+        gap_threshold_ms,
+        profile.scene_max_items.max(1),
+    );
+    let total_scenes = scenes.len();
+    let mut by_id: BTreeMap<String, String> = utterances
+        .iter()
+        .map(|u| (u.id.clone(), u.text.clone()))
+        .collect();
+
+    let mut target_count = 0usize;
+    let mut skipped_scene_count = 0usize;
+    let mut resumed_scene_count = 0usize;
+    let mut pending_works: Vec<CompactionSceneWork> = Vec::new();
+
+    for mut scene in scenes {
+        let targets: Vec<SceneUtterance> = scene
+            .items
+            .iter()
+            .filter(|u| {
+                let ja = by_id.get(&u.id).map(String::as_str).unwrap_or("");
+                is_cps_overflow(u, ja, max_cps)
+            })
+            .cloned()
+            .collect();
+
+        if targets.is_empty() {
+            skipped_scene_count += 1;
+            continue;
+        }
+        target_count += targets.len();
+        scene.scene_ids_hash = compute_compaction_scene_hash(&scene, max_cps);
+
+        if resume {
+            if let Some(jd) = job_dir {
+                if let Some(cached) = load_reusable_scene_artifact(jd, "compaction", &scene) {
+                    resumed_scene_count += 1;
+                    let target_ids: HashSet<&str> =
+                        targets.iter().map(|t| t.id.as_str()).collect();
+                    for item in cached.items {
+                        if target_ids.contains(item.id.as_str()) && !item.text.trim().is_empty() {
+                            let old_ja = by_id.get(&item.id).map(String::as_str).unwrap_or("");
+                            if count_subtitle_chars(&item.text) < count_subtitle_chars(old_ja) {
+                                by_id.insert(item.id, item.text);
+                            }
+                        }
+                    }
+                    on_progress(SceneProgressEvent {
+                        phase: "compaction".to_string(),
+                        scene_index: scene.scene_index,
+                        scene_total: total_scenes,
+                        status: "resumed".to_string(),
+                        resumed: true,
+                        fallback_count: 0,
+                        unknown_id_count: cached.ignored_unknown_ids.len(),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        pending_works.push(CompactionSceneWork { scene, targets });
+    }
+
+    let target_scene_count = resumed_scene_count + pending_works.len();
+    let batches = group_compaction_scenes_into_batches(
+        &pending_works,
+        &by_id,
+        source_texts,
+        max_cps,
+        profile,
+        context,
+    );
+
+    let mut metrics = SceneExecutionMetrics {
+        batch_count: batches.len(),
+        configured_batch_size: profile.compaction_max_scenes,
+        cache_hit_count: resumed_scene_count,
+        max_utterances_in_batch: batches
+            .iter()
+            .map(|b| b.iter().map(|w| w.scene.items.len()).sum::<usize>())
+            .max()
+            .unwrap_or(0),
+        max_scenes_in_batch: batches.iter().map(|b| b.len()).max().unwrap_or(0),
+        ..Default::default()
+    };
+
+    let max_concurrency = profile.concurrency.max(1);
+    let call_arc = Arc::new(call_llm);
+    let profile_arc = Arc::new(profile.clone());
+    let context_arc = Arc::new(context.cloned());
+    let source_arc = Arc::new(source_texts.cloned());
+    let rate_limit_cap = Arc::new(AtomicUsize::new(max_concurrency));
+    let serial_gate = Arc::new(tokio::sync::Mutex::new(()));
+
+    let mut outcomes: Vec<CompactionBatchOutcome> = Vec::with_capacity(batches.len());
+    if max_concurrency <= 1 || batches.len() <= 1 {
+        for batch in batches {
+            let batch_texts = extract_compaction_batch_texts(&batch, &by_id);
+            let out = process_compaction_batch(
+                batch,
+                batch_texts,
+                source_arc.as_ref().as_ref(),
+                max_cps,
+                context_arc.as_ref().as_ref(),
+                profile_arc.as_ref(),
+                rate_limit_cap.clone(),
+                serial_gate.clone(),
+                call_arc.as_ref(),
+            )
+            .await;
+            for artifact in &out.artifacts {
+                if let Some(jd) = job_dir {
+                    save_scene_artifact_atomic(jd, "compaction", artifact)?;
+                }
+                on_progress(SceneProgressEvent {
+                    phase: "compaction".to_string(),
+                    scene_index: artifact.scene_index,
+                    scene_total: total_scenes,
+                    status: match artifact.status {
+                        SceneBatchStatus::Completed => "completed".to_string(),
+                        SceneBatchStatus::PartialFallback => "partial_fallback".to_string(),
+                    },
+                    resumed: false,
+                    fallback_count: artifact.fallback_ids.len(),
+                    unknown_id_count: artifact.ignored_unknown_ids.len(),
+                });
+            }
+            outcomes.push(out);
+        }
+    } else {
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (batch_idx, batch) in batches.into_iter().enumerate() {
+            let batch_texts = extract_compaction_batch_texts(&batch, &by_id);
+            let sem_c = sem.clone();
+            let call_c = call_arc.clone();
+            let profile_c = profile_arc.clone();
+            let context_c = context_arc.clone();
+            let source_c = source_arc.clone();
+            let rl_c = rate_limit_cap.clone();
+            let gate_c = serial_gate.clone();
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire().await.expect("semaphore closed");
+                let out = process_compaction_batch(
+                    batch,
+                    batch_texts,
+                    source_c.as_ref().as_ref(),
+                    max_cps,
+                    context_c.as_ref().as_ref(),
+                    profile_c.as_ref(),
+                    rl_c,
+                    gate_c,
+                    call_c.as_ref(),
+                )
+                .await;
+                (batch_idx, out)
+            });
+        }
+
+        let mut indexed: Vec<(usize, CompactionBatchOutcome)> = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            let (batch_idx, out) = res.map_err(|e| format!("並列コンパクト化タスクエラー: {e}"))?;
+            for artifact in &out.artifacts {
+                if let Some(jd) = job_dir {
+                    save_scene_artifact_atomic(jd, "compaction", artifact)?;
+                }
+                on_progress(SceneProgressEvent {
+                    phase: "compaction".to_string(),
+                    scene_index: artifact.scene_index,
+                    scene_total: total_scenes,
+                    status: match artifact.status {
+                        SceneBatchStatus::Completed => "completed".to_string(),
+                        SceneBatchStatus::PartialFallback => "partial_fallback".to_string(),
+                    },
+                    resumed: false,
+                    fallback_count: artifact.fallback_ids.len(),
+                    unknown_id_count: artifact.ignored_unknown_ids.len(),
+                });
+            }
+            indexed.push((batch_idx, out));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        outcomes = indexed.into_iter().map(|(_, out)| out).collect();
+    }
+
+    for out in outcomes {
+        metrics.request_count += out.request_count;
+        metrics.split_retry_count += out.split_retry_count;
+        metrics.missing_retry_count += out.missing_retry_count;
+        metrics.rate_limit_backoff_count += out.rate_limit_backoff_count;
+        metrics.total_llm_wait_ms += out.total_llm_wait_ms;
+        for (id, text) in out.updates {
+            by_id.insert(id, text);
+        }
+    }
+
+    let mut compacted_count = 0usize;
+    let mut remaining_overflow_count = 0usize;
+    let out_utterances: Vec<SceneUtterance> = utterances
+        .iter()
+        .map(|u| {
+            let mut copy = u.clone();
+            if let Some(next) = by_id.get(&u.id) {
+                if count_subtitle_chars(next) < count_subtitle_chars(&u.text) {
+                    compacted_count += 1;
+                }
+                copy.text = next.clone();
+            }
+            if is_cps_overflow(&copy, &copy.text, max_cps) {
+                remaining_overflow_count += 1;
+            }
+            copy
+        })
+        .collect();
+
+    metrics.elapsed_ms = phase_start.elapsed().as_millis() as u64;
+
+    Ok(SceneCompactionSummary {
+        utterances: out_utterances,
+        compacted_count,
+        target_count,
+        remaining_overflow_count,
+        target_scene_count,
+        skipped_scene_count,
+        resumed_scene_count,
+        metrics,
+    })
+}
+
 /// Build a source utterance list without mutating original source text (used to
 /// guarantee translation never alters source SRT/ASS bytes).
 pub fn apply_outputs_non_mutating(
@@ -2226,6 +4363,7 @@ mod tests {
                 text: "日本語1".to_string(),
                 reason: None,
                 fell_back_to_original: false,
+                untranslated: false,
             },
         );
         let jp_utts = apply_outputs_non_mutating(&src, &jp_map);
@@ -2634,5 +4772,740 @@ mod tests {
         assert_eq!(res.outputs["seg-000043"].text, "好，");
         assert!(res.outputs["seg-000043"].fell_back_to_original);
         assert!(res.fallback_ids.contains(&"seg-000043".to_string()));
+    }
+
+    #[test]
+    fn test_execution_profile_defaults_for_backends() {
+        let ollama = LlmExecutionProfile::for_backend("ollama", None);
+        assert_eq!(ollama.scene_max_items, 12);
+        assert_eq!(ollama.request_max_items, 12);
+        assert_eq!(ollama.compaction_max_scenes, 1);
+        assert_eq!(ollama.concurrency, 1);
+
+        let cli = LlmExecutionProfile::for_backend("cli", Some("codex"));
+        assert_eq!(cli.scene_max_items, 12);
+        assert_eq!(cli.request_max_items, 240);
+        assert_eq!(cli.compaction_max_scenes, 20);
+        assert_eq!(cli.concurrency, 2);
+        assert!(cli.auto_split_on_failure);
+
+        let agy = LlmExecutionProfile::for_backend("cli", Some("agy"));
+        assert_eq!(agy.request_max_items, 240);
+        assert_eq!(agy.compaction_max_scenes, 20);
+        assert!(agy.max_prompt_chars <= 10_000);
+        assert!(agy.max_prompt_chars < cli.max_prompt_chars);
+        assert!(agy.hard_prompt_chars >= agy.max_prompt_chars);
+
+        let api = LlmExecutionProfile::for_backend("api", Some("deepseek"));
+        assert_eq!(api.scene_max_items, 12);
+        assert_eq!(api.request_max_items, 240);
+        assert_eq!(api.compaction_max_scenes, 20);
+        assert_eq!(api.concurrency, 3);
+    }
+
+    #[tokio::test]
+    async fn test_scene_batching_persists_per_scene_and_resumes() {
+        // 4 separate logical scenes (gap >= 2000ms), 1 item each -> packed into 1 CLI request batch
+        let utts: Vec<SceneUtterance> = (0..4)
+            .map(|i| SceneUtterance {
+                id: format!("seg-{i:04}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: format!("原文{i}"),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LlmExecutionProfile::cli(Some("codex"));
+        let calls = Arc::new(Mutex::new(0usize));
+        let c1 = calls.clone();
+
+        let res = run_scene_llm_pipeline_with_profile(
+            "correction",
+            &utts,
+            Some(dir.path()),
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            move |_sys, usr| {
+                *c1.lock().unwrap() += 1;
+                async move {
+                    assert!(usr.contains("scene_indices"));
+                    Ok(r#"{"items":[
+                        {"id":"seg-0000","corrected_text":"修正0"},
+                        {"id":"seg-0001","corrected_text":"修正1"},
+                        {"id":"seg-0002","corrected_text":"修正2"},
+                        {"id":"seg-0003","corrected_text":"修正3"}
+                    ]}"#
+                    .to_string())
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.total_scenes, 4);
+        assert_eq!(res.completed_scenes, 4);
+        assert_eq!(res.metrics.batch_count, 1);
+        assert_eq!(res.metrics.request_count, 1);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        for i in 1..=4 {
+            assert!(dir.path().join("correction").join(format!("scene-{i:04}.json")).exists());
+        }
+
+        // Remove scene-0003.json -> resume skips 3 scenes and requests only 1
+        std::fs::remove_file(dir.path().join("correction").join("scene-0003.json")).unwrap();
+        let calls2 = Arc::new(Mutex::new(0usize));
+        let c2 = calls2.clone();
+        let res2 = run_scene_llm_pipeline_with_profile(
+            "correction",
+            &utts,
+            Some(dir.path()),
+            true,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            move |_sys, _usr| {
+                *c2.lock().unwrap() += 1;
+                async move { Ok(r#"{"items":[{"id":"seg-0002","corrected_text":"再修正2"}]}"#.to_string()) }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.resumed_scenes, 3);
+        assert_eq!(res2.completed_scenes, 4);
+        assert_eq!(*calls2.lock().unwrap(), 1);
+        assert_eq!(res2.outputs["seg-0002"].text, "再修正2");
+    }
+
+    #[tokio::test]
+    async fn test_batch_auto_split_on_invalid_json_recovers() {
+        let utts: Vec<SceneUtterance> = (0..2)
+            .map(|i| SceneUtterance {
+                id: format!("seg-{i:04}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: format!("原文{i}"),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+
+        let profile = LlmExecutionProfile::cli(Some("codex"));
+        let res = run_scene_llm_pipeline_with_profile(
+            "translation",
+            &utts,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            |_sys, usr| async move {
+                // Fail only when both scenes are combined; succeed when split into single scenes.
+                if usr.contains("scene_indices") {
+                    Ok("{broken_json".to_string())
+                } else if usr.contains("seg-0000") {
+                    Ok(r#"{"items":[{"id":"seg-0000","translated_text":"訳0"}]}"#.to_string())
+                } else {
+                    Ok(r#"{"items":[{"id":"seg-0001","translated_text":"訳1"}]}"#.to_string())
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.completed_scenes, 2);
+        assert_eq!(res.metrics.split_retry_count, 1);
+        assert_eq!(res.outputs["seg-0000"].text, "訳0");
+        assert_eq!(res.outputs["seg-0001"].text, "訳1");
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_backoff_and_translation_stays_independent() {
+        let utts = sample_utts();
+        let (sys_t, usr_t) = build_scene_translation_prompts_with_context(1, &utts, None);
+        assert!(!sys_t.contains("max_chars"));
+        assert!(!usr_t.contains("max_chars"));
+
+        let mut profile = LlmExecutionProfile::api();
+        profile.rate_limit_backoff_ms = 10;
+        let attempts = Arc::new(Mutex::new(0usize));
+        let a_c = attempts.clone();
+        let res = run_scene_llm_pipeline_with_profile(
+            "translation",
+            &utts,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            move |_sys, _usr| {
+                let mut n = a_c.lock().unwrap();
+                *n += 1;
+                let step = *n;
+                async move {
+                    if step == 1 {
+                        Err("API error (429): rate limit exceeded".to_string())
+                    } else {
+                        Ok(r#"{"items":[
+                            {"id":"seg-0001","translated_text":"訳1"},
+                            {"id":"seg-0002","translated_text":"訳2"},
+                            {"id":"seg-0003","translated_text":"訳3"}
+                        ]}"#
+                        .to_string())
+                    }
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.completed_scenes, 1);
+        assert_eq!(res.metrics.rate_limit_backoff_count, 1);
+        assert_eq!(res.metrics.request_count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_batched_compaction_packs_four_scenes_protects_non_targets_and_retries_overflow() {
+        // 5 scenes (gap >= 2000ms):
+        // Scene 1: seg-1a (overflow), seg-1b (ok - must NOT be modified even if LLM returns it)
+        // Scene 2: seg-2a (overflow -> still overflows after 1st pass, fixed on retry)
+        // Scene 3: seg-3a (ok -> whole scene must be skipped)
+        // Scene 4: seg-4a (overflow)
+        // Scene 5: seg-5a (overflow)
+        let mk = |id: &str, s: u64, e: u64, t: &str| SceneUtterance {
+            id: id.to_string(),
+            start_ms: s,
+            end_ms: e,
+            speaker_id: Some("S1".to_string()),
+            text: t.to_string(),
+            chunk_id: None,
+            asr2_text: None,
+            timestamp_source: Some("forced_alignment".to_string()),
+        };
+        let utts = vec![
+            mk("seg-1a", 0, 1000, "とても長すぎる最初のセリフで圧縮対象です"),
+            mk("seg-1b", 1200, 2200, "短い"),
+            mk("seg-2a", 6000, 7000, "これも長すぎる二番目のセリフで再試行対象です"),
+            mk("seg-3a", 12000, 14000, "ちょうどいい"),
+            mk("seg-4a", 18000, 19000, "四番目の場面の長すぎるセリフです"),
+            mk("seg-5a", 24000, 25000, "五番目の場面の長すぎるセリフです"),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LlmExecutionProfile::cli(Some("codex"));
+        let calls = Arc::new(Mutex::new(0usize));
+        let c1 = calls.clone();
+
+        let summary = run_scene_compaction_pipeline_with_profile(
+            &utts,
+            None,
+            Some(dir.path()),
+            false,
+            4.0,
+            DEFAULT_SCENE_GAP_MS,
+            None,
+            &profile,
+            move |_sys, usr| {
+                let mut n = c1.lock().unwrap();
+                *n += 1;
+                let step = *n;
+                async move {
+                    if step == 1 {
+                        // All 4 target scenes packed into 1 batch; scene 3 is absent.
+                        assert!(usr.contains("\"scenes\""));
+                        assert!(!usr.contains("seg-3a"));
+                        // LLM tries to unlawfully modify non-target seg-1b and leaves seg-2a still > 4 chars.
+                        Ok(r#"{"items":[
+                            {"id":"seg-1a","ja":"短く圧縮"},
+                            {"id":"seg-1b","ja":"改変"},
+                            {"id":"seg-2a","ja":"まだ長すぎる二番目"},
+                            {"id":"seg-4a","ja":"四番圧縮"},
+                            {"id":"seg-5a","ja":"五番圧縮"}
+                        ]}"#
+                        .to_string())
+                    } else {
+                        // Overflow retry contains ONLY seg-2a.
+                        assert!(usr.contains("seg-2a"));
+                        assert!(!usr.contains("seg-1a"));
+                        Ok(r#"{"items":[{"id":"seg-2a","ja":"二番短縮"}]}"#.to_string())
+                    }
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.target_scene_count, 4);
+        assert_eq!(summary.skipped_scene_count, 1);
+        assert_eq!(summary.metrics.batch_count, 1);
+        assert_eq!(summary.metrics.missing_retry_count, 1);
+        assert_eq!(summary.metrics.request_count, 2);
+        assert_eq!(summary.compacted_count, 4);
+        assert_eq!(summary.remaining_overflow_count, 0);
+
+        let by_id: HashMap<&str, &str> = summary
+            .utterances
+            .iter()
+            .map(|u| (u.id.as_str(), u.text.as_str()))
+            .collect();
+        assert_eq!(by_id["seg-1a"], "短く圧縮");
+        // Non-target utterance must NEVER be modified even if LLM emitted it.
+        assert_eq!(by_id["seg-1b"], "短い");
+        assert_eq!(by_id["seg-2a"], "二番短縮");
+        assert_eq!(by_id["seg-3a"], "ちょうどいい");
+        assert_eq!(by_id["seg-4a"], "四番圧縮");
+        assert_eq!(by_id["seg-5a"], "五番圧縮");
+
+        // Compaction artifacts persisted separately under compaction/, not translation/.
+        assert!(dir.path().join("compaction").join("scene-0001.json").exists());
+        assert!(!dir.path().join("compaction").join("scene-0003.json").exists());
+        assert!(!dir.path().join("translation").exists());
+
+        // Resume skips all 4 completed compaction scenes with 0 LLM calls.
+        let calls2 = Arc::new(Mutex::new(0usize));
+        let c2 = calls2.clone();
+        let resumed = run_scene_compaction_pipeline_with_profile(
+            &utts,
+            None,
+            Some(dir.path()),
+            true,
+            4.0,
+            DEFAULT_SCENE_GAP_MS,
+            None,
+            &profile,
+            move |_s, _u| {
+                *c2.lock().unwrap() += 1;
+                async { Ok(String::new()) }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed.resumed_scene_count, 4);
+        assert_eq!(*calls2.lock().unwrap(), 0);
+        assert_eq!(resumed.utterances[0].text, "短く圧縮");
+        assert_eq!(resumed.utterances[1].text, "短い");
+    }
+
+    #[tokio::test]
+    async fn test_parallel_execution_bounded_concurrency_and_rate_limit_serialization() {
+        // 6 separate scenes, request_max_items=1 -> 6 batches, concurrency=3
+        let utts: Vec<SceneUtterance> = (0..6)
+            .map(|i| SceneUtterance {
+                id: format!("seg-{i:04}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: format!("原文{i}"),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+
+        // Part A: Normal parallel execution respects concurrency <= 3 and actually runs > 1 in parallel
+        let mut profile = LlmExecutionProfile::api();
+        profile.request_max_items = 1;
+        profile.concurrency = 3;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let a_c = active.clone();
+        let m_c = max_seen.clone();
+
+        let res = run_scene_llm_pipeline_with_profile(
+            "translation",
+            &utts,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            move |_sys, usr| {
+                let a = a_c.clone();
+                let m = m_c.clone();
+                async move {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                    let id = (0..6)
+                        .map(|i| format!("seg-{i:04}"))
+                        .find(|id| usr.contains(id))
+                        .unwrap();
+                    Ok(format!(r#"{{"items":[{{"id":"{id}","translated_text":"訳-{id}"}}]}}"#))
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.completed_scenes, 6);
+        assert_eq!(res.metrics.batch_count, 6);
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(peak >= 2, "expected parallel execution, got peak={peak}");
+        assert!(peak <= 3, "exceeded concurrency cap 3: peak={peak}");
+
+        // Part B: After 429 triggers, subsequent calls are strictly serialized (peak_after_rl == 1)
+        profile.rate_limit_backoff_ms = 15;
+        let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rl_active = Arc::new(AtomicUsize::new(0));
+        let rl_max_after = Arc::new(AtomicUsize::new(0));
+        let t_c = triggered.clone();
+        let ra_c = rl_active.clone();
+        let rm_c = rl_max_after.clone();
+
+        let res_rl = run_scene_llm_pipeline_with_profile(
+            "translation",
+            &utts,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            move |_sys, usr| {
+                let t = t_c.clone();
+                let ra = ra_c.clone();
+                let rm = rm_c.clone();
+                async move {
+                    if !t.swap(true, Ordering::SeqCst) {
+                        return Err("429 Too Many Requests: rate-limit".to_string());
+                    }
+                    // Wait slightly so initial in-flight siblings exit before measuring post-RL calls
+                    let cur = ra.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    // Measure concurrency only for batches that start after rate_limit_cap took effect
+                    if usr.contains("seg-0004") || usr.contains("seg-0005") {
+                        rm.fetch_max(cur, Ordering::SeqCst);
+                    }
+                    ra.fetch_sub(1, Ordering::SeqCst);
+                    let id = (0..6)
+                        .map(|i| format!("seg-{i:04}"))
+                        .find(|id| usr.contains(id))
+                        .unwrap();
+                    Ok(format!(r#"{{"items":[{{"id":"{id}","translated_text":"訳-{id}"}}]}}"#))
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res_rl.completed_scenes, 6);
+        assert!(res_rl.metrics.rate_limit_backoff_count >= 1);
+        assert_eq!(
+            rl_max_after.load(Ordering::SeqCst),
+            1,
+            "expected strict serialization (concurrency=1) after rate limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_backend_error_never_triggers_recursive_split_and_duplicate_ids_splits() {
+        let utts: Vec<SceneUtterance> = (0..4)
+            .map(|i| SceneUtterance {
+                id: format!("seg-{i:04}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: format!("原文{i}"),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+
+        let profile = LlmExecutionProfile::cli(Some("codex"));
+        // Backend fatal error must NOT recursively split the 4-scene batch
+        let res_err = run_scene_llm_pipeline_with_profile(
+            "correction",
+            &utts,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            |_s, _u| async { Err("CLI process spawn failed".to_string()) },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_err.metrics.split_retry_count, 0);
+        assert_eq!(res_err.metrics.request_count, 1);
+        assert_eq!(res_err.partial_fallback_scenes, 4);
+
+        // DuplicateIds on combined batch DOES auto-split and recover
+        let res_dup = run_scene_llm_pipeline_with_profile(
+            "translation",
+            &utts[..2],
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &profile,
+            |_s, usr| async move {
+                if usr.contains("scene_indices") {
+                    Ok(r#"{"items":[{"id":"seg-0000","translated_text":"A"},{"id":"seg-0000","translated_text":"B"}]}"#.to_string())
+                } else if usr.contains("seg-0000") {
+                    Ok(r#"{"items":[{"id":"seg-0000","translated_text":"訳0"}]}"#.to_string())
+                } else {
+                    Ok(r#"{"items":[{"id":"seg-0001","translated_text":"訳1"}]}"#.to_string())
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_dup.completed_scenes, 2);
+        assert_eq!(res_dup.metrics.split_retry_count, 1);
+        assert_eq!(res_dup.outputs["seg-0000"].text, "訳0");
+        assert_eq!(res_dup.outputs["seg-0001"].text, "訳1");
+
+        // Prompt char cap splits batches for agy (10,000 char cap)
+        let long_utts: Vec<SceneUtterance> = (0..4)
+            .map(|i| SceneUtterance {
+                id: format!("seg-long-{i:04}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: "あ".repeat(3000),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+        let scenes = group_utterances_into_scenes(&long_utts, DEFAULT_SCENE_GAP_MS, 12);
+        let agy_profile = LlmExecutionProfile::cli(Some("agy"));
+        let batches =
+            group_scenes_into_request_batches("translation", &scenes, &agy_profile, "standard", None);
+        assert!(
+            batches.len() >= 2,
+            "expected agy 10k char cap to split 4x3000-char scenes into multiple batches, got {}",
+            batches.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compaction_short_cue_threshold_and_failure_not_skipped_on_resume() {
+        let mk = |id: &str, s: u64, e: u64, t: &str| SceneUtterance {
+            id: id.to_string(),
+            start_ms: s,
+            end_ms: e,
+            speaker_id: Some("S1".to_string()),
+            text: t.to_string(),
+            chunk_id: None,
+            asr2_text: None,
+            timestamp_source: Some("forced_alignment".to_string()),
+        };
+
+        // Short 0.6s utterance with 4 chars must NOT be flagged as overflow (min threshold = 4.0)
+        let short_utt = mk("seg-short", 0, 600, "短い台詞");
+        assert!(!is_cps_overflow(&short_utt, &short_utt.text, 4.0));
+
+        // Compaction failure saves PartialFallback, so resume=true MUST re-run it
+        let utts = vec![mk("seg-fail", 0, 1000, "とても長すぎるセリフなので圧縮が必要です")];
+        let dir = tempfile::tempdir().unwrap();
+        let profile = LlmExecutionProfile::ollama();
+
+        let failed = run_scene_compaction_pipeline_with_profile(
+            &utts,
+            None,
+            Some(dir.path()),
+            false,
+            4.0,
+            DEFAULT_SCENE_GAP_MS,
+            None,
+            &profile,
+            |_s, _u| async { Ok("{broken_json".to_string()) },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed.compacted_count, 0);
+        let art_raw =
+            std::fs::read_to_string(dir.path().join("compaction").join("scene-0001.json")).unwrap();
+        let art: SceneArtifact = serde_json::from_str(&art_raw).unwrap();
+        assert_eq!(art.status, SceneBatchStatus::PartialFallback);
+        assert_eq!(art.fallback_ids, vec!["seg-fail".to_string()]);
+
+        // Resume must NOT skip PartialFallback; it re-runs and succeeds
+        let recovered = run_scene_compaction_pipeline_with_profile(
+            &utts,
+            None,
+            Some(dir.path()),
+            true,
+            4.0,
+            DEFAULT_SCENE_GAP_MS,
+            None,
+            &profile,
+            |_s, _u| async { Ok(r#"{"items":[{"id":"seg-fail","ja":"短く圧縮"}]}"#.to_string()) },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.resumed_scene_count, 0);
+        assert_eq!(recovered.compacted_count, 1);
+        assert_eq!(recovered.utterances[0].text, "短く圧縮");
+
+        // Changing max_cps invalidates the compaction cache even when Completed
+        let rerun_calls = Arc::new(Mutex::new(0usize));
+        let rc = rerun_calls.clone();
+        let _ = run_scene_compaction_pipeline_with_profile(
+            &utts,
+            None,
+            Some(dir.path()),
+            true,
+            3.0,
+            DEFAULT_SCENE_GAP_MS,
+            None,
+            &profile,
+            move |_s, _u| {
+                *rc.lock().unwrap() += 1;
+                async { Ok(r#"{"items":[{"id":"seg-fail","ja":"短縮"}]}"#.to_string()) }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(*rerun_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_sanitize_handoff_utterances_drops_invalid_and_sorts_inversions() {
+        let mk = |id: &str, s: u64, e: u64, t: &str| SceneUtterance {
+            id: id.to_string(),
+            start_ms: s,
+            end_ms: e,
+            speaker_id: Some("S1".to_string()),
+            text: t.to_string(),
+            chunk_id: None,
+            asr2_text: None,
+            timestamp_source: Some("forced_alignment".to_string()),
+        };
+        let raw = vec![
+            mk("u1", 5000, 6000, "二番目になるべき"),
+            mk("u_zero", 6000, 6000, "0ms発話"),
+            mk("u_rev", 7000, 6500, "逆転長発話"),
+            mk("u2", 2000, 3500, "最初になるべき"),
+        ];
+        // Raw input fails validate_render_utterances with diagnostic ID info
+        let err = validate_render_utterances(&raw, None, true).unwrap_err();
+        assert!(err.contains("終了<=開始 または開始時刻の順序逆転あり"));
+        assert!(err.contains("u_zero"));
+
+        // Sanitized output drops invalid 0ms/inverted cues, sorts by start_ms, and passes validation
+        let res = sanitize_handoff_utterances(&raw);
+        assert_eq!(res.dropped_invalid_ids, vec!["u_zero".to_string(), "u_rev".to_string()]);
+        assert_eq!(res.reordered_count, 1);
+        assert_eq!(res.utterances.len(), 2);
+        assert_eq!(res.utterances[0].id, "u2");
+        assert_eq!(res.utterances[1].id, "u1");
+        validate_render_utterances(&res.utterances, None, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_hard_prompt_chars_enforced_and_batch_limit_reasons_recorded() {
+        // 1. Item-limit reason recorded when request_max_items triggers batch split
+        let utts: Vec<SceneUtterance> = (0..4)
+            .map(|i| SceneUtterance {
+                id: format!("seg-lim-{i}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: format!("短い{i}"),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+        let scenes = group_utterances_into_scenes(&utts, DEFAULT_SCENE_GAP_MS, 12);
+        let mut p_items = LlmExecutionProfile::cli(Some("codex"));
+        p_items.request_max_items = 2;
+        let (b_items, r_items) =
+            group_scenes_into_request_batches_with_reasons("translation", &scenes, &p_items, "standard", None);
+        assert_eq!(b_items.len(), 2);
+        assert!(r_items.contains(&"items".to_string()));
+
+        // 2. Prompt-chars reason recorded when max_prompt_chars triggers split
+        let long_utts: Vec<SceneUtterance> = (0..3)
+            .map(|i| SceneUtterance {
+                id: format!("seg-ch-{i}"),
+                start_ms: (i as u64) * 5000,
+                end_ms: (i as u64) * 5000 + 1000,
+                speaker_id: Some("S1".to_string()),
+                text: "あ".repeat(1500),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".to_string()),
+            })
+            .collect();
+        let long_scenes = group_utterances_into_scenes(&long_utts, DEFAULT_SCENE_GAP_MS, 12);
+        let mut p_chars = LlmExecutionProfile::cli(Some("codex"));
+        p_chars.max_prompt_chars = 3_000;
+        p_chars.hard_prompt_chars = 20_000;
+        let (b_chars, r_chars) =
+            group_scenes_into_request_batches_with_reasons("translation", &long_scenes, &p_chars, "standard", None);
+        assert!(b_chars.len() >= 2);
+        assert!(r_chars.contains(&"prompt_chars".to_string()));
+
+        // 3. Single utterance exceeding hard_prompt_chars is NEVER sent to the LLM
+        let huge = vec![SceneUtterance {
+            id: "seg-huge".to_string(),
+            start_ms: 0,
+            end_ms: 1000,
+            speaker_id: Some("S1".to_string()),
+            text: "い".repeat(5000),
+            chunk_id: None,
+            asr2_text: None,
+            timestamp_source: Some("forced_alignment".to_string()),
+        }];
+        let mut p_hard = LlmExecutionProfile::cli(Some("agy"));
+        p_hard.max_prompt_chars = 2_000;
+        p_hard.hard_prompt_chars = 2_500;
+        let called = Arc::new(AtomicUsize::new(0));
+        let c_ref = called.clone();
+        let summary = run_scene_llm_pipeline_with_profile(
+            "translation",
+            &huge,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            "standard",
+            None,
+            &p_hard,
+            move |_s, _u| {
+                c_ref.fetch_add(1, Ordering::SeqCst);
+                async { Ok(String::new()) }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+        assert_eq!(summary.partial_fallback_scenes, 1);
+        assert_eq!(summary.metrics.fallback_count, 1);
+        assert!(summary.outputs["seg-huge"].untranslated);
     }
 }

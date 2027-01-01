@@ -72,6 +72,7 @@ export async function runSharedSceneCorrection(params: {
   llm: EngineSelection;
   workDir?: string;
   audioPath?: string;
+  jobDirOverride?: string;
   correctionMode?: string;
   glossaryHint?: string;
   backgroundHint?: string;
@@ -99,11 +100,13 @@ export async function runSharedSceneCorrection(params: {
       llm: toBackendConfig(params.llm),
       workDir: params.workDir,
       audioPath: params.audioPath,
+      jobDirOverride: params.jobDirOverride,
       correctionMode: params.correctionMode ?? "standard",
       glossaryHint: params.glossaryHint?.trim() || undefined,
       backgroundHint: params.backgroundHint?.trim() || undefined,
       gapThresholdMs: params.gapThresholdMs,
       maxItems: params.maxItems,
+      requestMaxItems: params.llm.batchSize,
       resume: params.resume ?? true,
     });
   } finally {
@@ -116,6 +119,7 @@ export async function runSharedSceneTranslation(params: {
   llm: EngineSelection;
   workDir?: string;
   audioPath?: string;
+  jobDirOverride?: string;
   glossaryHint?: string;
   backgroundHint?: string;
   gapThresholdMs?: number;
@@ -141,10 +145,12 @@ export async function runSharedSceneTranslation(params: {
       llm: toBackendConfig(params.llm),
       workDir: params.workDir,
       audioPath: params.audioPath,
+      jobDirOverride: params.jobDirOverride,
       glossaryHint: params.glossaryHint?.trim() || undefined,
       backgroundHint: params.backgroundHint?.trim() || undefined,
       gapThresholdMs: params.gapThresholdMs,
       maxItems: params.maxItems,
+      requestMaxItems: params.llm.batchSize,
       resume: params.resume ?? true,
     });
   } finally {
@@ -157,6 +163,10 @@ export async function runSharedSceneCompaction(params: {
   sourceTexts?: Record<string, string>;
   llm: EngineSelection;
   maxCps: number;
+  workDir?: string;
+  audioPath?: string;
+  jobDirOverride?: string;
+  resume?: boolean;
   glossaryHint?: string;
   backgroundHint?: string;
   gapThresholdMs?: number;
@@ -183,6 +193,10 @@ export async function runSharedSceneCompaction(params: {
         sourceTexts: params.sourceTexts,
         llm: toBackendConfig(params.llm),
         maxCps: params.maxCps,
+        workDir: params.workDir,
+        audioPath: params.audioPath,
+        jobDirOverride: params.jobDirOverride,
+        resume: params.resume ?? true,
         glossaryHint: params.glossaryHint?.trim() || undefined,
         backgroundHint: params.backgroundHint?.trim() || undefined,
         gapThresholdMs: params.gapThresholdMs,
@@ -192,6 +206,20 @@ export async function runSharedSceneCompaction(params: {
   } finally {
     if (unlisten) unlisten();
   }
+}
+
+export interface HandoffSanitizeResultDto {
+  utterances: SceneUtteranceDto[];
+  droppedInvalidIds: string[];
+  reorderedCount: number;
+}
+
+export async function sanitizeSharedHandoffUtterances(
+  utterances: SceneUtteranceDto[],
+): Promise<HandoffSanitizeResultDto> {
+  return invoke<HandoffSanitizeResultDto>("pipeline_sanitize_handoff_utterances", {
+    utterances,
+  });
 }
 
 export async function detectChangedChunksForRealign(params: {

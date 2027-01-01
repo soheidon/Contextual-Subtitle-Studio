@@ -120,6 +120,7 @@ describe("InputFileCard & TranscribePage", () => {
       outputFormats: ["txt"],
       workDir: undefined,
       stageSlot: "asr_1",
+      resume: true,
     });
   });
 
