@@ -17,6 +17,7 @@ import {
   saveEngineSelection,
 } from "./engineSelectionStore";
 import {
+  applyRealignedSegments,
   recoverSharedUnresolvedAlignments,
   runSharedSceneCorrection,
   selectSharedRealignTargets,
@@ -600,12 +601,26 @@ export function CanonicalEditorPage() {
           segments: realignInput,
           resume: true,
         });
-        if (realigned.segments && realigned.segments.length === alignedSegments.length) {
-          updatedAligned = alignedSegments.map((orig, idx) => {
-            const segId = canonicalDoc.segments[idx]?.id;
-            if (segId && !targetSet.has(segId)) return orig;
-            return realigned.segments[idx] ?? orig;
-          });
+        if (realigned.segments && realigned.segments.length > 0) {
+          const targetFlags = canonicalDoc.segments.map((seg) => targetSet.has(seg.id));
+          const merged = applyRealignedSegments(
+            alignedSegments.map((orig, idx) => ({
+              ...orig,
+              text: targetFlags[idx] ? realignInput[idx].text : orig.text,
+            })),
+            targetFlags,
+            realigned.segments,
+          );
+          updatedAligned = merged.segments.map((seg, idx) =>
+            targetFlags[idx] ? seg : alignedSegments[idx],
+          );
+          if (merged.countMismatch) {
+            useAppLogStore.getState().addLog(
+              "warning",
+              "CanonicalEditor",
+              `差分再アラインメント件数不一致（入力=${realignInput.length} / 結果=${realigned.segments.length}）。テキスト一致で ${merged.appliedCount} 件を安全に反映しました`,
+            );
+          }
         }
       }
       // Section 24 Stage 2–3: Audio-grounded recovery & persistent unresolved_report.json

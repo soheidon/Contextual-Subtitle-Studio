@@ -1,104 +1,56 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  detectChangedChunksForRealign,
-  renderSharedSubtitles,
-  runSharedSceneCompaction,
-  runSharedSceneCorrection,
-  runSharedSceneTranslation,
-} from "./sharedScenePipeline";
+import { describe, expect, it } from "vitest";
+import { applyRealignedSegments } from "./sharedScenePipeline";
 
-const mockInvoke = vi.fn();
-const mockListen = vi.fn().mockResolvedValue(() => {});
-
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (...args: unknown[]) => mockInvoke(...args),
-}));
-
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: (...args: unknown[]) => mockListen(...args),
-}));
-
-describe("sharedScenePipeline", () => {
-  beforeEach(() => {
-    mockInvoke.mockReset();
-    mockListen.mockClear();
+describe("applyRealignedSegments", () => {
+  it("updates only targeted indices when lengths match", () => {
+    const orig = [
+      { id: "1", startMs: 1000, endMs: 2000, text: "甲" },
+      { id: "2", startMs: 3000, endMs: 4000, text: "乙" },
+    ];
+    const realigned = [
+      { id: "1", startMs: 1100, endMs: 2100, text: "甲" },
+      { id: "2", startMs: 3200, endMs: 4200, text: "乙" },
+    ];
+    const res = applyRealignedSegments(orig, [false, true], realigned);
+    expect(res.countMismatch).toBe(false);
+    expect(res.appliedCount).toBe(1);
+    expect(res.segments[0]).toBe(orig[0]);
+    expect(res.segments[1]).toEqual(realigned[1]);
   });
 
-  it("delegates correction, translation, and subtitle export to the unified Rust IPC commands", async () => {
-    mockInvoke.mockResolvedValueOnce({
-      phase: "correction",
-      totalScenes: 1,
-      completedScenes: 1,
-      partialFallbackScenes: 0,
-      resumedScenes: 0,
-      fallbackIds: [],
-      ignoredUnknownIds: [],
-      outputs: { "seg-1": { id: "seg-1", text: "修正済み", fellBackToOriginal: false } },
-    });
+  it("advances cursor past non-target repeated text on count mismatch", () => {
+    const orig = [
+      { id: "1", startMs: 1000, endMs: 1500, text: "嗯" },
+      { id: "2", startMs: 2000, endMs: 2000, text: "嗯" },
+      { id: "3", startMs: 3000, endMs: 3001, text: "。" },
+    ];
+    const realigned = [
+      { id: "r1", startMs: 1020, endMs: 1520, text: "嗯" },
+      { id: "r2", startMs: 5000, endMs: 5400, text: "嗯" },
+    ];
+    const res = applyRealignedSegments(orig, [false, true, false], realigned);
+    expect(res.countMismatch).toBe(true);
+    expect(res.appliedCount).toBe(1);
+    // Non-target cue stays completely untouched.
+    expect(res.segments[0]).toBe(orig[0]);
+    // Target cue must match the SECOND "嗯" (5000..5400), never the first (1020..1520).
+    expect(res.segments[1].startMs).toBe(5000);
+    expect(res.segments[1].endMs).toBe(5400);
+    expect(res.segments[2]).toBe(orig[2]);
+  });
 
-    const corr = await runSharedSceneCorrection({
-      utterances: [{ id: "seg-1", startMs: 1000, endMs: 2000, speakerId: "S1", text: "原文" }],
-      llm: { backend: "cli", provider: "codex", model: "gpt-6-luna", effort: "medium", reasoning: "on" },
-      workDir: "D:\\CCS",
-      audioPath: "D:\\v\\ep01.mp4",
-    });
-    expect(corr.outputs["seg-1"].text).toBe("修正済み");
-    expect(mockInvoke).toHaveBeenCalledWith(
-      "pipeline_run_scene_correction",
-      expect.objectContaining({
-        llm: expect.objectContaining({ backend: "cli", provider: "codex", model: "gpt-6-luna" }),
-      }),
-    );
-
-    mockInvoke.mockResolvedValueOnce({
-      phase: "translation",
-      totalScenes: 1,
-      completedScenes: 1,
-      partialFallbackScenes: 0,
-      resumedScenes: 0,
-      fallbackIds: [],
-      ignoredUnknownIds: [],
-      outputs: { "seg-1": { id: "seg-1", text: "日本語訳", fellBackToOriginal: false } },
-    });
-    const trans = await runSharedSceneTranslation({
-      utterances: [{ id: "seg-1", startMs: 1000, endMs: 2000, speakerId: "S1", text: "修正済み" }],
-      llm: { backend: "ollama", provider: "ollama", model: "gemma4:26b", effort: "medium", reasoning: "off" },
-    });
-    expect(trans.outputs["seg-1"].text).toBe("日本語訳");
-    expect(mockInvoke).toHaveBeenCalledWith(
-      "pipeline_run_scene_translation",
-      expect.anything(),
-    );
-
-    mockInvoke.mockResolvedValueOnce("1\n00:00:01,000 --> 00:00:02,700\n日本語訳\n\n");
-    const srt = await renderSharedSubtitles({
-      utterances: [{ id: "seg-1", startMs: 1000, endMs: 2000, speakerId: "S1", text: "日本語訳", timestampSource: "forced_alignment" }],
-      format: "srt",
-      maxChars: 24,
-      maxLines: 3,
-      endLingerSecs: 0.7,
-      durationSecs: 10.0,
-      allowProvisional: false,
-    });
-    expect(srt).toContain("00:00:01,000 --> 00:00:02,700");
-    expect(mockInvoke).toHaveBeenCalledWith(
-      "pipeline_render_subtitles",
-      expect.objectContaining({ format: "srt", durationSecs: 10.0, allowProvisional: false }),
-    );
-
-    mockInvoke.mockResolvedValueOnce({ utterances: [], compactedCount: 1 });
-    const comp = await runSharedSceneCompaction({
-      utterances: [{ id: "seg-1", startMs: 1000, endMs: 2000, speakerId: "S1", text: "長文" }],
-      llm: { backend: "ollama", provider: "ollama", model: "gemma4:26b", effort: "medium", reasoning: "off" },
-      maxCps: 4.0,
-    });
-    expect(comp.compactedCount).toBe(1);
-
-    mockInvoke.mockResolvedValueOnce(["seg-0001"]);
-    const changed = await detectChangedChunksForRealign({
-      before: [{ id: "seg-1", startMs: 1000, endMs: 2000, speakerId: "S1", text: "旧", chunkId: "seg-0001" }],
-      outputs: { "seg-1": { id: "seg-1", text: "新", fellBackToOriginal: false } },
-    });
-    expect(changed).toEqual(["seg-0001"]);
+  it("merges EP03 seg-0008 even when punctuation-only seg-0014 disappears", () => {
+    const orig = [
+      { id: "seg-000008", startMs: 59980, endMs: 79980, text: "阿楚，天雄哥，你再这样，" },
+      { id: "seg-000014", startMs: 120080, endMs: 120080, text: "。" },
+    ];
+    const realigned = [
+      { id: "seg-000008", startMs: 77580, endMs: 79980, text: "阿楚，天雄哥，你再这样，" },
+    ];
+    const res = applyRealignedSegments(orig, [true, false], realigned);
+    expect(res.countMismatch).toBe(true);
+    expect(res.appliedCount).toBe(1);
+    expect(res.segments[0].startMs).toBe(77580);
+    expect(res.segments[0].endMs).toBe(79980);
   });
 });

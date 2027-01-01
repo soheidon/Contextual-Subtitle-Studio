@@ -229,7 +229,9 @@ pub fn build_prerequisite_install_command(tool: &str) -> Result<(String, Vec<Str
                     "Invoke-WebRequest -Uri 'https://github.com/NVIDIA/NeMo-Speech.cpp/raw/main/scripts/install.ps1' -OutFile $tmp; ",
                     "& $tmp -BinaryOnly -Backend cuda -Profile server"
                 );
-                let shell = if std::process::Command::new("pwsh")
+                let mut pwsh_check = std::process::Command::new("pwsh");
+                apply_no_window(&mut pwsh_check);
+                let shell = if pwsh_check
                     .arg("--version")
                     .output()
                     .map(|o| o.status.success())
@@ -266,6 +268,7 @@ pub async fn pipeline_install_prerequisite(
     let (program, args) = build_prerequisite_install_command(&tool)?;
     let output = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&program);
+        apply_no_window(&mut cmd);
         cmd.args(&args);
         cmd.output()
     })
@@ -318,7 +321,9 @@ fn parse_first_version_line(output: &str) -> Option<String> {
 }
 
 fn run_version_command(program: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(program).args(args).output().ok()?;
+    let mut cmd = std::process::Command::new(program);
+    apply_no_window(&mut cmd);
+    let out = cmd.args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -346,7 +351,9 @@ fn check_ffmpeg_update(ffmpeg_path: Option<&str>) -> PrerequisiteVersionStatus {
         if is_choco {
             let mut update_available = false;
             let mut latest_version = None;
-            if let Ok(out) = std::process::Command::new("choco")
+            let mut choco_cmd = std::process::Command::new("choco");
+            apply_no_window(&mut choco_cmd);
+            if let Ok(out) = choco_cmd
                 .args(["outdated", "ffmpeg", "-r"])
                 .output()
             {
@@ -372,7 +379,9 @@ fn check_ffmpeg_update(ffmpeg_path: Option<&str>) -> PrerequisiteVersionStatus {
 
         let mut update_available = false;
         let mut latest_version = None;
-        if let Ok(out) = std::process::Command::new("winget")
+        let mut winget_cmd = std::process::Command::new("winget");
+        apply_no_window(&mut winget_cmd);
+        if let Ok(out) = winget_cmd
             .args(["upgrade", "--id", "Gyan.FFmpeg", "--exact", "--accept-source-agreements"])
             .output()
         {
@@ -554,6 +563,7 @@ pub async fn pipeline_update_prerequisite(
         build_prerequisite_update_command(&tool, report.ffmpeg.path.as_deref())?;
     let output = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&program);
+        apply_no_window(&mut cmd);
         cmd.args(&args);
         cmd.output()
     })
@@ -1377,6 +1387,25 @@ fn align_chunks_with_tokens_and_speakers(
             out.push(utt);
         }
     }
+    // Deduplicate exact-duplicate unresolved cues (same timestamp range & trimmed text),
+    // e.g. EP03 seg-0006/seg-0007 both emitting `unresolved 24.75..24.751 "啊！"`.
+    let mut deduped: Vec<AlignedUtterance> = Vec::with_capacity(out.len());
+    for utt in out {
+        if utt.timestamp_source == "unresolved" {
+            let trimmed = utt.text.trim();
+            let dup = deduped.iter().any(|prev| {
+                prev.timestamp_source == "unresolved"
+                    && prev.start_ms == utt.start_ms
+                    && prev.end_ms == utt.end_ms
+                    && prev.text.trim() == trimmed
+            });
+            if dup {
+                continue;
+            }
+        }
+        deduped.push(utt);
+    }
+    let mut out = deduped;
     // Enforce monotonic start_ms for same-speaker adjacent utterances without removing
     // genuine overlapping speech between different speakers.
     for i in 1..out.len() {
@@ -1834,21 +1863,22 @@ pub async fn pipeline_align_and_diarize_core(
         let audio_clone = audio_path.clone();
         let wav_clone = wav_path.clone();
         let ffmpeg_out = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(&ffmpeg)
-                .args([
-                    "-y",
-                    "-i",
-                    &audio_clone,
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    &wav_clone.to_string_lossy(),
-                ])
-                .output()
+            let mut cmd = std::process::Command::new(&ffmpeg);
+            apply_no_window(&mut cmd);
+            cmd.args([
+                "-y",
+                "-i",
+                &audio_clone,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                &wav_clone.to_string_lossy(),
+            ])
+            .output()
         })
         .await
         .map_err(|e| format!("ffmpeg タスクエラー: {e}"))?
@@ -1871,22 +1901,23 @@ pub async fn pipeline_align_and_diarize_core(
         let wav_for_nemo = effective_wav_path.clone();
         let rttm_for_nemo = rttm_path.clone();
         let nemo_out = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(&nemo)
-                .args([
-                    "diarize",
-                    &wav_for_nemo.to_string_lossy(),
-                    "--model",
-                    "nemotron-3-diarization",
-                    "--device",
-                    "cuda:0",
-                    "--preset",
-                    "v3-offline",
-                    "--format",
-                    "rttm",
-                    "--output",
-                    &rttm_for_nemo.to_string_lossy(),
-                ])
-                .output()
+            let mut cmd = std::process::Command::new(&nemo);
+            apply_no_window(&mut cmd);
+            cmd.args([
+                "diarize",
+                &wav_for_nemo.to_string_lossy(),
+                "--model",
+                "nemotron-3-diarization",
+                "--device",
+                "cuda:0",
+                "--preset",
+                "v3-offline",
+                "--format",
+                "rttm",
+                "--output",
+                &rttm_for_nemo.to_string_lossy(),
+            ])
+            .output()
         })
         .await
         .map_err(|e| format!("nemo-speech タスクエラー: {e}"))?
@@ -1917,6 +1948,7 @@ pub async fn pipeline_align_and_diarize_core(
     }
     let docker_out = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&docker);
+        apply_no_window(&mut cmd);
         cmd.args([
             "run",
             "--rm",
@@ -3164,5 +3196,72 @@ mod outlier_token_tests {
         assert_eq!(repair_outlier_tokens_in_place(&mut normal), 0);
         assert_eq!(normal[0].start_ms, 1_000);
         assert_eq!(normal[2].end_ms, 2_700);
+    }
+
+    #[test]
+    fn test_align_chunks_clamps_ep03_seg0008_two_leading_tokens() {
+        // Real EP03 seg-0008: `阿楚，` snapped 17.68s ahead of `天雄哥，你再这样，`.
+        let chunks = vec![AlignChunkOutputDto {
+            chunk_id: "seg-0008".into(),
+            start_secs: 59.98,
+            end_secs: 79.98,
+            status: "ok".into(),
+            timestamp_source: "forced_alignment".into(),
+            text: "阿楚，天雄哥，你再这样，".into(),
+            tokens: vec![
+                tok("阿", 60_100, 60_220),
+                tok("楚", 60_220, 60_220),
+                tok("天", 77_900, 78_060),
+                tok("雄", 78_060, 78_140),
+                tok("哥", 78_140, 79_340),
+                tok("你", 79_340, 79_420),
+                tok("再", 79_420, 79_660),
+                tok("这", 79_660, 79_820),
+                tok("样", 79_900, 79_980),
+            ],
+        }];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start_ms, 77_580);
+        assert_eq!(segs[0].end_ms, 79_980);
+        assert_eq!(segs[0].end_ms - segs[0].start_ms, 2_400);
+    }
+
+    #[test]
+    fn test_align_chunks_deduplicates_exact_unresolved_cues() {
+        // Real EP03 seg-0006 / seg-0007: duplicate unresolved `啊！` at 24.75..24.751.
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "seg-0006".into(),
+                start_secs: 24.75,
+                end_secs: 24.751,
+                status: "unresolved".into(),
+                timestamp_source: "unresolved".into(),
+                text: "啊！".into(),
+                tokens: vec![],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0007".into(),
+                start_secs: 24.75,
+                end_secs: 24.751,
+                status: "unresolved".into(),
+                timestamp_source: "unresolved".into(),
+                text: "啊！".into(),
+                tokens: vec![],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0015".into(),
+                start_secs: 151.90,
+                end_secs: 152.00,
+                status: "unresolved".into(),
+                timestamp_source: "unresolved".into(),
+                text: "啊！".into(),
+                tokens: vec![],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start_ms, 24_750);
+        assert_eq!(segs[1].start_ms, 151_900);
     }
 }

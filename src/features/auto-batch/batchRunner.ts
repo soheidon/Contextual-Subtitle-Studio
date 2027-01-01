@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { AlignedUtterance } from "../pipeline/types";
 import {
+  applyRealignedSegments,
   detectSharedScreenLineOverflows,
   filterSharedValidProvisional,
   recoverSharedUnresolvedAlignments,
@@ -623,12 +624,20 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               segments: realignSegs,
               resume: shouldResumeStage(settings.rerunFromStage, "alignment", settings.forceRerunStages),
             });
-            if (realigned.segments && realigned.segments.length === cues.length) {
-              cues = cues.map((c, idx) => {
-                // Keep valid unchanged cues untouched (0ms change).
-                if (!targetSet.has(c.id)) return c;
-                return realigned.segments[idx] ?? c;
-              });
+            if (realigned.segments && realigned.segments.length > 0) {
+              const merged = applyRealignedSegments(
+                cues,
+                cues.map((c) => targetSet.has(c.id)),
+                realigned.segments,
+              );
+              cues = merged.segments;
+              if (merged.countMismatch) {
+                addLog(
+                  "warning",
+                  LOG_TAG,
+                  `${activeFileLabel} 差分再アラインメント件数不一致（入力=${realignSegs.length} / 結果=${realigned.segments.length}）。テキスト一致で ${merged.appliedCount} 件を安全に反映しました`,
+                );
+              }
             }
           }
         } else if (settings.enableLlmCorrection && cues.length === 0) {

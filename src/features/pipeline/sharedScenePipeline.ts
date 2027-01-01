@@ -404,3 +404,64 @@ export async function filterSharedValidProvisional(
     utterances,
   });
 }
+
+export interface RealignMergeResult<T> {
+  segments: T[];
+  countMismatch: boolean;
+  appliedCount: number;
+}
+
+/**
+ * Safely merges differential realignment results into target cues without
+ * silently discarding valid timestamps when chunk count changes (e.g.
+ * punctuation-only merging or duplicate unresolved deduplication).
+ */
+export function applyRealignedSegments<
+  T extends { startMs: number; endMs: number; text: string },
+>(
+  original: T[],
+  targetFlags: boolean[],
+  realigned: T[],
+): RealignMergeResult<T> {
+  if (realigned.length === original.length) {
+    let appliedCount = 0;
+    const segments = original.map((orig, idx) => {
+      if (!targetFlags[idx]) return orig;
+      const cand = realigned[idx];
+      if (!cand) return orig;
+      appliedCount += 1;
+      return cand;
+    });
+    return { segments, countMismatch: false, appliedCount };
+  }
+
+  let cursor = 0;
+  let appliedCount = 0;
+  const segments = original.map((orig, idx) => {
+    const norm = orig.text.trim();
+    if (!targetFlags[idx]) {
+      // Advance cursor past matching non-target results so later target cues
+      // with identical text (e.g. "嗯", "啊！") cannot steal earlier timestamps.
+      if (norm) {
+        for (let j = cursor; j < realigned.length; j += 1) {
+          if (realigned[j]?.text.trim() === norm) {
+            cursor = j + 1;
+            break;
+          }
+        }
+      }
+      return orig;
+    }
+    if (!norm) return orig;
+    for (let j = cursor; j < realigned.length; j += 1) {
+      const cand = realigned[j];
+      if (cand && cand.endMs > cand.startMs && cand.text.trim() === norm) {
+        cursor = j + 1;
+        appliedCount += 1;
+        return cand;
+      }
+    }
+    return orig;
+  });
+  return { segments, countMismatch: true, appliedCount };
+}
