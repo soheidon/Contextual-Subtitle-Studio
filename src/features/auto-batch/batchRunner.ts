@@ -1177,6 +1177,17 @@ export async function runHandoffReceiveBatch(
               setStage("correction", "原語 LLM 補正", `場面 ${evt.sceneIndex}/${evt.sceneTotal}`, pct);
             },
           });
+          let corrFallback = corrSummary.fallbackIds.length;
+          addLog(
+            corrFallback > 0 ? "warning" : "info",
+            LOG_TAG,
+            `${label} 原語 LLM 補正完了: 場面 ${corrSummary.completedScenes}/${corrSummary.totalScenes} (再利用=${corrSummary.resumedScenes}, fallback=${corrFallback}/${exportUtts.length})`,
+          );
+          if (corrFallback >= exportUtts.length) {
+            throw new Error(
+              `原語 LLM 補正が全件フォールバックしました (${corrFallback}/${exportUtts.length} 件)。CLI パス・ログイン状態・モデル設定を確認してください。`,
+            );
+          }
           let changedCount = 0;
           exportUtts = exportUtts.map((u) => {
             const out = corrSummary.outputs[u.id];
@@ -1240,6 +1251,17 @@ export async function runHandoffReceiveBatch(
               setStage("translation", "日本語翻訳", `場面 ${evt.sceneIndex}/${evt.sceneTotal}`, pct);
             },
           });
+          const transFallback = transSummary.fallbackIds.length;
+          addLog(
+            transFallback > 0 ? "warning" : "info",
+            LOG_TAG,
+            `${label} 日本語翻訳完了: 場面 ${transSummary.completedScenes}/${transSummary.totalScenes} (再利用=${transSummary.resumedScenes}, fallback=${transFallback}/${exportUtts.length})`,
+          );
+          if (transFallback >= exportUtts.length) {
+            throw new Error(
+              `日本語翻訳が全件フォールバックしました (${transFallback}/${exportUtts.length} 件)。未翻訳の原語のまま _jp.srt を保存しないためエラー終了します。CLI パス・ログイン状態・モデル設定を確認してください。`,
+            );
+          }
           let jpUtts: SceneUtteranceDto[] = exportUtts.map((u) => {
             const out = transSummary.outputs[u.id];
             return out ? { ...u, text: out.text } : u;

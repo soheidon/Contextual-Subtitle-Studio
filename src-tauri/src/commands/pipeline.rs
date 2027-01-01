@@ -2462,6 +2462,54 @@ fn build_agy_cli_args(
     args
 }
 
+/// Resolve a CLI executable (`codex`, `agy`, etc.) by checking `PATH` first and then
+/// common Windows install locations (`%APPDATA%\npm`, `%LOCALAPPDATA%\agy\bin`, etc.).
+/// Ensures GUI apps launched without an npm-enriched `PATH` still find `codex.cmd`.
+fn resolve_cli_executable(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        let candidates_ext = [".cmd", ".exe", ".bat", ""];
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for ext in candidates_ext {
+                    let p = dir.join(format!("{name}{ext}"));
+                    if p.is_file() {
+                        return p.to_string_lossy().to_string();
+                    }
+                }
+            }
+        }
+        let mut fallback_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            fallback_dirs.push(std::path::PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local_p = std::path::PathBuf::from(local);
+            fallback_dirs.push(local_p.join(name).join("bin"));
+            fallback_dirs.push(local_p.join("Programs").join(name));
+            fallback_dirs.push(local_p.join("Programs").join("nodejs"));
+            fallback_dirs.push(local_p.join("agy").join("bin"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let prof_p = std::path::PathBuf::from(profile);
+            fallback_dirs.push(prof_p.join(".local").join("bin"));
+            fallback_dirs.push(prof_p.join("AppData").join("Roaming").join("npm"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            fallback_dirs.push(std::path::PathBuf::from(pf).join("nodejs"));
+        }
+        for dir in fallback_dirs {
+            for ext in candidates_ext {
+                let p = dir.join(format!("{name}{ext}"));
+                if p.is_file() {
+                    return p.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
 fn apply_no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
@@ -2590,23 +2638,24 @@ pub async fn pipeline_cli_chat(
             }
             args.push("-".to_string());
 
+            let codex_bin = resolve_cli_executable("codex");
             let mut child = if cfg!(windows) {
                 let mut cmd = Command::new("cmd.exe");
                 apply_no_window(&mut cmd);
-                cmd.arg("/C").arg("codex").args(&args);
+                cmd.arg("/C").arg(&codex_bin).args(&args);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
             } else {
-                Command::new("codex")
+                Command::new(&codex_bin)
                     .args(&args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
             }
-            .map_err(|e| format!("Codex CLI 起動失敗: {e}"))?;
+            .map_err(|e| format!("Codex CLI 起動失敗 ({codex_bin}): {e}"))?;
 
             if let Some(mut stdin) = child.stdin.take() {
                 stdin
@@ -2665,14 +2714,15 @@ pub async fn pipeline_cli_chat(
         } else if prov.contains("agy") || prov.contains("antigravity") {
             let args = build_agy_cli_args(&model, &eff, reasoning_on, &combined_prompt);
 
-            let mut agy_cmd = Command::new("agy");
+            let agy_bin = resolve_cli_executable("agy");
+            let mut agy_cmd = Command::new(&agy_bin);
             apply_no_window(&mut agy_cmd);
             let child = agy_cmd
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("Antigravity CLI 起動失敗: {e}"))?;
+                .map_err(|e| format!("Antigravity CLI 起動失敗 ({agy_bin}): {e}"))?;
             let output = wait_child_with_timeout(
                 child,
                 std::time::Duration::from_secs(CLI_CHAT_TIMEOUT_SECS),
@@ -3799,5 +3849,11 @@ mod outlier_token_tests {
         let args_on = build_agy_cli_args("gemini-helium", "", true, "hello");
         assert!(args_on.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(args_on.windows(2).any(|w| w == ["--model", "gemini-helium-medium"]));
+    }
+
+    #[test]
+    fn test_resolve_cli_executable_non_empty() {
+        let resolved = resolve_cli_executable("definitely_nonexistent_css_cli_bin_xyz");
+        assert_eq!(resolved, "definitely_nonexistent_css_cli_bin_xyz");
     }
 }

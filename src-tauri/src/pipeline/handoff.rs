@@ -156,10 +156,12 @@ fn now_unix_secs() -> u64 {
 }
 
 fn sanitize_bundle_dir_name(job_id: &str, base_name: &str) -> String {
-    let raw = if !job_id.trim().is_empty() {
-        job_id.trim()
-    } else {
+    // Prefer base_name (no hash suffix) so GUI and CLI always overwrite the
+    // same handoff bundle directory for a given video.
+    let raw = if !base_name.trim().is_empty() {
         base_name.trim()
+    } else {
+        job_id.trim()
     };
     sanitize_id_part(raw)
 }
@@ -933,5 +935,69 @@ mod tests {
             assert!(load_handoff_bundle(&bad_bundle).is_err(), "expected rejection for base_name={bad}");
             assert!(list_handoff_bundles(root).unwrap().is_empty(), "expected list skip for base_name={bad}");
         }
+    }
+
+    #[test]
+    fn test_handoff_bundle_uses_base_name_and_overwrites_same_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let first = write_handoff_bundle(&HandoffExportRequest {
+            handoff_root: root.to_string_lossy().to_string(),
+            job_id: "ep04".to_string(),
+            source_file_name: "ep04.mp4".to_string(),
+            base_name: "ep04".to_string(),
+            language: "zh-CN".to_string(),
+            mode: "dual".to_string(),
+            engine1: "qwen3-asr".to_string(),
+            engine2: Some("firered-asr2-aed".to_string()),
+            anchor: 1,
+            duration_secs: Some(120.0),
+            output_tag: None,
+            asr1: None,
+            asr2: None,
+            aligned: vec![AlignedUtterance {
+                id: "seg-000001".to_string(),
+                start_ms: 0,
+                end_ms: 1000,
+                speaker_id: Some("S1".to_string()),
+                text: "旧台词".to_string(),
+                timestamp_source: "forced_alignment".to_string(),
+            }],
+        })
+        .unwrap();
+
+        let second = write_handoff_bundle(&HandoffExportRequest {
+            handoff_root: root.to_string_lossy().to_string(),
+            job_id: "ep04_393616bb".to_string(),
+            source_file_name: "ep04.mp4".to_string(),
+            base_name: "ep04".to_string(),
+            language: "zh-CN".to_string(),
+            mode: "dual".to_string(),
+            engine1: "qwen3-asr".to_string(),
+            engine2: Some("firered-asr2-aed".to_string()),
+            anchor: 1,
+            duration_secs: Some(120.0),
+            output_tag: None,
+            asr1: None,
+            asr2: None,
+            aligned: vec![AlignedUtterance {
+                id: "seg-000001".to_string(),
+                start_ms: 0,
+                end_ms: 1200,
+                speaker_id: Some("S1".to_string()),
+                text: "新台词".to_string(),
+                timestamp_source: "forced_alignment".to_string(),
+            }],
+        })
+        .unwrap();
+
+        assert_eq!(Path::new(&first.bundle_dir).file_name().unwrap(), "ep04");
+        assert_eq!(first.bundle_dir, second.bundle_dir);
+        let listed = list_handoff_bundles(root).unwrap();
+        assert_eq!(listed.len(), 1);
+        let loaded = load_handoff_bundle(Path::new(&second.bundle_dir)).unwrap();
+        assert_eq!(loaded.aligned[0].text, "新台词");
+        assert_eq!(loaded.manifest.job_id, "ep04_393616bb");
     }
 }
