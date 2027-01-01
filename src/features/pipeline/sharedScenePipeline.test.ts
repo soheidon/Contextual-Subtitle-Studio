@@ -53,4 +53,42 @@ describe("applyRealignedSegments", () => {
     expect(res.segments[0].startMs).toBe(77580);
     expect(res.segments[0].endMs).toBe(79980);
   });
+
+  it("preserves original IDs/texts without duplicates on shifted IDs (equal & mismatch)", () => {
+    // Mismatch case mirroring EP03 seg-000008/seg-000009 duplicate-ID bug.
+    const origMismatch = [
+      { id: "seg-000008", startMs: 59980, endMs: 79980, text: "阿楚，天雄哥，你再这样，" },
+      { id: "seg-000009", startMs: 80140, endMs: 82540, text: "他可就不是喝两口冷水这么简单了。" },
+      { id: "seg-000010", startMs: 98170, endMs: 101090, text: "但求世间万事，" },
+    ];
+    const realignedMismatch = [
+      { id: "seg-000007", startMs: 78300, endMs: 79980, text: "阿楚，天雄哥，你再这样，" },
+      { id: "seg-000009", startMs: 98170, endMs: 101090, text: "但求世间万事，" },
+    ];
+    const mmRes = applyRealignedSegments(origMismatch, [true, true, false], realignedMismatch);
+    expect(mmRes.countMismatch).toBe(true);
+    expect(mmRes.segments.map((s) => s.id)).toEqual(["seg-000008", "seg-000009", "seg-000010"]);
+    expect(new Set(mmRes.segments.map((s) => s.id)).size).toBe(3);
+    expect(mmRes.segments[0].startMs).toBe(78300);
+    expect(mmRes.segments[0].text).toBe("阿楚，天雄哥，你再这样，");
+    expect(mmRes.segments[1]).toBe(origMismatch[1]);
+
+    // Equal-count case: shifted IDs must keep orig.id and invalid interval must not overwrite valid orig.
+    const origEqual = [
+      { id: "seg-000001", startMs: 1000, endMs: 2000, text: "甲" },
+      { id: "seg-000002", startMs: 3000, endMs: 4000, text: "乙" },
+    ];
+    const realignedEqual = [
+      { id: "seg-000002", startMs: 1100, endMs: 2200, text: "別テキスト" },
+      { id: "seg-000099", startMs: 5000, endMs: 5000, text: "乙" },
+    ];
+    const eqRes = applyRealignedSegments(origEqual, [true, true], realignedEqual);
+    expect(eqRes.countMismatch).toBe(false);
+    expect(eqRes.appliedCount).toBe(1);
+    expect(eqRes.segments.map((s) => s.id)).toEqual(["seg-000001", "seg-000002"]);
+    expect(eqRes.segments[0].text).toBe("甲");
+    expect(eqRes.segments[0].startMs).toBe(1100);
+    expect(eqRes.segments[0].endMs).toBe(2200);
+    expect(eqRes.segments[1]).toBe(origEqual[1]);
+  });
 });

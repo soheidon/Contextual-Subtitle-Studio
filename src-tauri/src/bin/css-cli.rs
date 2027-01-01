@@ -2229,8 +2229,12 @@ where
     let realigned = realign_fn(corrected_full, realign_segs).await?;
     if realigned.len() == aligned_utterances.len() {
         for (idx, r) in realigned.into_iter().enumerate() {
-            if target_set.contains(aligned_utterances[idx].id.as_str()) {
-                aligned_utterances[idx] = r;
+            let u = &mut aligned_utterances[idx];
+            if target_set.contains(u.id.as_str()) && r.end_ms > r.start_ms {
+                u.start_ms = r.start_ms;
+                u.end_ms = r.end_ms;
+                u.speaker_id = r.speaker_id;
+                u.timestamp_source = r.timestamp_source;
             }
         }
     } else {
@@ -2591,5 +2595,148 @@ mod tests {
             plan_import.output_dir,
             PathBuf::from(&exported.bundle_dir).join("output")
         );
+    }
+
+    #[tokio::test]
+    async fn test_apply_correction_and_realign_preserves_ids_and_rejects_invalid_equal_count() {
+        let scene_utts = vec![
+            SceneUtterance {
+                id: "seg-000001".into(),
+                start_ms: 1000,
+                end_ms: 2000,
+                speaker_id: Some("S1".into()),
+                text: "旧1".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+            SceneUtterance {
+                id: "seg-000002".into(),
+                start_ms: 3000,
+                end_ms: 4000,
+                speaker_id: Some("S1".into()),
+                text: "旧2".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+        ];
+        let mut outputs = std::collections::BTreeMap::new();
+        outputs.insert(
+            "seg-000001".into(),
+            SceneItemOutput {
+                id: "seg-000001".into(),
+                text: "新1".into(),
+                reason: None,
+                fell_back_to_original: false,
+                untranslated: false,
+            },
+        );
+        outputs.insert(
+            "seg-000002".into(),
+            SceneItemOutput {
+                id: "seg-000002".into(),
+                text: "新2".into(),
+                reason: None,
+                fell_back_to_original: false,
+                untranslated: false,
+            },
+        );
+
+        // Equal-count case with shifted IDs and one invalid (zero-length) candidate.
+        let mut aligned_eq = vec![
+            AlignedUtterance {
+                id: "seg-000001".into(),
+                start_ms: 1000,
+                end_ms: 2000,
+                speaker_id: Some("S1".into()),
+                text: "旧1".into(),
+                timestamp_source: "forced_alignment".into(),
+            },
+            AlignedUtterance {
+                id: "seg-000002".into(),
+                start_ms: 3000,
+                end_ms: 4000,
+                speaker_id: Some("S1".into()),
+                text: "旧2".into(),
+                timestamp_source: "forced_alignment".into(),
+            },
+        ];
+        apply_correction_and_realign_if_changed(
+            &scene_utts,
+            &outputs,
+            &mut aligned_eq,
+            |_full, _segs| async move {
+                Ok(vec![
+                    AlignedUtterance {
+                        id: "seg-000002".into(), // shifted ID (would collide!)
+                        start_ms: 1100,
+                        end_ms: 2200,
+                        speaker_id: Some("S2".into()),
+                        text: "別テキスト".into(),
+                        timestamp_source: "forced_alignment".into(),
+                    },
+                    AlignedUtterance {
+                        id: "seg-000099".into(),
+                        start_ms: 5000,
+                        end_ms: 5000, // invalid zero-length interval
+                        speaker_id: Some("S2".into()),
+                        text: "新2".into(),
+                        timestamp_source: "unresolved".into(),
+                    },
+                ])
+            },
+        )
+        .await
+        .expect("equal-count realign");
+        assert_eq!(aligned_eq[0].id, "seg-000001");
+        assert_eq!(aligned_eq[0].text, "新1");
+        assert_eq!(aligned_eq[0].start_ms, 1100);
+        assert_eq!(aligned_eq[0].end_ms, 2200);
+        assert_eq!(aligned_eq[1].id, "seg-000002");
+        assert_eq!(aligned_eq[1].start_ms, 3000);
+        assert_eq!(aligned_eq[1].end_ms, 4000);
+
+        // Mismatch-count case with shifted IDs preserves original IDs without duplicates.
+        let mut aligned_mm = vec![
+            AlignedUtterance {
+                id: "seg-000001".into(),
+                start_ms: 1000,
+                end_ms: 2000,
+                speaker_id: Some("S1".into()),
+                text: "旧1".into(),
+                timestamp_source: "forced_alignment".into(),
+            },
+            AlignedUtterance {
+                id: "seg-000002".into(),
+                start_ms: 3000,
+                end_ms: 4000,
+                speaker_id: Some("S1".into()),
+                text: "旧2".into(),
+                timestamp_source: "forced_alignment".into(),
+            },
+        ];
+        apply_correction_and_realign_if_changed(
+            &scene_utts,
+            &outputs,
+            &mut aligned_mm,
+            |_full, _segs| async move {
+                Ok(vec![AlignedUtterance {
+                    id: "seg-000002".into(), // shifted ID (would collide with index 1!)
+                    start_ms: 1200,
+                    end_ms: 2300,
+                    speaker_id: Some("S1".into()),
+                    text: "新1".into(),
+                    timestamp_source: "forced_alignment".into(),
+                }])
+            },
+        )
+        .await
+        .expect("mismatch realign");
+        assert_eq!(aligned_mm[0].id, "seg-000001");
+        assert_eq!(aligned_mm[0].start_ms, 1200);
+        assert_eq!(aligned_mm[0].end_ms, 2300);
+        assert_eq!(aligned_mm[1].id, "seg-000002");
+        assert_eq!(aligned_mm[1].start_ms, 3000);
     }
 }

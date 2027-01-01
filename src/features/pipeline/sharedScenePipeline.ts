@@ -417,20 +417,37 @@ export interface RealignMergeResult<T> {
  * punctuation-only merging or duplicate unresolved deduplication).
  */
 export function applyRealignedSegments<
-  T extends { startMs: number; endMs: number; text: string },
+  T extends {
+    id: string;
+    startMs: number;
+    endMs: number;
+    text: string;
+    speakerId?: string | null;
+    timestampSource?: string;
+  },
 >(
   original: T[],
   targetFlags: boolean[],
   realigned: T[],
 ): RealignMergeResult<T> {
+  const mergeTimingOnly = (orig: T, cand: T): T => ({
+    ...orig,
+    startMs: cand.startMs,
+    endMs: cand.endMs,
+    ...(cand.speakerId !== undefined ? { speakerId: cand.speakerId } : {}),
+    ...(cand.timestampSource !== undefined
+      ? { timestampSource: cand.timestampSource }
+      : {}),
+  });
+
   if (realigned.length === original.length) {
     let appliedCount = 0;
     const segments = original.map((orig, idx) => {
       if (!targetFlags[idx]) return orig;
       const cand = realigned[idx];
-      if (!cand) return orig;
+      if (!cand || !(cand.endMs > cand.startMs)) return orig;
       appliedCount += 1;
-      return cand;
+      return mergeTimingOnly(orig, cand);
     });
     return { segments, countMismatch: false, appliedCount };
   }
@@ -458,7 +475,7 @@ export function applyRealignedSegments<
       if (cand && cand.endMs > cand.startMs && cand.text.trim() === norm) {
         cursor = j + 1;
         appliedCount += 1;
-        return cand;
+        return mergeTimingOnly(orig, cand);
       }
     }
     return orig;
