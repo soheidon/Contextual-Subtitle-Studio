@@ -212,27 +212,40 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
   activeAbort = new AbortController();
   const signal = activeAbort.signal;
   const localLang = normalizeLocalLang(settings.language);
-  let outputDest: FinalOutputDest = "both";
+  let outputDestSrc: FinalOutputDest = "both";
+  let outputDestJp: FinalOutputDest = "both";
   let tempCleanup: TempFileCleanup = "keep";
   try {
     const svc = await getServiceSettings();
     const rawDest = (svc as { final_output_dest?: string }).final_output_dest;
-    if (rawDest === "both" || rawDest === "work_dir" || rawDest === "source_dir") {
-      outputDest = rawDest;
-    }
+    const legacyDest: FinalOutputDest =
+      rawDest === "both" || rawDest === "work_dir" || rawDest === "source_dir"
+        ? rawDest
+        : "both";
+    const rawSrc = (svc as { final_output_dest_src?: string }).final_output_dest_src;
+    const rawJp = (svc as { final_output_dest_jp?: string }).final_output_dest_jp;
+    outputDestSrc =
+      rawSrc === "both" || rawSrc === "work_dir" || rawSrc === "source_dir"
+        ? rawSrc
+        : legacyDest;
+    outputDestJp =
+      rawJp === "both" || rawJp === "work_dir" || rawJp === "source_dir"
+        ? rawJp
+        : legacyDest;
     const rawClean = (svc as { temp_file_cleanup?: string }).temp_file_cleanup;
     if (rawClean === "keep" || rawClean === "after_transcribe" || rawClean === "after_export") {
       tempCleanup = rawClean;
     }
   } catch (e) {
     addLog("warning", LOG_TAG, `保存先設定の読込に失敗したため既定値(both)を使用します: ${String(e)}`);
-    outputDest = "both";
+    outputDestSrc = "both";
+    outputDestJp = "both";
   }
 
   addLog(
     "info",
     LOG_TAG,
-    `一括実行開始: 対象 ${targets.length} 本 / 言語=${settings.language} / 方式=${settings.mode} / ASR1=${settings.engine1}${settings.mode === "dual" ? ` / ASR2=${settings.engine2}` : ""} / 保存先=${outputDest}`,
+    `一括実行開始: 対象 ${targets.length} 本 / 言語=${settings.language} / 方式=${settings.mode} / ASR1=${settings.engine1}${settings.mode === "dual" ? ` / ASR2=${settings.engine2}` : ""} / 保存先(原語=${outputDestSrc}, 日本語=${outputDestJp})`,
   );
 
   let dictContent = "";
@@ -685,7 +698,8 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
           }
         }
 
-        const outDirs = resolveFinalOutputDirs(outputDest, video.path, workDir);
+        const srcOutDirs = resolveFinalOutputDirs(outputDestSrc, video.path, workDir);
+        const jpOutDirs = resolveFinalOutputDirs(outputDestJp, video.path, workDir);
         const stem = baseFileNameWithoutExt(video.path);
         const cleanTag = sanitizeOutputTag(settings.outputTag);
         const tagSuffix = cleanTag ? `_${cleanTag}` : "";
@@ -693,9 +707,9 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
         let savedSrc = video.hasSourceSubtitle;
         let savedJp = video.hasJapaneseSubtitle;
 
-        if (settings.saveSourceSubtitle && exportUtts.length > 0 && outDirs.length > 0) {
-          setStage("save_source", "原語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
-          addLog("info", LOG_TAG, `${activeFileLabel} 原語字幕を保存中 (${outDirs.length} 箇所${provSuffix ? "・参考用 _provisional" : ""})`);
+        if (settings.saveSourceSubtitle && exportUtts.length > 0 && srcOutDirs.length > 0) {
+          setStage("save_source", "原語字幕を保存中", `${srcOutDirs.length} 箇所へ書き出し中...`, 50);
+          addLog("info", LOG_TAG, `${activeFileLabel} 原語字幕を保存中 (${srcOutDirs.length} 箇所${provSuffix ? "・参考用 _provisional" : ""})`);
           const srcOverflows = await detectSharedScreenLineOverflows({
             utterances: exportUtts,
             maxChars: settings.srcMaxChars,
@@ -715,7 +729,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${tagSuffix}${provSuffix}.srt`, srt);
+            const paths = await saveToOutputDirs(srcOutDirs, `${stem}_${localLang}${tagSuffix}${provSuffix}.srt`, srt);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           if (settings.formatAss) {
@@ -728,19 +742,19 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_${localLang}${tagSuffix}${provSuffix}.ass`, ass);
+            const paths = await saveToOutputDirs(srcOutDirs, `${stem}_${localLang}${tagSuffix}${provSuffix}.ass`, ass);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           savedSrc = true;
           finishStage("save_source");
-        } else if (settings.saveSourceSubtitle && (exportUtts.length === 0 || outDirs.length === 0)) {
+        } else if (settings.saveSourceSubtitle && (exportUtts.length === 0 || srcOutDirs.length === 0)) {
           currentSteps = markStep(currentSteps, "save_source", "skipped");
-          addLog("warning", LOG_TAG, `${activeFileLabel} 原語字幕の保存をスキップしました (cues=${exportUtts.length}, dirs=${outDirs.length})`);
+          addLog("warning", LOG_TAG, `${activeFileLabel} 原語字幕の保存をスキップしました (cues=${exportUtts.length}, dirs=${srcOutDirs.length})`);
         }
 
         if (settings.saveJapaneseSubtitle && !settings.enableTranslation) {
           addLog("warning", LOG_TAG, `${activeFileLabel} 日本語翻訳がOFFのため日本語字幕の保存をスキップしました: ${video.fileName}`);
-        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && exportUtts.length > 0 && outDirs.length > 0) {
+        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && exportUtts.length > 0 && jpOutDirs.length > 0) {
           const transStart = Date.now();
           const transLabel = formatEngineLabel(settings.translationEngine);
           setStage("translation", "日本語翻訳", `${exportUtts.length} 件を場面単位 ID付き JSON で翻訳中...`, null);
@@ -826,8 +840,8 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             );
           }
 
-          setStage("save_jp", "日本語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
-          addLog("info", LOG_TAG, `${activeFileLabel} 日本語字幕を保存中 (${outDirs.length} 箇所)`);
+          setStage("save_jp", "日本語字幕を保存中", `${jpOutDirs.length} 箇所へ書き出し中...`, 50);
+          addLog("info", LOG_TAG, `${activeFileLabel} 日本語字幕を保存中 (${jpOutDirs.length} 箇所)`);
           const jpOverflows = await detectSharedScreenLineOverflows({
             utterances: jpUtts,
             maxChars: settings.jpMaxChars,
@@ -847,7 +861,7 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${tagSuffix}${provSuffix}.srt`, srt);
+            const paths = await saveToOutputDirs(jpOutDirs, `${stem}_jp${tagSuffix}${provSuffix}.srt`, srt);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           if (settings.formatAss) {
@@ -860,15 +874,15 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               durationSecs: mediaDurationSecs,
               allowProvisional: false,
             });
-            const paths = await saveToOutputDirs(outDirs, `${stem}_jp${tagSuffix}${provSuffix}.ass`, ass);
+            const paths = await saveToOutputDirs(jpOutDirs, `${stem}_jp${tagSuffix}${provSuffix}.ass`, ass);
             for (const p of paths) addLog("info", LOG_TAG, `${activeFileLabel} 保存完了: ${p}`);
           }
           savedJp = true;
           finishStage("save_jp");
-        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && (cues.length === 0 || outDirs.length === 0)) {
+        } else if (settings.saveJapaneseSubtitle && settings.enableTranslation && (cues.length === 0 || jpOutDirs.length === 0)) {
           currentSteps = markStep(currentSteps, "translation", "skipped");
           currentSteps = markStep(currentSteps, "save_jp", "skipped");
-          addLog("warning", LOG_TAG, `${activeFileLabel} 日本語翻訳・保存をスキップしました (cues=${cues.length}, dirs=${outDirs.length})`);
+          addLog("warning", LOG_TAG, `${activeFileLabel} 日本語翻訳・保存をスキップしました (cues=${cues.length}, dirs=${jpOutDirs.length})`);
         }
 
         // Phase E: Unified transient cleanup (`after_export`, local & UNC).

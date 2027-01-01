@@ -14,6 +14,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { joinDirPath } from "../../lib/pathUtils";
+import { getServiceSettings } from "../../lib/tauri";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import { EngineSelector } from "../pipeline/EngineSelector";
 import { RerunStageSelector } from "../pipeline/RerunStageSelector";
@@ -130,6 +131,28 @@ export function AutoBatchPage() {
   const navigate = useNavigate();
   const workDir = useProjectStore((s) => s.baseDir);
   const addLog = useAppLogStore((s) => s.addLog);
+  const [cliOutputDestSrc, setCliOutputDestSrc] = useState<"both" | "work_dir" | "source_dir">("both");
+  const [cliOutputDestJp, setCliOutputDestJp] = useState<"both" | "work_dir" | "source_dir">("both");
+  const [cliCleanupPolicy, setCliCleanupPolicy] = useState<"keep" | "after_transcribe" | "after_export">("keep");
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const svc = await getServiceSettings();
+        if (cancelled) return;
+        const legacy = svc.final_output_dest ?? "both";
+        setCliOutputDestSrc(svc.final_output_dest_src ?? legacy);
+        setCliOutputDestJp(svc.final_output_dest_jp ?? legacy);
+        setCliCleanupPolicy(svc.temp_file_cleanup ?? "keep");
+      } catch {
+        // Keep defaults if settings fail to load
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const settings = useAutoBatchStore((s) => s.settings);
   const videos = useAutoBatchStore((s) => s.videos);
@@ -365,6 +388,9 @@ export function AutoBatchPage() {
       inputPath: sampleInput,
       bundleDir: sampleBundle,
       workDir: workDir?.trim() || null,
+      outputDestSrc: cliOutputDestSrc,
+      outputDestJp: cliOutputDestJp,
+      cleanupPolicy: cliCleanupPolicy,
       cliExecutablePath: cliExePath,
     });
     addLog("info", "自動連続字幕作成", `CLI コマンド: ${cmd}`);
@@ -1494,6 +1520,9 @@ export function AutoBatchPage() {
               settings,
               inputPath: selectedTargets[0]?.path ?? videos[0]?.path ?? null,
               workDir: workDir?.trim() || null,
+              outputDestSrc: cliOutputDestSrc,
+              outputDestJp: cliOutputDestJp,
+              cleanupPolicy: cliCleanupPolicy,
               cliExecutablePath: cliExePath,
             })}
           </pre>

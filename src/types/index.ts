@@ -436,6 +436,8 @@ export interface ServiceSettings {
   splash_enabled: boolean;
   splash_duration_ms: number;
   final_output_dest?: "both" | "work_dir" | "source_dir";
+  final_output_dest_src?: "both" | "work_dir" | "source_dir";
+  final_output_dest_jp?: "both" | "work_dir" | "source_dir";
   temp_file_cleanup?: "keep" | "after_transcribe" | "after_export";
 }
 

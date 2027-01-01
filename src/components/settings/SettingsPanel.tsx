@@ -15,7 +15,6 @@ import { McpApiSettingsPanel } from "../../features/mcp-api-settings";
 import { AsrApiSettingsPanel } from "../../features/asr-api-settings";
 import { LocalAsrSettingsPanel } from "../../features/local-asr";
 import { OllamaSettingsPanel } from "../../features/ollama-settings";
-import { ModernSelect } from "../common/ModernSelect";
 import {
   getPipelineAutoSettings,
   savePipelineAutoSettings,
@@ -277,10 +276,12 @@ function DisplaySettingsTab() {
 const DEFAULT_FINAL_OUTPUT_DEST = "both" as const;
 const DEFAULT_TEMP_FILE_CLEANUP = "keep" as const;
 
-const FINAL_OUTPUT_DEST_OPTIONS = [
-  { value: "both" as const, label: "作業ディレクトリと元の動画フォルダの両方" },
-  { value: "work_dir" as const, label: "作業ディレクトリのみ（output フォルダ）" },
-  { value: "source_dir" as const, label: "元の動画フォルダのみ" },
+type FinalOutputDestValue = "both" | "work_dir" | "source_dir";
+type OutputDestTarget = "work_dir" | "source_dir";
+
+const OUTPUT_DEST_BUTTONS: { value: OutputDestTarget; label: string }[] = [
+  { value: "work_dir", label: "作業ディレクトリ" },
+  { value: "source_dir", label: "元の動画フォルダ" },
 ];
 
 const TEMP_FILE_CLEANUP_OPTIONS = [
@@ -289,8 +290,54 @@ const TEMP_FILE_CLEANUP_OPTIONS = [
   { value: "after_export" as const, label: "字幕保存後に削除" },
 ];
 
+function isDestSelected(dest: FinalOutputDestValue, target: OutputDestTarget): boolean {
+  return dest === "both" || dest === target;
+}
+
+function toggleOutputDest(
+  current: FinalOutputDestValue,
+  target: OutputDestTarget,
+): FinalOutputDestValue {
+  const hasWork = isDestSelected(current, "work_dir");
+  const hasSource = isDestSelected(current, "source_dir");
+  const nextWork = target === "work_dir" ? !hasWork : hasWork;
+  const nextSource = target === "source_dir" ? !hasSource : hasSource;
+  // Always keep at least one destination active.
+  if (!nextWork && !nextSource) return current;
+  if (nextWork && nextSource) return "both";
+  return nextWork ? "work_dir" : "source_dir";
+}
+
+const segmentedGroupStyle: React.CSSProperties = {
+  display: "inline-flex",
+  alignSelf: "flex-start",
+  padding: 3,
+  borderRadius: 10,
+  backgroundColor: "var(--surface-container-low)",
+  border: "1px solid var(--outline-variant)",
+  gap: 4,
+  flexWrap: "wrap",
+};
+
+function segmentedItemStyle(active: boolean): React.CSSProperties {
+  return {
+    padding: "6px 16px",
+    borderRadius: 7,
+    fontSize: 13,
+    fontWeight: active ? 600 : 500,
+    border: "none",
+    cursor: "pointer",
+    backgroundColor: active ? "var(--primary)" : "transparent",
+    color: active ? "var(--on-primary)" : "var(--on-surface-variant)",
+    transition: "background-color 0.15s ease, color 0.15s ease",
+  };
+}
+
 function FileStorageSettingsCard() {
-  const [finalOutputDest, setFinalOutputDest] = useState<"both" | "work_dir" | "source_dir">(
+  const [finalOutputDestSrc, setFinalOutputDestSrc] = useState<FinalOutputDestValue>(
+    DEFAULT_FINAL_OUTPUT_DEST,
+  );
+  const [finalOutputDestJp, setFinalOutputDestJp] = useState<FinalOutputDestValue>(
     DEFAULT_FINAL_OUTPUT_DEST,
   );
   const [tempFileCleanup, setTempFileCleanup] = useState<"keep" | "after_transcribe" | "after_export">(
@@ -304,7 +351,9 @@ function FileStorageSettingsCard() {
       try {
         const settings = await getServiceSettings();
         if (cancelled) return;
-        setFinalOutputDest(settings.final_output_dest ?? DEFAULT_FINAL_OUTPUT_DEST);
+        const legacy = settings.final_output_dest ?? DEFAULT_FINAL_OUTPUT_DEST;
+        setFinalOutputDestSrc(settings.final_output_dest_src ?? legacy);
+        setFinalOutputDestJp(settings.final_output_dest_jp ?? legacy);
         setTempFileCleanup(settings.temp_file_cleanup ?? DEFAULT_TEMP_FILE_CLEANUP);
       } catch {
         // Keep defaults if settings fail to load
@@ -314,14 +363,17 @@ function FileStorageSettingsCard() {
   }, []);
 
   const persist = async (
-    nextDest: "both" | "work_dir" | "source_dir",
+    nextSrc: FinalOutputDestValue,
+    nextJp: FinalOutputDestValue,
     nextCleanup: "keep" | "after_transcribe" | "after_export",
   ) => {
     try {
       const current = await getServiceSettings();
       await saveServiceSettings({
         ...current,
-        final_output_dest: nextDest,
+        final_output_dest: nextSrc,
+        final_output_dest_src: nextSrc,
+        final_output_dest_jp: nextJp,
         temp_file_cleanup: nextCleanup,
       });
       setMessage(null);
@@ -332,33 +384,85 @@ function FileStorageSettingsCard() {
 
   return (
     <div className="card">
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <span className="theme-picker-label">最終 SRT / ASS / JSON の保存先</span>
-          <ModernSelect
-            ariaLabel="最終 SRT / ASS / JSON の保存先"
-            value={finalOutputDest}
-            options={FINAL_OUTPUT_DEST_OPTIONS}
-            minWidth={310}
-            onChange={(next) => {
-              setFinalOutputDest(next);
-              void persist(next, tempFileCleanup);
-            }}
-          />
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingLeft: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 12, color: "var(--on-surface-variant)", minWidth: 56 }}>原語</span>
+              <div role="group" aria-label="原語字幕の保存先" style={segmentedGroupStyle}>
+                {OUTPUT_DEST_BUTTONS.map((btn) => {
+                  const active = isDestSelected(finalOutputDestSrc, btn.value);
+                  return (
+                    <button
+                      key={`src-${btn.value}`}
+                      type="button"
+                      aria-pressed={active}
+                      style={segmentedItemStyle(active)}
+                      onClick={() => {
+                        const next = toggleOutputDest(finalOutputDestSrc, btn.value);
+                        if (next === finalOutputDestSrc) return;
+                        setFinalOutputDestSrc(next);
+                        void persist(next, finalOutputDestJp, tempFileCleanup);
+                      }}
+                    >
+                      {btn.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 12, color: "var(--on-surface-variant)", minWidth: 56 }}>日本語</span>
+              <div role="group" aria-label="日本語字幕の保存先" style={segmentedGroupStyle}>
+                {OUTPUT_DEST_BUTTONS.map((btn) => {
+                  const active = isDestSelected(finalOutputDestJp, btn.value);
+                  return (
+                    <button
+                      key={`jp-${btn.value}`}
+                      type="button"
+                      aria-pressed={active}
+                      style={segmentedItemStyle(active)}
+                      onClick={() => {
+                        const next = toggleOutputDest(finalOutputDestJp, btn.value);
+                        if (next === finalOutputDestJp) return;
+                        setFinalOutputDestJp(next);
+                        void persist(finalOutputDestSrc, next, tempFileCleanup);
+                      }}
+                    >
+                      {btn.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
           <span className="theme-picker-label">一時ファイルの削除タイミング</span>
-          <ModernSelect
-            ariaLabel="一時ファイルの削除タイミング"
-            value={tempFileCleanup}
-            options={TEMP_FILE_CLEANUP_OPTIONS}
-            minWidth={310}
-            onChange={(next) => {
-              setTempFileCleanup(next);
-              void persist(finalOutputDest, next);
-            }}
-          />
+          <div role="radiogroup" aria-label="一時ファイルの削除タイミング" style={segmentedGroupStyle}>
+            {TEMP_FILE_CLEANUP_OPTIONS.map((opt) => {
+              const active = tempFileCleanup === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  style={segmentedItemStyle(active)}
+                  onClick={() => {
+                    if (tempFileCleanup === opt.value) return;
+                    setTempFileCleanup(opt.value);
+                    void persist(finalOutputDestSrc, finalOutputDestJp, opt.value);
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 

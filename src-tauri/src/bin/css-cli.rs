@@ -162,6 +162,14 @@ struct RunArgs {
     #[arg(long, default_value = "both")]
     output_dest: String,
 
+    /// Source-language output destination override: both | work_dir | source_dir
+    #[arg(long)]
+    output_dest_src: Option<String>,
+
+    /// Japanese output destination override: both | work_dir | source_dir
+    #[arg(long)]
+    output_dest_jp: Option<String>,
+
     /// Cleanup mode: never | after_export (keep is accepted as alias for never)
     #[arg(long)]
     cleanup: Option<String>,
@@ -1929,73 +1937,107 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 "provisional=true: 有効確定キューのみ参考用字幕として _provisional サフィックス付きで出力します（正式成功ではありません）",
             );
         }
-        let effective_output_dest = if args.no_video_dir_export {
+        let effective_output_dest_src = if args.no_video_dir_export {
             "work_dir"
         } else {
-            &args.output_dest
+            args.output_dest_src.as_deref().unwrap_or(&args.output_dest)
         };
-        let target_dirs = if plan.from_handoff.is_some() {
+        let effective_output_dest_jp = if args.no_video_dir_export {
+            "work_dir"
+        } else {
+            args.output_dest_jp.as_deref().unwrap_or(&args.output_dest)
+        };
+        let src_target_dirs = if plan.from_handoff.is_some() {
             vec![plan.output_dir.clone()]
         } else {
             resolve_export_dirs(
                 args.output_dir.as_ref().map(|_| &plan.output_dir),
-                effective_output_dest,
+                effective_output_dest_src,
+                &plan.input,
+                &plan.work_dir,
+            )
+        };
+        let jp_target_dirs = if plan.from_handoff.is_some() {
+            vec![plan.output_dir.clone()]
+        } else {
+            resolve_export_dirs(
+                args.output_dir.as_ref().map(|_| &plan.output_dir),
+                effective_output_dest_jp,
                 &plan.input,
                 &plan.work_dir,
             )
         };
         let linger_ms = shared_cfg.end_linger_ms();
         let mut all_exports_ok = true;
-        for dir in target_dirs {
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                log_event(args.log_format, false, "error", "export", &e.to_string());
-                return ExitCode::from(4);
-            }
-            let bundles: Vec<(&str, &[AlignedUtterance], usize, usize)> = if !translated_utterances.is_empty() {
+        let bundles: Vec<(&str, &[AlignedUtterance], usize, usize, &[PathBuf])> =
+            if !translated_utterances.is_empty() {
                 vec![
-                    (local_lang.as_str(), aligned_utterances.as_slice(), shared_cfg.src_max_chars, shared_cfg.src_max_lines),
-                    ("jp", translated_utterances.as_slice(), shared_cfg.jp_max_chars, shared_cfg.jp_max_lines),
+                    (
+                        local_lang.as_str(),
+                        aligned_utterances.as_slice(),
+                        shared_cfg.src_max_chars,
+                        shared_cfg.src_max_lines,
+                        src_target_dirs.as_slice(),
+                    ),
+                    (
+                        "jp",
+                        translated_utterances.as_slice(),
+                        shared_cfg.jp_max_chars,
+                        shared_cfg.jp_max_lines,
+                        jp_target_dirs.as_slice(),
+                    ),
                 ]
             } else {
-                vec![(local_lang.as_str(), aligned_utterances.as_slice(), shared_cfg.src_max_chars, shared_cfg.src_max_lines)]
+                vec![(
+                    local_lang.as_str(),
+                    aligned_utterances.as_slice(),
+                    shared_cfg.src_max_chars,
+                    shared_cfg.src_max_lines,
+                    src_target_dirs.as_slice(),
+                )]
             };
-            for (suffix, cues, max_chars, max_lines) in bundles {
-                let raw_export_utts: Vec<SceneUtterance> = cues
-                    .iter()
-                    .map(|u| SceneUtterance {
-                        id: u.id.clone(),
-                        start_ms: u.start_ms,
-                        end_ms: u.end_ms,
-                        speaker_id: u.speaker_id.clone(),
-                        text: u.text.clone(),
-                        chunk_id: None,
-                        asr2_text: None,
-                        timestamp_source: Some(u.timestamp_source.clone()),
-                    })
-                    .collect();
-                let scene_export_utts = if is_provisional_export {
-                    filter_valid_utterances_for_provisional(&raw_export_utts)
-                } else {
-                    raw_export_utts
-                };
-                let overflows = detect_screen_line_overflows(
-                    &scene_export_utts,
-                    max_chars,
-                    max_lines,
-                    shared_cfg.screen_max_lines,
+        for (suffix, cues, max_chars, max_lines, target_dirs) in bundles {
+            let raw_export_utts: Vec<SceneUtterance> = cues
+                .iter()
+                .map(|u| SceneUtterance {
+                    id: u.id.clone(),
+                    start_ms: u.start_ms,
+                    end_ms: u.end_ms,
+                    speaker_id: u.speaker_id.clone(),
+                    text: u.text.clone(),
+                    chunk_id: None,
+                    asr2_text: None,
+                    timestamp_source: Some(u.timestamp_source.clone()),
+                })
+                .collect();
+            let scene_export_utts = if is_provisional_export {
+                filter_valid_utterances_for_provisional(&raw_export_utts)
+            } else {
+                raw_export_utts
+            };
+            let overflows = detect_screen_line_overflows(
+                &scene_export_utts,
+                max_chars,
+                max_lines,
+                shared_cfg.screen_max_lines,
+            );
+            if !overflows.is_empty() {
+                log_event(
+                    args.log_format,
+                    false,
+                    "warning",
+                    "export",
+                    &format!(
+                        "同時発話の画面全体行数上限 ({} 行) を超過した区間が {} 件あります（発話削除・時刻変更は行っていません）",
+                        shared_cfg.screen_max_lines,
+                        overflows.len()
+                    ),
                 );
-                if !overflows.is_empty() {
-                    log_event(
-                        args.log_format,
-                        false,
-                        "warning",
-                        "export",
-                        &format!(
-                            "同時発話の画面全体行数上限 ({} 行) を超過した区間が {} 件あります（発話削除・時刻変更は行っていません）",
-                            shared_cfg.screen_max_lines,
-                            overflows.len()
-                        ),
-                    );
+            }
+            for dir in target_dirs {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    log_event(args.log_format, false, "error", "export", &e.to_string());
+                    return ExitCode::from(4);
                 }
                 for fmt in &plan.formats {
                     let (ext, content) = match fmt.as_str() {

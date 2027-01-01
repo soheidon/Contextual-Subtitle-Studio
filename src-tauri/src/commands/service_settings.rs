@@ -105,6 +105,10 @@ pub struct ServiceSettings {
     pub splash_duration_ms: u64,
     #[serde(default = "default_final_output_dest")]
     pub final_output_dest: String,
+    #[serde(default = "default_final_output_dest")]
+    pub final_output_dest_src: String,
+    #[serde(default = "default_final_output_dest")]
+    pub final_output_dest_jp: String,
     #[serde(default = "default_temp_file_cleanup")]
     pub temp_file_cleanup: String,
 }
@@ -138,6 +142,8 @@ impl Default for ServiceSettings {
             splash_enabled: DEFAULT_SPLASH_ENABLED,
             splash_duration_ms: DEFAULT_SPLASH_DURATION_MS,
             final_output_dest: DEFAULT_FINAL_OUTPUT_DEST.to_string(),
+            final_output_dest_src: DEFAULT_FINAL_OUTPUT_DEST.to_string(),
+            final_output_dest_jp: DEFAULT_FINAL_OUTPUT_DEST.to_string(),
             temp_file_cleanup: DEFAULT_TEMP_FILE_CLEANUP.to_string(),
         }
     }
@@ -483,6 +489,26 @@ pub fn get_service_settings(app: tauri::AppHandle) -> ServiceSettings {
             .filter(|s| matches!(*s, "both" | "work_dir" | "source_dir"))
             .map(|s| s.to_string())
             .unwrap_or_else(|| DEFAULT_FINAL_OUTPUT_DEST.to_string()),
+        final_output_dest_src: settings["final_output_dest_src"]
+            .as_str()
+            .filter(|s| matches!(*s, "both" | "work_dir" | "source_dir"))
+            .or_else(|| {
+                settings["final_output_dest"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "both" | "work_dir" | "source_dir"))
+            })
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| DEFAULT_FINAL_OUTPUT_DEST.to_string()),
+        final_output_dest_jp: settings["final_output_dest_jp"]
+            .as_str()
+            .filter(|s| matches!(*s, "both" | "work_dir" | "source_dir"))
+            .or_else(|| {
+                settings["final_output_dest"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "both" | "work_dir" | "source_dir"))
+            })
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| DEFAULT_FINAL_OUTPUT_DEST.to_string()),
         temp_file_cleanup: settings["temp_file_cleanup"]
             .as_str()
             .filter(|s| matches!(*s, "keep" | "after_transcribe" | "after_export"))
@@ -503,6 +529,8 @@ pub fn save_service_settings(
     current["splash_enabled"] = serde_json::Value::Bool(settings.splash_enabled);
     current["splash_duration_ms"] = serde_json::json!(settings.splash_duration_ms);
     current["final_output_dest"] = serde_json::Value::String(settings.final_output_dest);
+    current["final_output_dest_src"] = serde_json::Value::String(settings.final_output_dest_src);
+    current["final_output_dest_jp"] = serde_json::Value::String(settings.final_output_dest_jp);
     current["temp_file_cleanup"] = serde_json::Value::String(settings.temp_file_cleanup);
     write_settings(&app, &current)
 }

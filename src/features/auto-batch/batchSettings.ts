@@ -220,6 +220,8 @@ export function buildCssCliCommand(params: {
   bundleDir?: string | null;
   workDir?: string | null;
   outputDest?: "both" | "work_dir" | "source_dir";
+  outputDestSrc?: "both" | "work_dir" | "source_dir";
+  outputDestJp?: "both" | "work_dir" | "source_dir";
   cleanupPolicy?: "never" | "after_export" | "keep" | "after_transcribe";
   cliExecutablePath?: string | null;
 }): string {
@@ -327,8 +329,16 @@ export function buildCssCliCommand(params: {
       args.push("--to", "alignment");
     }
   }
-  if (params.outputDest && !isHandoffOnly) {
-    args.push("--output-dest", params.outputDest);
+  if (!isHandoffOnly) {
+    if (params.outputDestSrc) {
+      args.push("--output-dest-src", params.outputDestSrc);
+    }
+    if (params.outputDestJp) {
+      args.push("--output-dest-jp", params.outputDestJp);
+    }
+    if (params.outputDest && !params.outputDestSrc && !params.outputDestJp) {
+      args.push("--output-dest", params.outputDest);
+    }
   }
   if (settings.forceRerunStages && settings.forceRerunStages.length > 0) {
     args.push("--force-stages", settings.forceRerunStages.join(","));

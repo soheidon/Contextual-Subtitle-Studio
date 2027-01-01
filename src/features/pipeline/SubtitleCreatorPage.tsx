@@ -347,7 +347,11 @@ export function SubtitleCreatorPage() {
       let tempFileCleanup: "keep" | "after_transcribe" | "after_export" = "keep";
       try {
         const settings = await getServiceSettings();
-        finalOutputDest = settings.final_output_dest ?? "both";
+        const legacy = settings.final_output_dest ?? "both";
+        finalOutputDest =
+          label === "日本語"
+            ? (settings.final_output_dest_jp ?? legacy)
+            : (settings.final_output_dest_src ?? legacy);
         tempFileCleanup = settings.temp_file_cleanup ?? "keep";
       } catch {
         // Fallback to defaults if settings cannot be read

@@ -512,7 +512,8 @@ export function TranscribePage() {
         setSegments(anchorEngine === "2" ? segs2 : segs1);
       }
 
-      const finalOutputDest = serviceSettings?.final_output_dest ?? "both";
+      const finalOutputDest =
+        serviceSettings?.final_output_dest_src ?? serviceSettings?.final_output_dest ?? "both";
       const tempFileCleanup = serviceSettings?.temp_file_cleanup ?? "keep";
       const bundleDirs = outputDir.trim()
         ? [outputDir.trim()]
