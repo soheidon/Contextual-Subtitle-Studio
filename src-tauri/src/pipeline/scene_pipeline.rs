@@ -667,19 +667,73 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     Some(&stripped[start..=end])
 }
 
+/// Optional glossary / character / background context injected into scene LLM prompts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneContextHints {
+    #[serde(default)]
+    pub glossary_hint: String,
+    #[serde(default)]
+    pub background_hint: String,
+}
+
+impl SceneContextHints {
+    pub fn is_empty(&self) -> bool {
+        self.glossary_hint.trim().is_empty() && self.background_hint.trim().is_empty()
+    }
+}
+
+fn append_context_hints(prompt: &mut String, hints: Option<&SceneContextHints>) {
+    let Some(h) = hints else {
+        return;
+    };
+    if !h.glossary_hint.trim().is_empty() {
+        prompt.push_str(&format!(
+            "\n\n<glossary_hint>\n{}\n</glossary_hint>",
+            h.glossary_hint.trim()
+        ));
+    }
+    if !h.background_hint.trim().is_empty() {
+        prompt.push_str(&format!(
+            "\n\n<background_hint>\n{}\n</background_hint>",
+            h.background_hint.trim()
+        ));
+    }
+}
+
+/// Detect abnormal multi-cue bloat during source correction (e.g. LLM copying an entire
+/// overlapping `asr2` chunk into a short 2-char utterance like `"好，"` -> 60 chars).
+pub fn is_correction_bloated(original: &str, corrected: &str) -> bool {
+    let orig_len = original.chars().filter(|c| !c.is_whitespace()).count();
+    let corr_len = corrected.chars().filter(|c| !c.is_whitespace()).count();
+    orig_len > 0 && corr_len >= orig_len + 12 && (corr_len as f64) > (orig_len as f64) * 2.5
+}
+
 pub fn build_scene_correction_prompts(
     scene_index: usize,
     items: &[SceneUtterance],
     correction_mode: &str,
 ) -> (String, String) {
-    let system_prompt = format!(
+    build_scene_correction_prompts_with_context(scene_index, items, correction_mode, None)
+}
+
+pub fn build_scene_correction_prompts_with_context(
+    scene_index: usize,
+    items: &[SceneUtterance],
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
+) -> (String, String) {
+    let mut system_prompt = format!(
         "あなたはドラマ字幕の原語校正者です。\n\
          修正幅: {correction_mode}\n\
          以下に同じ場面・会話の流れに属する連続したセリフを JSON で渡します。\n\
          発話 ID（id）と件数を必ず維持し、原語のまま校正してください（日本語への翻訳は禁止）。\n\
+         asr2 は同音異義語・固有名詞確認の参考です。必ず current の 1 発話分のみを校正し、asr2 に含まれる前後の別セリフを取り込んで文を膨張させないでください。\n\
+         辞書・背景情報（glossary_hint / background_hint）が渡されている場合は固有名詞・人名・地名の表記を最優先で統一してください。\n\
          必ず次の JSON 形式のみで返してください:\n\
          {{\"items\": [{{\"id\": \"seg-000001\", \"corrected_text\": \"修正後の原語テキスト\", \"reason\": \"修正理由を日本語1文で\"}}]}}"
     );
+    append_context_hints(&mut system_prompt, context);
     let payload_items: Vec<serde_json::Value> = items
         .iter()
         .map(|u| {
@@ -708,12 +762,24 @@ pub fn build_scene_translation_prompts(
     scene_index: usize,
     items: &[SceneUtterance],
 ) -> (String, String) {
-    let system_prompt = "あなたはドラマ字幕の日本語翻訳者です。\n\
+    build_scene_translation_prompts_with_context(scene_index, items, None)
+}
+
+pub fn build_scene_translation_prompts_with_context(
+    scene_index: usize,
+    items: &[SceneUtterance],
+    context: Option<&SceneContextHints>,
+) -> (String, String) {
+    let mut system_prompt = "あなたはドラマ字幕の日本語翻訳者です。\n\
          以下に同じ場面・会話の流れに属する連続したセリフを JSON で渡します。\n\
          自然な日本語字幕に翻訳し、発話 ID（id）と件数を必ず維持してください。\n\
+         固有名詞（人名・地名・称号・組織名）は辞書・背景情報（glossary_hint / background_hint）の表記を最優先にし、中国語の人名・地名を安易にカタカナ化せず漢字表記を維持してください。\n\
+         話者の性別・一人称（私・俺・僕・あたし等）は辞書・背景情報と文脈に従い、根拠なく「俺」などの強い男性一人称を女性話者や不明話者に使わないでください。\n\
+         空・相槌・ノイズ発話に対して直前セリフの訳を流用しないでください。\n\
          必ず次の JSON 形式のみで返してください:\n\
          {\"items\": [{\"id\": \"seg-000001\", \"translated_text\": \"日本語訳\"}]}"
         .to_string();
+    append_context_hints(&mut system_prompt, context);
     let payload_items: Vec<serde_json::Value> = items
         .iter()
         .map(|u| {
@@ -893,6 +959,39 @@ pub async fn run_scene_llm_pipeline<F, Fut>(
     gap_threshold_ms: u64,
     max_items: usize,
     correction_mode: &str,
+    call_llm: F,
+    on_progress: impl FnMut(SceneProgressEvent),
+) -> Result<ScenePipelineSummary, String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    run_scene_llm_pipeline_with_context(
+        phase,
+        utterances,
+        job_dir,
+        resume,
+        gap_threshold_ms,
+        max_items,
+        correction_mode,
+        None,
+        call_llm,
+        on_progress,
+    )
+    .await
+}
+
+/// Unified scene-based LLM runner with optional glossary/character/background context hints.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_scene_llm_pipeline_with_context<F, Fut>(
+    phase: &str,
+    utterances: &[SceneUtterance],
+    job_dir: Option<&Path>,
+    resume: bool,
+    gap_threshold_ms: u64,
+    max_items: usize,
+    correction_mode: &str,
+    context: Option<&SceneContextHints>,
     mut call_llm: F,
     mut on_progress: impl FnMut(SceneProgressEvent),
 ) -> Result<ScenePipelineSummary, String>
@@ -945,9 +1044,14 @@ where
         }
 
         let (sys, usr) = if is_translation {
-            build_scene_translation_prompts(scene.scene_index, &scene.items)
+            build_scene_translation_prompts_with_context(scene.scene_index, &scene.items, context)
         } else {
-            build_scene_correction_prompts(scene.scene_index, &scene.items, correction_mode)
+            build_scene_correction_prompts_with_context(
+                scene.scene_index,
+                &scene.items,
+                correction_mode,
+                context,
+            )
         };
 
         let mut accepted: BTreeMap<String, SceneItemOutput> = BTreeMap::new();
@@ -979,9 +1083,18 @@ where
                     .cloned()
                     .collect();
                 let (r_sys, r_usr) = if is_translation {
-                    build_scene_translation_prompts(scene.scene_index, &missing_items)
+                    build_scene_translation_prompts_with_context(
+                        scene.scene_index,
+                        &missing_items,
+                        context,
+                    )
                 } else {
-                    build_scene_correction_prompts(scene.scene_index, &missing_items, correction_mode)
+                    build_scene_correction_prompts_with_context(
+                        scene.scene_index,
+                        &missing_items,
+                        correction_mode,
+                        context,
+                    )
                 };
                 let retry_raw = call_llm(r_sys, r_usr).await.unwrap_or_default();
                 match validate_scene_json_response(
@@ -1062,10 +1175,24 @@ where
         }
 
         // Fill any unresolved/fallback IDs with their exact original text (never drop or shift).
+        // For correction phase, guard against multi-cue ASR2 bloat copying adjacent lines.
         let mut final_items: Vec<SceneItemOutput> = Vec::with_capacity(scene.items.len());
         for u in &scene.items {
             if let Some(item) = accepted.remove(&u.id) {
-                final_items.push(item);
+                if !is_translation && is_correction_bloated(&u.text, &item.text) {
+                    if !fallback_ids.contains(&u.id) {
+                        fallback_ids.push(u.id.clone());
+                    }
+                    status = SceneBatchStatus::PartialFallback;
+                    final_items.push(SceneItemOutput {
+                        id: u.id.clone(),
+                        text: u.text.clone(),
+                        reason: Some("補正後の異常膨張を検出したため元テキストを保持".to_string()),
+                        fell_back_to_original: true,
+                    });
+                } else {
+                    final_items.push(item);
+                }
             } else {
                 final_items.push(SceneItemOutput {
                     id: u.id.clone(),
@@ -1637,6 +1764,35 @@ pub async fn run_scene_compaction_pipeline<F, Fut>(
     max_cps: f64,
     gap_threshold_ms: u64,
     max_items: usize,
+    call_llm: F,
+    on_progress: impl FnMut(SceneProgressEvent),
+) -> Result<(Vec<SceneUtterance>, usize), String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    run_scene_compaction_pipeline_with_context(
+        utterances,
+        source_texts,
+        max_cps,
+        gap_threshold_ms,
+        max_items,
+        None,
+        call_llm,
+        on_progress,
+    )
+    .await
+}
+
+/// Unified Japanese subtitle CPS compaction with optional glossary/background context hints.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_scene_compaction_pipeline_with_context<F, Fut>(
+    utterances: &[SceneUtterance],
+    source_texts: Option<&BTreeMap<String, String>>,
+    max_cps: f64,
+    gap_threshold_ms: u64,
+    max_items: usize,
+    context: Option<&SceneContextHints>,
     mut call_llm: F,
     mut on_progress: impl FnMut(SceneProgressEvent),
 ) -> Result<(Vec<SceneUtterance>, usize), String>
@@ -1655,13 +1811,15 @@ where
         .collect();
     let mut compacted_count = 0usize;
 
-    let system_prompt = "あなたはプロの日本語映像字幕ライターです。\n\
+    let mut system_prompt = "あなたはプロの日本語映像字幕ライターです。\n\
          同じ場面（full_scene）の全セリフと会話の流れ・話者関係を総合的に踏まえて、targets に挙げたセリフのみを自然な日本語字幕へ整え直してください。\n\
-         意味・重要情報・話者の口調（常体/敬体・一人称）・固有名詞の統一を維持し、指定の max_chars 以内に収めてください。\n\
+         意味・重要情報・話者の口調（常体/敬体・一人称）・固有名詞の統一（中国語人名・地名は漢字表記維持）を維持し、指定の max_chars 以内に収めてください。\n\
          前後のセリフと重複する主語や説明を自然に省くなど、ドラマ字幕として読みやすい日本語にしてください。\n\
          不自然な役割語（〜わ、〜だわ、〜かしら、〜のよ 等）は使わないでください。\n\
          日本語字幕の標準ルールに従い、句点（。）と読点（、）は使わないでください（間が必要な場合は半角スペースで区切ってください）。\n\
-         必ず次の JSON 形式のみで返してください: {\"items\": [{\"id\": \"seg-000001\", \"ja\": \"コンパクト化した日本語\"}]}";
+         必ず次の JSON 形式のみで返してください: {\"items\": [{\"id\": \"seg-000001\", \"ja\": \"コンパクト化した日本語\"}]}"
+        .to_string();
+    append_context_hints(&mut system_prompt, context);
 
     for scene in &scenes {
         let mut targets: Vec<SceneUtterance> = Vec::new();
@@ -2423,5 +2581,58 @@ mod tests {
         assert_eq!(ov_jp[0].total_lines, 4);
         assert_eq!(ov_jp[0].speaker_count, 2);
         assert_eq!(ov_jp[0].utterance_ids, vec!["u1", "u2"]);
+    }
+
+    #[tokio::test]
+    async fn test_correction_bloat_guard_and_context_hints() {
+        // Real E07 case: "好，" (2 chars) bloated to 60 chars from overlapping ASR2
+        assert!(is_correction_bloated(
+            "好，",
+            "好，这些女奴管不住就是没用，拉去人猎场喂野狼吧。 怎么，不忍心？要不说圣上能器重你呢。 说到狠，还得是你诸葛玥呀。带走！"
+        ));
+        // Normal homophone/proper-noun correction is allowed
+        assert!(!is_correction_bloated("纯儿，", "淳儿，"));
+        assert!(!is_correction_bloated("好", "好的，没问题"));
+
+        let utts = vec![SceneUtterance {
+            id: "seg-000043".to_string(),
+            start_ms: 249990,
+            end_ms: 250230,
+            speaker_id: Some("S1".to_string()),
+            text: "好，".to_string(),
+            chunk_id: None,
+            asr2_text: None,
+            timestamp_source: Some("forced_alignment".to_string()),
+        }];
+        let hints = SceneContextHints {
+            glossary_hint: "淳儿=淳児\n燕洵=燕洵（カタカナ禁止）".to_string(),
+            background_hint: "楚乔は女性（一人称: 私）".to_string(),
+        };
+        let (sys_t, _) = build_scene_translation_prompts_with_context(1, &utts, Some(&hints));
+        assert!(sys_t.contains("淳儿=淳児"));
+        assert!(sys_t.contains("楚乔は女性"));
+        assert!(sys_t.contains("カタカナ"));
+
+        let res = run_scene_llm_pipeline_with_context(
+            "correction",
+            &utts,
+            None,
+            false,
+            DEFAULT_SCENE_GAP_MS,
+            DEFAULT_SCENE_MAX_ITEMS,
+            "standard",
+            Some(&hints),
+            |sys, _| async move {
+                assert!(sys.contains("淳儿=淳児"));
+                assert!(sys.contains("膨張させないでください"));
+                Ok(r#"{"items":[{"id":"seg-000043","corrected_text":"好，这些女奴管不住就是没用，拉去人猎场喂野狼吧。怎么，不忍心？要不说圣上能器重你呢。","reason":"ASR2"}]}"#.to_string())
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.outputs["seg-000043"].text, "好，");
+        assert!(res.outputs["seg-000043"].fell_back_to_original);
+        assert!(res.fallback_ids.contains(&"seg-000043".to_string()));
     }
 }

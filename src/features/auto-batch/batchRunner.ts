@@ -555,6 +555,8 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             workDir,
             audioPath: video.path,
             correctionMode: settings.correctionMode,
+            glossaryHint: dictContent || undefined,
+            backgroundHint: bgContent || undefined,
             resume: true,
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
@@ -731,6 +733,8 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             llm: settings.translationEngine,
             workDir,
             audioPath: video.path,
+            glossaryHint: dictContent || undefined,
+            backgroundHint: bgContent || undefined,
             resume: true,
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
@@ -777,6 +781,8 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               sourceTexts: srcMap,
               llm: settings.compactEngine,
               maxCps: settings.maxCps,
+              glossaryHint: dictContent || undefined,
+              backgroundHint: bgContent || undefined,
               onProgress: (evt) => {
                 const pct =
                   evt.sceneTotal > 0
@@ -1010,6 +1016,25 @@ export async function runHandoffReceiveBatch(
     `引き受けバッチ開始: 対象 ${targets.length} バンドル（ASR/Docker/動画なし）`,
   );
 
+  let dictContent = "";
+  if (settings.dictEnabled && settings.dictPath.trim()) {
+    try {
+      dictContent = await invoke<string>("read_context_text_file", { path: settings.dictPath.trim() });
+      addLog("info", LOG_TAG, `辞書ファイルを読み込みました (${settings.dictPath.trim()}, ${dictContent.length} 文字)`);
+    } catch (e) {
+      addLog("warning", LOG_TAG, `辞書ファイル読込失敗 (${settings.dictPath}): ${String(e)}`);
+    }
+  }
+  let bgContent = "";
+  if (settings.bgEnabled && settings.bgPath.trim()) {
+    try {
+      bgContent = await invoke<string>("read_context_text_file", { path: settings.bgPath.trim() });
+      addLog("info", LOG_TAG, `背景情報ファイルを読み込みました (${settings.bgPath.trim()}, ${bgContent.length} 文字)`);
+    } catch (e) {
+      addLog("warning", LOG_TAG, `背景情報読込失敗 (${settings.bgPath}): ${String(e)}`);
+    }
+  }
+
   let currentFileStartedAt = Date.now();
   const timer = window.setInterval(() => {
     useAutoBatchStore.getState().setRunProgress({
@@ -1088,6 +1113,8 @@ export async function runHandoffReceiveBatch(
             asr2Segments: secondarySegs,
             llm: settings.correctionEngine,
             correctionMode: settings.correctionMode,
+            glossaryHint: dictContent || undefined,
+            backgroundHint: bgContent || undefined,
             resume: true,
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
@@ -1150,6 +1177,8 @@ export async function runHandoffReceiveBatch(
           const transSummary = await runSharedSceneTranslation({
             utterances: exportUtts,
             llm: settings.translationEngine,
+            glossaryHint: dictContent || undefined,
+            backgroundHint: bgContent || undefined,
             resume: true,
             onProgress: (evt) => {
               const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
@@ -1177,6 +1206,8 @@ export async function runHandoffReceiveBatch(
               sourceTexts: srcMap,
               llm: settings.compactEngine,
               maxCps: settings.maxCps,
+              glossaryHint: dictContent || undefined,
+              backgroundHint: bgContent || undefined,
               onProgress: (evt) => {
                 const pct =
                   evt.sceneTotal > 0

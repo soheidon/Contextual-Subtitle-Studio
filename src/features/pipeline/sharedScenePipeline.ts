@@ -73,6 +73,8 @@ export async function runSharedSceneCorrection(params: {
   workDir?: string;
   audioPath?: string;
   correctionMode?: string;
+  glossaryHint?: string;
+  backgroundHint?: string;
   gapThresholdMs?: number;
   maxItems?: number;
   resume?: boolean;
@@ -98,6 +100,8 @@ export async function runSharedSceneCorrection(params: {
       workDir: params.workDir,
       audioPath: params.audioPath,
       correctionMode: params.correctionMode ?? "standard",
+      glossaryHint: params.glossaryHint?.trim() || undefined,
+      backgroundHint: params.backgroundHint?.trim() || undefined,
       gapThresholdMs: params.gapThresholdMs,
       maxItems: params.maxItems,
       resume: params.resume ?? true,
@@ -112,6 +116,8 @@ export async function runSharedSceneTranslation(params: {
   llm: EngineSelection;
   workDir?: string;
   audioPath?: string;
+  glossaryHint?: string;
+  backgroundHint?: string;
   gapThresholdMs?: number;
   maxItems?: number;
   resume?: boolean;
@@ -135,6 +141,8 @@ export async function runSharedSceneTranslation(params: {
       llm: toBackendConfig(params.llm),
       workDir: params.workDir,
       audioPath: params.audioPath,
+      glossaryHint: params.glossaryHint?.trim() || undefined,
+      backgroundHint: params.backgroundHint?.trim() || undefined,
       gapThresholdMs: params.gapThresholdMs,
       maxItems: params.maxItems,
       resume: params.resume ?? true,
@@ -149,6 +157,8 @@ export async function runSharedSceneCompaction(params: {
   sourceTexts?: Record<string, string>;
   llm: EngineSelection;
   maxCps: number;
+  glossaryHint?: string;
+  backgroundHint?: string;
   gapThresholdMs?: number;
   maxItems?: number;
   onProgress?: (evt: SceneProgressEventDto) => void;
@@ -173,6 +183,8 @@ export async function runSharedSceneCompaction(params: {
         sourceTexts: params.sourceTexts,
         llm: toBackendConfig(params.llm),
         maxCps: params.maxCps,
+        glossaryHint: params.glossaryHint?.trim() || undefined,
+        backgroundHint: params.backgroundHint?.trim() || undefined,
         gapThresholdMs: params.gapThresholdMs,
         maxItems: params.maxItems,
       },

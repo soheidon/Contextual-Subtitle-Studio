@@ -15,10 +15,10 @@ use contextual_subtitle_studio_lib::pipeline::scene_pipeline::{
     apply_outputs_non_mutating, detect_screen_line_overflows,
     filter_valid_utterances_for_provisional, map_asr2_to_utterances,
     recover_unresolved_with_audio_evidence, render_ass_unified, render_srt_unified,
-    run_scene_compaction_pipeline, run_scene_llm_pipeline, select_realign_target_ids,
-    validate_render_utterances, write_unresolved_report, Asr2SegmentRef, AudioChunkWindow,
-    CleanupPolicy, SceneItemOutput, SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS,
-    DEFAULT_SCENE_MAX_ITEMS,
+    run_scene_compaction_pipeline_with_context, run_scene_llm_pipeline_with_context,
+    select_realign_target_ids, validate_render_utterances, write_unresolved_report,
+    Asr2SegmentRef, AudioChunkWindow, CleanupPolicy, SceneContextHints, SceneItemOutput,
+    SceneUtterance, SharedPipelineConfig, DEFAULT_SCENE_GAP_MS, DEFAULT_SCENE_MAX_ITEMS,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1014,7 +1014,22 @@ async fn execute_run(args: RunArgs) -> ExitCode {
     let prompt_text = args
         .glossary
         .as_deref()
+        .or_else(|| cfg.as_ref().and_then(|c| c.glossary.as_deref()))
         .and_then(|p| std::fs::read_to_string(p).ok());
+    let background_text = args
+        .background
+        .as_deref()
+        .or_else(|| cfg.as_ref().and_then(|c| c.background.as_deref()))
+        .and_then(|p| std::fs::read_to_string(p).ok());
+    let context_hints = SceneContextHints {
+        glossary_hint: prompt_text.clone().unwrap_or_default(),
+        background_hint: background_text.unwrap_or_default(),
+    };
+    let context_hints_opt = if context_hints.is_empty() {
+        None
+    } else {
+        Some(&context_hints)
+    };
     let output_dir_default = plan.job_dir.join("asr_output");
     let jobs_dir_default = plan.work_dir.clone();
 
@@ -1296,7 +1311,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             let model_s = model.to_string();
             let effort = args.correction_effort.clone();
             let reasoning = args.correction_reasoning.clone();
-            match run_scene_llm_pipeline(
+            match run_scene_llm_pipeline_with_context(
                 "correction",
                 &scene_utts,
                 Some(&plan.job_dir),
@@ -1304,6 +1319,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 DEFAULT_SCENE_GAP_MS,
                 DEFAULT_SCENE_MAX_ITEMS,
                 "standard",
+                context_hints_opt,
                 |sys, usr| {
                     let b = backend.clone();
                     let p = provider.clone();
@@ -1443,7 +1459,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             let model_s = model.to_string();
             let effort = args.translation_effort.clone();
             let reasoning = args.translation_reasoning.clone();
-            match run_scene_llm_pipeline(
+            match run_scene_llm_pipeline_with_context(
                 "translation",
                 &scene_utts,
                 Some(&plan.job_dir),
@@ -1451,6 +1467,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 DEFAULT_SCENE_GAP_MS,
                 DEFAULT_SCENE_MAX_ITEMS,
                 "standard",
+                context_hints_opt,
                 |sys, usr| {
                     let b = backend.clone();
                     let p = provider.clone();
@@ -1510,12 +1527,13 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                             .iter()
                             .map(|u| (u.id.clone(), u.text.clone()))
                             .collect();
-                        if let Ok((compacted, cnt)) = run_scene_compaction_pipeline(
+                        if let Ok((compacted, cnt)) = run_scene_compaction_pipeline_with_context(
                             &jp_utts,
                             Some(&src_map),
                             shared_cfg.max_cps,
                             DEFAULT_SCENE_GAP_MS,
                             DEFAULT_SCENE_MAX_ITEMS,
+                            context_hints_opt,
                             |sys, usr| {
                                 let b = c_backend.clone();
                                 let p = c_provider.clone();

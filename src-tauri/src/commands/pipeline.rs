@@ -2618,6 +2618,8 @@ pub async fn pipeline_run_scene_correction(
     work_dir: Option<String>,
     audio_path: Option<String>,
     correction_mode: Option<String>,
+    glossary_hint: Option<String>,
+    background_hint: Option<String>,
     gap_threshold_ms: Option<u64>,
     max_items: Option<usize>,
     resume: Option<bool>,
@@ -2637,7 +2639,12 @@ pub async fn pipeline_run_scene_correction(
     let app_ref = app.clone();
     let app_evt = app.clone();
     let mode = correction_mode.unwrap_or_else(|| "standard".to_string());
-    crate::pipeline::scene_pipeline::run_scene_llm_pipeline(
+    let hints = crate::pipeline::scene_pipeline::SceneContextHints {
+        glossary_hint: glossary_hint.unwrap_or_default(),
+        background_hint: background_hint.unwrap_or_default(),
+    };
+    let hints_opt = if hints.is_empty() { None } else { Some(&hints) };
+    crate::pipeline::scene_pipeline::run_scene_llm_pipeline_with_context(
         "correction",
         &mapped,
         job_dir.as_deref(),
@@ -2645,6 +2652,7 @@ pub async fn pipeline_run_scene_correction(
         gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
         max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
         &mode,
+        hints_opt,
         |sys, usr| {
             let a = app_ref.clone();
             let c = llm.clone();
@@ -2664,6 +2672,8 @@ pub async fn pipeline_run_scene_translation(
     llm: SceneLlmBackendConfig,
     work_dir: Option<String>,
     audio_path: Option<String>,
+    glossary_hint: Option<String>,
+    background_hint: Option<String>,
     gap_threshold_ms: Option<u64>,
     max_items: Option<usize>,
     resume: Option<bool>,
@@ -2678,7 +2688,12 @@ pub async fn pipeline_run_scene_translation(
     };
     let app_ref = app.clone();
     let app_evt = app.clone();
-    crate::pipeline::scene_pipeline::run_scene_llm_pipeline(
+    let hints = crate::pipeline::scene_pipeline::SceneContextHints {
+        glossary_hint: glossary_hint.unwrap_or_default(),
+        background_hint: background_hint.unwrap_or_default(),
+    };
+    let hints_opt = if hints.is_empty() { None } else { Some(&hints) };
+    crate::pipeline::scene_pipeline::run_scene_llm_pipeline_with_context(
         "translation",
         &utterances,
         job_dir.as_deref(),
@@ -2686,6 +2701,7 @@ pub async fn pipeline_run_scene_translation(
         gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
         max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
         "standard",
+        hints_opt,
         |sys, usr| {
             let a = app_ref.clone();
             let c = llm.clone();
@@ -2712,18 +2728,26 @@ pub async fn pipeline_run_scene_compaction(
     source_texts: Option<std::collections::BTreeMap<String, String>>,
     llm: SceneLlmBackendConfig,
     max_cps: Option<f64>,
+    glossary_hint: Option<String>,
+    background_hint: Option<String>,
     gap_threshold_ms: Option<u64>,
     max_items: Option<usize>,
 ) -> Result<SceneCompactionResult, String> {
     use tauri::Emitter;
     let app_ref = app.clone();
     let app_evt = app.clone();
-    let (out, compacted_count) = crate::pipeline::scene_pipeline::run_scene_compaction_pipeline(
+    let hints = crate::pipeline::scene_pipeline::SceneContextHints {
+        glossary_hint: glossary_hint.unwrap_or_default(),
+        background_hint: background_hint.unwrap_or_default(),
+    };
+    let hints_opt = if hints.is_empty() { None } else { Some(&hints) };
+    let (out, compacted_count) = crate::pipeline::scene_pipeline::run_scene_compaction_pipeline_with_context(
         &utterances,
         source_texts.as_ref(),
         max_cps.unwrap_or(4.0),
         gap_threshold_ms.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_GAP_MS),
         max_items.unwrap_or(crate::pipeline::scene_pipeline::DEFAULT_SCENE_MAX_ITEMS),
+        hints_opt,
         |sys, usr| {
             let a = app_ref.clone();
             let c = llm.clone();
