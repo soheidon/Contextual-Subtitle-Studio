@@ -2602,8 +2602,24 @@ pub fn is_unresolved_utterance(u: &SceneUtterance) -> bool {
         )
 }
 
-/// Select the deduplicated union of `changed_ids ∪ unresolved_ids` preserving order.
-/// Valid unchanged utterances are never modified or re-aligned.
+/// True if an unchanged utterance has suspiciously low speech density / excessive duration
+/// (typically caused by BGM widening the ASR window and stretching the first pass, e.g.
+/// EP03 `seg-0048` `不许放他们走！` at 6 chars / 10,480ms).
+pub fn is_suspiciously_stretched_utterance(u: &SceneUtterance) -> bool {
+    if is_unresolved_utterance(u) {
+        return false;
+    }
+    let dur_ms = u.end_ms.saturating_sub(u.start_ms);
+    let chars = normalize_for_diff(&u.text).chars().count() as u64;
+    if chars == 0 {
+        return false;
+    }
+    let ms_per_char = dur_ms / chars;
+    (dur_ms >= 8_000 && ms_per_char >= 400) || (dur_ms >= 5_000 && ms_per_char >= 700)
+}
+
+/// Select the deduplicated union of `changed_ids ∪ unresolved_ids ∪ stretched_ids` preserving order.
+/// Valid normal unchanged utterances are never modified or re-aligned.
 pub fn select_realign_target_ids(
     before: &[SceneUtterance],
     after: &[SceneUtterance],
@@ -2618,7 +2634,8 @@ pub fn select_realign_target_ids(
             .map(|b| b.text.trim() != u.text.trim())
             .unwrap_or(true);
         let unresolved = is_unresolved_utterance(u);
-        if (changed || unresolved) && seen.insert(u.id.clone()) {
+        let stretched = is_suspiciously_stretched_utterance(u);
+        if (changed || unresolved || stretched) && seen.insert(u.id.clone()) {
             targets.push(u.id.clone());
         }
     }
@@ -5507,5 +5524,57 @@ mod tests {
         assert_eq!(summary.partial_fallback_scenes, 1);
         assert_eq!(summary.metrics.fallback_count, 1);
         assert!(summary.outputs["seg-huge"].untranslated);
+    }
+
+    #[test]
+    fn test_select_realign_target_ids_includes_stretched_and_skips_normal() {
+        let utts = vec![
+            // Real EP03 seg-0048: 6 CJK chars (`！` excluded by normalize_for_diff), 10.48s.
+            SceneUtterance {
+                id: "seg-0048".into(),
+                start_ms: 297_930,
+                end_ms: 308_410,
+                speaker_id: Some("S1".into()),
+                text: "不许放他们走！".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+            // Normal long sentence: 16 chars in 6.0s (375ms/char) -> must NOT be selected.
+            SceneUtterance {
+                id: "seg-normal-long".into(),
+                start_ms: 10_000,
+                end_ms: 16_000,
+                speaker_id: Some("S1".into()),
+                text: "我们今天晚上去河边吃点热腾腾的面".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+            // Normal short utterance: 2 chars in 1.5s -> must NOT be selected.
+            SceneUtterance {
+                id: "seg-normal-short".into(),
+                start_ms: 20_000,
+                end_ms: 21_500,
+                speaker_id: Some("S1".into()),
+                text: "好的".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+            // 5s+ stretched cue (6 chars in 5.2s = 866ms/char) -> MUST be selected.
+            SceneUtterance {
+                id: "seg-5s-stretched".into(),
+                start_ms: 30_000,
+                end_ms: 35_200,
+                speaker_id: Some("S1".into()),
+                text: "你不要再说了".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+        ];
+        let ids = select_realign_target_ids(&utts, &utts);
+        assert_eq!(ids, vec!["seg-0048", "seg-5s-stretched"]);
     }
 }

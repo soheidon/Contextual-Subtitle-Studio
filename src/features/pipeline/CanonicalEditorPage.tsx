@@ -18,6 +18,7 @@ import {
 } from "./engineSelectionStore";
 import {
   applyRealignedSegments,
+  computeTighterOnlyFlags,
   recoverSharedUnresolvedAlignments,
   runSharedSceneCorrection,
   selectSharedRealignTargets,
@@ -603,6 +604,11 @@ export function CanonicalEditorPage() {
         });
         if (realigned.segments && realigned.segments.length > 0) {
           const targetFlags = canonicalDoc.segments.map((seg) => targetSet.has(seg.id));
+          const tighterOnlyFlags = computeTighterOnlyFlags(
+            beforeUtts,
+            afterUtts,
+            targetSet,
+          );
           const merged = applyRealignedSegments(
             alignedSegments.map((orig, idx) => ({
               ...orig,
@@ -610,6 +616,7 @@ export function CanonicalEditorPage() {
             })),
             targetFlags,
             realigned.segments,
+            tighterOnlyFlags,
           );
           updatedAligned = merged.segments.map((seg, idx) =>
             targetFlags[idx] ? seg : alignedSegments[idx],

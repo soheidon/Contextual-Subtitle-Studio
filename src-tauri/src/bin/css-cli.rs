@@ -2194,6 +2194,35 @@ where
     }
     let target_set: std::collections::HashSet<&str> =
         target_ids.iter().map(|s| s.as_str()).collect();
+    let before_map: std::collections::HashMap<&str, &SceneUtterance> =
+        scene_utts.iter().map(|u| (u.id.as_str(), u)).collect();
+    let tighter_only_set: std::collections::HashSet<&str> = after_utts
+        .iter()
+        .filter(|u| {
+            if !target_set.contains(u.id.as_str()) {
+                return false;
+            }
+            let changed = before_map
+                .get(u.id.as_str())
+                .map(|b| b.text.trim() != u.text.trim())
+                .unwrap_or(true);
+            let unresolved = contextual_subtitle_studio_lib::pipeline::scene_pipeline::is_unresolved_utterance(u);
+            !changed && !unresolved
+        })
+        .map(|u| u.id.as_str())
+        .collect();
+    let can_apply_realign = |orig: &AlignedUtterance, cand: &AlignedUtterance, tighter_only: bool| {
+        if cand.end_ms <= cand.start_ms {
+            return false;
+        }
+        if !tighter_only {
+            return true;
+        }
+        if matches!(cand.timestamp_source.as_str(), "unresolved" | "estimated") {
+            return false;
+        }
+        cand.end_ms.saturating_sub(cand.start_ms) < orig.end_ms.saturating_sub(orig.start_ms)
+    };
     let corrected_full: String = aligned_utterances.iter().map(|u| u.text.as_str()).collect();
     let realign_segs: Vec<AlignInputSegment> = aligned_utterances
         .iter()
@@ -2230,7 +2259,9 @@ where
     if realigned.len() == aligned_utterances.len() {
         for (idx, r) in realigned.into_iter().enumerate() {
             let u = &mut aligned_utterances[idx];
-            if target_set.contains(u.id.as_str()) && r.end_ms > r.start_ms {
+            let is_target = target_set.contains(u.id.as_str());
+            let tighter_only = tighter_only_set.contains(u.id.as_str());
+            if is_target && can_apply_realign(u, &r, tighter_only) {
                 u.start_ms = r.start_ms;
                 u.end_ms = r.end_ms;
                 u.speaker_id = r.speaker_id;
@@ -2258,17 +2289,20 @@ where
             if norm.is_empty() {
                 continue;
             }
+            let tighter_only = tighter_only_set.contains(u.id.as_str());
             if let Some(pos) = realigned[cursor..]
                 .iter()
-                .position(|cand| cand.end_ms > cand.start_ms && cand.text.trim() == norm)
+                .position(|cand| cand.text.trim() == norm)
             {
                 let cand = &realigned[cursor + pos];
-                u.start_ms = cand.start_ms;
-                u.end_ms = cand.end_ms;
-                u.speaker_id = cand.speaker_id.clone();
-                u.timestamp_source = cand.timestamp_source.clone();
                 cursor += pos + 1;
-                applied += 1;
+                if can_apply_realign(u, cand, tighter_only) {
+                    u.start_ms = cand.start_ms;
+                    u.end_ms = cand.end_ms;
+                    u.speaker_id = cand.speaker_id.clone();
+                    u.timestamp_source = cand.timestamp_source.clone();
+                    applied += 1;
+                }
             }
         }
         eprintln!(
@@ -2738,5 +2772,100 @@ mod tests {
         assert_eq!(aligned_mm[0].end_ms, 2300);
         assert_eq!(aligned_mm[1].id, "seg-000002");
         assert_eq!(aligned_mm[1].start_ms, 3000);
+    }
+
+    #[tokio::test]
+    async fn test_apply_realign_tighter_only_rescues_seg0048_and_rejects_worse_or_dummy() {
+        let scene_utts = vec![
+            SceneUtterance {
+                id: "seg-0048".into(),
+                start_ms: 297_930,
+                end_ms: 308_410,
+                speaker_id: Some("S1".into()),
+                text: "不许放他们走！".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+            SceneUtterance {
+                id: "seg-keep".into(),
+                start_ms: 400_000,
+                end_ms: 406_000, // 6s, 6 chars = 1000ms/char (stretched)
+                speaker_id: Some("S1".into()),
+                text: "你不要再说了".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+            SceneUtterance {
+                id: "seg-dummy".into(),
+                start_ms: 500_000,
+                end_ms: 509_000, // 9s, stretched
+                speaker_id: Some("S1".into()),
+                text: "快点离开这里".into(),
+                chunk_id: None,
+                asr2_text: None,
+                timestamp_source: Some("forced_alignment".into()),
+            },
+        ];
+        let outputs = std::collections::BTreeMap::new(); // text unchanged for all 3
+        let mut aligned: Vec<AlignedUtterance> = scene_utts
+            .iter()
+            .map(|u| AlignedUtterance {
+                id: u.id.clone(),
+                start_ms: u.start_ms,
+                end_ms: u.end_ms,
+                speaker_id: u.speaker_id.clone(),
+                text: u.text.clone(),
+                timestamp_source: "forced_alignment".into(),
+            })
+            .collect();
+
+        apply_correction_and_realign_if_changed(
+            &scene_utts,
+            &outputs,
+            &mut aligned,
+            |_full, _segs| async move {
+                Ok(vec![
+                    // Tighter valid forced_alignment -> MUST be accepted
+                    AlignedUtterance {
+                        id: "seg-0048".into(),
+                        start_ms: 305_250,
+                        end_ms: 305_930,
+                        speaker_id: Some("S1".into()),
+                        text: "不许放他们走！".into(),
+                        timestamp_source: "forced_alignment".into(),
+                    },
+                    // Worse (longer) candidate -> MUST be rejected
+                    AlignedUtterance {
+                        id: "seg-keep".into(),
+                        start_ms: 398_000,
+                        end_ms: 408_000,
+                        speaker_id: Some("S1".into()),
+                        text: "你不要再说了".into(),
+                        timestamp_source: "forced_alignment".into(),
+                    },
+                    // Shorter unresolved 1ms dummy -> MUST be rejected
+                    AlignedUtterance {
+                        id: "seg-dummy".into(),
+                        start_ms: 500_000,
+                        end_ms: 500_001,
+                        speaker_id: Some("S1".into()),
+                        text: "快点离开这里".into(),
+                        timestamp_source: "unresolved".into(),
+                    },
+                ])
+            },
+        )
+        .await
+        .expect("realign");
+
+        assert_eq!(aligned[0].start_ms, 305_250);
+        assert_eq!(aligned[0].end_ms, 305_930);
+        assert_eq!(aligned[1].start_ms, 400_000);
+        assert_eq!(aligned[1].end_ms, 406_000);
+        assert_eq!(aligned[2].start_ms, 500_000);
+        assert_eq!(aligned[2].end_ms, 509_000);
+        assert_eq!(aligned[2].timestamp_source, "forced_alignment");
     }
 }

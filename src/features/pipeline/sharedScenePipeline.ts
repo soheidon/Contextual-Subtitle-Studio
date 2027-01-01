@@ -412,6 +412,33 @@ export interface RealignMergeResult<T> {
 }
 
 /**
+ * Computes per-index flags for realignment targets that were selected ONLY because
+ * they appeared suspiciously stretched (i.e. text unchanged AND previously resolved).
+ * Such cues must only accept tighter, resolved `forced_alignment` replacements.
+ */
+export function computeTighterOnlyFlags(
+  before: SceneUtteranceDto[],
+  after: SceneUtteranceDto[],
+  targetSet: Set<string>,
+): boolean[] {
+  const beforeMap = new Map(before.map((u) => [u.id, u]));
+  return after.map((u) => {
+    if (!targetSet.has(u.id)) return false;
+    const prev = beforeMap.get(u.id);
+    const changed = !prev || prev.text.trim() !== u.text.trim();
+    const unresolved =
+      u.endMs <= u.startMs ||
+      u.timestampSource === "unresolved" ||
+      u.timestampSource === "estimated";
+    return !changed && !unresolved;
+  });
+}
+
+function isResolvedTimingSource(source?: string): boolean {
+  return source !== "unresolved" && source !== "estimated";
+}
+
+/**
  * Safely merges differential realignment results into target cues without
  * silently discarding valid timestamps when chunk count changes (e.g.
  * punctuation-only merging or duplicate unresolved deduplication).
@@ -429,6 +456,7 @@ export function applyRealignedSegments<
   original: T[],
   targetFlags: boolean[],
   realigned: T[],
+  tighterOnlyFlags?: boolean[],
 ): RealignMergeResult<T> {
   const mergeTimingOnly = (orig: T, cand: T): T => ({
     ...orig,
@@ -440,12 +468,21 @@ export function applyRealignedSegments<
       : {}),
   });
 
+  const canApply = (orig: T, cand: T, tighterOnly: boolean): boolean => {
+    if (!(cand.endMs > cand.startMs)) return false;
+    if (!tighterOnly) return true;
+    if (!isResolvedTimingSource(cand.timestampSource)) return false;
+    return cand.endMs - cand.startMs < orig.endMs - orig.startMs;
+  };
+
   if (realigned.length === original.length) {
     let appliedCount = 0;
     const segments = original.map((orig, idx) => {
       if (!targetFlags[idx]) return orig;
       const cand = realigned[idx];
-      if (!cand || !(cand.endMs > cand.startMs)) return orig;
+      if (!cand || !canApply(orig, cand, tighterOnlyFlags?.[idx] === true)) {
+        return orig;
+      }
       appliedCount += 1;
       return mergeTimingOnly(orig, cand);
     });
@@ -470,12 +507,18 @@ export function applyRealignedSegments<
       return orig;
     }
     if (!norm) return orig;
+    const tighterOnly = tighterOnlyFlags?.[idx] === true;
     for (let j = cursor; j < realigned.length; j += 1) {
       const cand = realigned[j];
-      if (cand && cand.endMs > cand.startMs && cand.text.trim() === norm) {
+      if (cand && cand.text.trim() === norm) {
+        // Always advance cursor past the matching entry so later identical-text cues
+        // cannot steal it, even if rejected by the tighterOnly guard.
         cursor = j + 1;
-        appliedCount += 1;
-        return mergeTimingOnly(orig, cand);
+        if (canApply(orig, cand, tighterOnly)) {
+          appliedCount += 1;
+          return mergeTimingOnly(orig, cand);
+        }
+        return orig;
       }
     }
     return orig;

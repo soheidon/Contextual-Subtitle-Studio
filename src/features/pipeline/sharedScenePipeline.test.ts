@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyRealignedSegments } from "./sharedScenePipeline";
+import { applyRealignedSegments, computeTighterOnlyFlags } from "./sharedScenePipeline";
 
 describe("applyRealignedSegments", () => {
   it("updates only targeted indices when lengths match", () => {
@@ -90,5 +90,40 @@ describe("applyRealignedSegments", () => {
     expect(eqRes.segments[0].startMs).toBe(1100);
     expect(eqRes.segments[0].endMs).toBe(2200);
     expect(eqRes.segments[1]).toBe(origEqual[1]);
+  });
+
+  it("enforces tighterOnly guard (accepts tighter resolved, rejects longer/unresolved/estimated)", () => {
+    const before = [
+      { id: "seg-0048", startMs: 297930, endMs: 308410, speakerId: "S1", text: "不许放他们走！", timestampSource: "forced_alignment" },
+      { id: "seg-longer", startMs: 400000, endMs: 406000, speakerId: "S1", text: "你不要再说了", timestampSource: "forced_alignment" },
+      { id: "seg-dummy", startMs: 500000, endMs: 509000, speakerId: "S1", text: "快点离开这里", timestampSource: "forced_alignment" },
+      { id: "seg-changed", startMs: 600000, endMs: 601000, speakerId: "S1", text: "旧", timestampSource: "forced_alignment" },
+    ];
+    const after = [
+      before[0],
+      before[1],
+      before[2],
+      { ...before[3], text: "新句子更长" },
+    ];
+    const targetIds = ["seg-0048", "seg-longer", "seg-dummy", "seg-changed"];
+    const targetSet = new Set(targetIds);
+    const tighterFlags = computeTighterOnlyFlags(before, after, targetSet);
+    expect(tighterFlags).toEqual([true, true, true, false]);
+
+    const realigned = [
+      { id: "seg-0048", startMs: 305250, endMs: 305930, text: "不许放他们走！", timestampSource: "forced_alignment" },
+      { id: "seg-longer", startMs: 398000, endMs: 408000, text: "你不要再说了", timestampSource: "forced_alignment" },
+      { id: "seg-dummy", startMs: 500000, endMs: 500500, text: "快点离开这里", timestampSource: "estimated" },
+      { id: "seg-changed", startMs: 600000, endMs: 603500, text: "新句子更长", timestampSource: "forced_alignment" },
+    ];
+
+    const res = applyRealignedSegments(after, [true, true, true, true], realigned, tighterFlags);
+    expect(res.segments[0].startMs).toBe(305250);
+    expect(res.segments[0].endMs).toBe(305930);
+    expect(res.segments[1]).toBe(after[1]);
+    expect(res.segments[2]).toBe(after[2]);
+    // Changed cue must still accept a longer valid interval.
+    expect(res.segments[3].startMs).toBe(600000);
+    expect(res.segments[3].endMs).toBe(603500);
   });
 });

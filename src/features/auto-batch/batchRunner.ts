@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { AlignedUtterance } from "../pipeline/types";
 import {
   applyRealignedSegments,
+  computeTighterOnlyFlags,
   detectSharedScreenLineOverflows,
   filterSharedValidProvisional,
   recoverSharedUnresolvedAlignments,
@@ -625,10 +626,16 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               resume: shouldResumeStage(settings.rerunFromStage, "alignment", settings.forceRerunStages),
             });
             if (realigned.segments && realigned.segments.length > 0) {
+              const tighterOnlyFlags = computeTighterOnlyFlags(
+                beforeCorrUtts,
+                afterCorrUtts,
+                targetSet,
+              );
               const merged = applyRealignedSegments(
                 cues,
                 cues.map((c) => targetSet.has(c.id)),
                 realigned.segments,
+                tighterOnlyFlags,
               );
               cues = merged.segments;
               if (merged.countMismatch) {
