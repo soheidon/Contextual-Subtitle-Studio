@@ -2334,6 +2334,73 @@ fn apply_no_window(cmd: &mut std::process::Command) {
     }
 }
 
+const CLI_CHAT_TIMEOUT_SECS: u64 = 300;
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut tk = std::process::Command::new("taskkill");
+        apply_no_window(&mut tk);
+        let _ = tk.args(["/T", "/F", "/PID", &pid]).output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    kill_process_tree(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("{label} タイムアウト ({}秒)", timeout.as_secs()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => {
+                kill_process_tree(&mut child);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("{label} 実行エラー: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[tauri::command]
 pub async fn pipeline_cli_chat(
     provider: String,
@@ -2405,9 +2472,11 @@ pub async fn pipeline_cli_chat(
                     .write_all(combined_prompt.as_bytes())
                     .map_err(|e| format!("Codex CLI stdin 書込失敗: {e}"))?;
             }
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("Codex CLI 実行エラー: {e}"))?;
+            let output = wait_child_with_timeout(
+                child,
+                std::time::Duration::from_secs(CLI_CHAT_TIMEOUT_SECS),
+                "Codex CLI",
+            )?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(format!("Codex CLI 失敗: {}", stderr.trim()));
@@ -2442,9 +2511,11 @@ pub async fn pipeline_cli_chat(
                     .write_all(combined_prompt.as_bytes())
                     .map_err(|e| format!("DeepSeek Harness stdin 書込失敗: {e}"))?;
             }
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("DeepSeek Harness 実行エラー: {e}"))?;
+            let output = wait_child_with_timeout(
+                child,
+                std::time::Duration::from_secs(CLI_CHAT_TIMEOUT_SECS),
+                "DeepSeek Harness",
+            )?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(format!("DeepSeek Harness 失敗: {}", stderr.trim()));
@@ -2468,12 +2539,17 @@ pub async fn pipeline_cli_chat(
 
             let mut agy_cmd = Command::new("agy");
             apply_no_window(&mut agy_cmd);
-            let output = agy_cmd
+            let child = agy_cmd
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .output()
+                .spawn()
                 .map_err(|e| format!("Antigravity CLI 起動失敗: {e}"))?;
+            let output = wait_child_with_timeout(
+                child,
+                std::time::Duration::from_secs(CLI_CHAT_TIMEOUT_SECS),
+                "Antigravity CLI",
+            )?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(format!("Antigravity CLI 失敗: {}", stderr.trim()));
@@ -3378,5 +3454,55 @@ mod outlier_token_tests {
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].start_ms, 252_270);
         assert_eq!(segs[1].start_ms, 255_000);
+    }
+
+    #[test]
+    fn test_wait_child_with_timeout_kills_hung_process_and_captures_fast_output() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        #[cfg(windows)]
+        let mut fast = {
+            let mut c = Command::new("cmd.exe");
+            apply_no_window(&mut c);
+            c.args(["/C", "echo ok"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut fast = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo ok"]);
+            c
+        };
+        let fast_child = fast
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fast");
+        let out = wait_child_with_timeout(fast_child, Duration::from_secs(5), "fast").expect("ok");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
+
+        #[cfg(windows)]
+        let mut slow = {
+            let mut c = Command::new("powershell");
+            apply_no_window(&mut c);
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut slow = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 10"]);
+            c
+        };
+        let slow_child = slow
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn slow");
+        let err = wait_child_with_timeout(slow_child, Duration::from_millis(400), "slow")
+            .expect_err("should timeout");
+        assert!(err.contains("タイムアウト"));
     }
 }
