@@ -2461,7 +2461,9 @@ pub fn launch_cli_auth_with_resource_dir(
         } else {
             format!("{cmd} {}", args.join(" "))
         };
+        let enriched_path = crate::commands::pipeline::build_enriched_cli_path(None);
         std::process::Command::new("cmd.exe")
+            .env("PATH", enriched_path)
             .arg("/c")
             .arg("start")
             .arg(format!("Poverello - {cmd} Auth"))

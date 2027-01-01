@@ -2510,6 +2510,50 @@ fn resolve_cli_executable(name: &str) -> String {
     name.to_string()
 }
 
+/// Build a Windows `PATH` value with standard Node.js / npm / CLI directories
+/// prepended (plus the resolved binary's parent directory) so `.cmd` shims like
+/// `codex.cmd` can always find `node.exe` even when the app's inherited `PATH`
+/// is missing `%ProgramFiles%\nodejs` or `%APPDATA%\npm`.
+#[cfg(windows)]
+pub(crate) fn build_enriched_cli_path(resolved_bin: Option<&str>) -> std::ffi::OsString {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(bin) = resolved_bin {
+        let p = std::path::Path::new(bin);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        dirs.push(std::path::PathBuf::from(pf).join("nodejs"));
+    }
+    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+        dirs.push(std::path::PathBuf::from(pf86).join("nodejs"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local_p = std::path::PathBuf::from(local);
+        dirs.push(local_p.join("Programs").join("nodejs"));
+        dirs.push(local_p.join("agy").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(std::path::PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let prof_p = std::path::PathBuf::from(profile);
+        dirs.push(prof_p.join(".local").join("bin"));
+        dirs.push(prof_p.join("AppData").join("Roaming").join("npm"));
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&existing) {
+            if !dirs.iter().any(|x| x.as_os_str().eq_ignore_ascii_case(d.as_os_str())) {
+                dirs.push(d);
+            }
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
 fn apply_no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
@@ -2642,6 +2686,8 @@ pub async fn pipeline_cli_chat(
             let mut child = if cfg!(windows) {
                 let mut cmd = Command::new("cmd.exe");
                 apply_no_window(&mut cmd);
+                #[cfg(windows)]
+                cmd.env("PATH", build_enriched_cli_path(Some(&codex_bin)));
                 cmd.arg("/C").arg(&codex_bin).args(&args);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2717,6 +2763,8 @@ pub async fn pipeline_cli_chat(
             let agy_bin = resolve_cli_executable("agy");
             let mut agy_cmd = Command::new(&agy_bin);
             apply_no_window(&mut agy_cmd);
+            #[cfg(windows)]
+            agy_cmd.env("PATH", build_enriched_cli_path(Some(&agy_bin)));
             let child = agy_cmd
                 .args(&args)
                 .stdout(Stdio::piped())
