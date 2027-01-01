@@ -849,7 +849,7 @@ export function AutoBatchPage() {
           <span style={{ fontSize: 12, fontWeight: 600, color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
             コンパクト化エンジン
           </span>
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+          <div style={{ display: "flex", gap: 10, flexWrap: "nowrap", alignItems: "flex-end" }}>
             <EngineSelector
               labelPrefix="コンパクト化"
               value={settings.compactEngine}
@@ -857,7 +857,17 @@ export function AutoBatchPage() {
               ollamaOptions={OLLAMA_OPTIONS}
               disabled={isRunning || !settings.enableTranslation}
             />
-            <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "var(--on-surface-variant)" }}>
+            <label
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+                fontSize: 11,
+                color: "var(--on-surface-variant)",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+              }}
+            >
               <span>上限文字数/秒 (CPS)</span>
               <input
                 type="number"
@@ -1204,20 +1214,7 @@ export function AutoBatchPage() {
             </label>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!canStart}
-              onClick={handleStartBatch}
-            >
-              <PlayCircle size={16} aria-hidden="true" />
-              <span>
-                {isHandoffReceive
-                  ? `選択した ${selectedBundles.length} 件の引き受け処理を実行`
-                  : `選択した ${selectedTargets.length} 本の字幕を連続作成`}
-              </span>
-            </button>
-            {isRunning && (
+            {isRunning ? (
               <button
                 type="button"
                 className="btn-danger"
@@ -1225,6 +1222,22 @@ export function AutoBatchPage() {
               >
                 <XCircle size={15} aria-hidden="true" />
                 <span>キャンセル</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!canStart}
+                onClick={handleStartBatch}
+              >
+                <PlayCircle size={16} aria-hidden="true" />
+                <span>
+                  {isHandoffReceive
+                    ? `選択した ${selectedBundles.length} 件の引き受け処理を実行`
+                    : selectedTargets.length === 1
+                      ? "選択した 1 本の字幕を作成"
+                      : `選択した ${selectedTargets.length} 本の字幕を連続作成`}
+                </span>
               </button>
             )}
           </div>

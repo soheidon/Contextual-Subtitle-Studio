@@ -273,7 +273,7 @@ describe("AutoBatchPage", () => {
     fireEvent.click(exportBtn);
     expect(exportBtn).toBeChecked();
     expect(screen.getByText(/引き渡しモード:/)).toBeInTheDocument();
-    const exportStartBtn = screen.getByRole("button", { name: /選択した 1 本の字幕を連続作成/ });
+    const exportStartBtn = screen.getByRole("button", { name: /選択した 1 本の字幕を作成/ });
     expect(exportStartBtn).toBeDisabled();
 
     const input = screen.getByLabelText("クラウド引き渡し用フォルダ");
@@ -334,5 +334,34 @@ describe("AutoBatchPage", () => {
     expect(legacyLoaded.handoffEnabled).toBe(true);
     expect(legacyLoaded.stopAfterHandoff).toBe(false);
     expect(resolveBatchProcessingMode(legacyLoaded)).toBe("handoff_and_continue");
+  });
+
+  it("hides the start button and shows only cancel while running", () => {
+    useAutoBatchStore.getState().setVideos([
+      {
+        path: "D:\\Videos\\ep01.mp4",
+        fileName: "ep01.mp4",
+        relativePath: "ep01.mp4",
+        sizeBytes: 1000,
+        modifiedUnixSecs: 1,
+        status: "running",
+        projectId: null,
+        completedStages: 0,
+        hasSourceSubtitle: false,
+        hasJapaneseSubtitle: false,
+      },
+    ]);
+    useAutoBatchStore.getState().setRunProgress({ isRunning: true });
+
+    render(
+      <MemoryRouter>
+        <AutoBatchPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("button", { name: /字幕を作成|字幕を連続作成|引き受け処理を実行/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /キャンセル/ })).toBeInTheDocument();
+
+    useAutoBatchStore.getState().setRunProgress({ isRunning: false });
   });
 });

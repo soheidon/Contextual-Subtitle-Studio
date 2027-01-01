@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Info } from "lucide-react";
 
 export type EngineBackendKind = "ollama" | "cli" | "api";
 export type ReasoningToggle = "off" | "on";
@@ -218,6 +219,12 @@ export function EngineSelector({
   const [cliProviders, setCliProviders] = useState<EngineOption[]>(FALLBACK_CLI_PROVIDERS);
   const [apiProviders, setApiProviders] = useState<EngineOption[]>(FALLBACK_API_PROVIDERS);
   const [apiMetaMap, setApiMetaMap] = useState<Record<string, McpProviderDto>>({});
+  const [batchInfoHovered, setBatchInfoHovered] = useState(false);
+  const [batchInfoFocused, setBatchInfoFocused] = useState(false);
+  const [batchInfoPinned, setBatchInfoPinned] = useState(false);
+  const [batchInfoDismissed, setBatchInfoDismissed] = useState(false);
+  const batchInfoOpen =
+    !batchInfoDismissed && (batchInfoPinned || batchInfoHovered || batchInfoFocused);
 
   useEffect(() => {
     let active = true;
@@ -470,7 +477,90 @@ export function EngineSelector({
       )}
 
       <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11, color: "var(--on-surface-variant)" }}>
-        <span>バッチ</span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, position: "relative", whiteSpace: "nowrap" }}>
+          <span>バッチ</span>
+          <button
+            type="button"
+            aria-label={`${labelPrefix}バッチ詳細情報`}
+            aria-expanded={batchInfoOpen}
+            onMouseEnter={() => {
+              setBatchInfoDismissed(false);
+              setBatchInfoHovered(true);
+            }}
+            onMouseLeave={() => {
+              setBatchInfoHovered(false);
+              setBatchInfoDismissed(false);
+            }}
+            onFocus={() => setBatchInfoFocused(true)}
+            onBlur={() => {
+              setBatchInfoFocused(false);
+              setBatchInfoPinned(false);
+              setBatchInfoDismissed(false);
+            }}
+            onClick={(e) => {
+              e.preventDefault();
+              if (batchInfoPinned) {
+                setBatchInfoPinned(false);
+                setBatchInfoDismissed(true);
+              } else {
+                setBatchInfoDismissed(false);
+                setBatchInfoPinned(true);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setBatchInfoPinned(false);
+                setBatchInfoDismissed(true);
+              }
+            }}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              width: 16,
+              height: 16,
+              padding: 0,
+              border: "none",
+              borderRadius: "50%",
+              background: "transparent",
+              color: batchInfoOpen ? "var(--primary)" : "var(--on-surface-variant)",
+              cursor: "pointer",
+            }}
+          >
+            <Info size={13} aria-hidden="true" />
+          </button>
+          {batchInfoOpen && (
+            <span
+              role="tooltip"
+              style={{
+                position: "absolute",
+                bottom: "calc(100% + 6px)",
+                left: 0,
+                zIndex: 40,
+                minWidth: 168,
+                padding: "6px 10px",
+                borderRadius: 6,
+                background: "var(--surface)",
+                color: "var(--on-surface)",
+                border: "1px solid var(--outline-variant)",
+                boxShadow: "0 4px 12px rgba(0, 0, 0, 0.14)",
+                fontSize: 11,
+                lineHeight: 1.45,
+                whiteSpace: "nowrap",
+                pointerEvents: "none",
+              }}
+            >
+              <strong style={{ display: "block", fontWeight: 600 }}>
+                並列{getDefaultConcurrency(value.backend)} / 最大
+                {(value.batchSize ?? getDefaultBatchSize(value.backend)) *
+                  getDefaultConcurrency(value.backend)}
+              </strong>
+              <span style={{ color: "var(--on-surface-variant)" }}>
+                シーン境界を維持してバッチ構成
+              </span>
+            </span>
+          )}
+        </span>
         <select
           className="form-input"
           aria-label={`${labelPrefix}バッチサイズ`}
@@ -486,17 +576,6 @@ export function EngineSelector({
           ))}
         </select>
       </label>
-      <span
-        style={{
-          fontSize: 11,
-          color: "var(--on-surface-variant)",
-          padding: "4px 6px",
-          whiteSpace: "nowrap",
-        }}
-        title="シーン境界を維持してバッチを構成します（理論最大同時処理 = バッチ × 並列数）"
-      >
-        並列{getDefaultConcurrency(value.backend)} / 最大{(value.batchSize ?? getDefaultBatchSize(value.backend)) * getDefaultConcurrency(value.backend)}
-      </span>
       {(value.batchSize ?? getDefaultBatchSize(value.backend)) !== getDefaultBatchSize(value.backend) && (
         <button
           type="button"
