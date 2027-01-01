@@ -2427,6 +2427,41 @@ fn resolve_agy_model_id(model: &str, effort: &str) -> String {
     format!("{m}-{e}")
 }
 
+fn build_agy_cli_args(
+    model: &str,
+    effort: &str,
+    reasoning_on: bool,
+    combined_prompt: &str,
+) -> Vec<String> {
+    let resolved_model = resolve_agy_model_id(model, effort);
+    let model_has_effort_suffix = resolved_model.ends_with("-low")
+        || resolved_model.ends_with("-medium")
+        || resolved_model.ends_with("-high")
+        || resolved_model.ends_with("-xhigh");
+    let mut args = vec![
+        "--output-format".to_string(),
+        "text".to_string(),
+        "--disable-slash-commands".to_string(),
+    ];
+    if reasoning_on {
+        let e = match effort.trim().to_ascii_lowercase().as_str() {
+            "low" | "medium" | "high" | "xhigh" => effort.trim().to_ascii_lowercase(),
+            _ => "medium".to_string(),
+        };
+        args.push("--effort".to_string());
+        args.push(e);
+    } else if !model_has_effort_suffix {
+        args.push("--effort".to_string());
+        args.push("none".to_string());
+    }
+    if !resolved_model.is_empty() {
+        args.push("--model".to_string());
+        args.push(resolved_model);
+    }
+    args.push(format!("--print={combined_prompt}"));
+    args
+}
+
 fn apply_no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
@@ -2628,20 +2663,7 @@ pub async fn pipeline_cli_chat(
             }
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         } else if prov.contains("agy") || prov.contains("antigravity") {
-            let resolved_model = resolve_agy_model_id(&model, &eff);
-            let resolved_effort = if reasoning_on { eff.as_str() } else { "none" };
-            let mut args = vec![
-                "--output-format".to_string(),
-                "text".to_string(),
-                "--disable-slash-commands".to_string(),
-                "--effort".to_string(),
-                resolved_effort.to_string(),
-            ];
-            if !resolved_model.is_empty() {
-                args.push("--model".to_string());
-                args.push(resolved_model);
-            }
-            args.push(format!("--print={combined_prompt}"));
+            let args = build_agy_cli_args(&model, &eff, reasoning_on, &combined_prompt);
 
             let mut agy_cmd = Command::new("agy");
             apply_no_window(&mut agy_cmd);
@@ -3765,5 +3787,17 @@ mod outlier_token_tests {
         // Real 1-char speech with empty tokens remains strictly unresolved.
         assert_eq!(segs[1].text, "啊！");
         assert_eq!(segs[1].timestamp_source, "unresolved");
+    }
+
+    #[test]
+    fn test_build_agy_cli_args_avoids_effort_none_conflict() {
+        // When reasoning is off and model gets a -medium suffix, omit --effort none.
+        let args = build_agy_cli_args("gemini-helium", "", false, "hello");
+        assert!(!args.iter().any(|a| a == "none"));
+        assert!(args.iter().any(|a| a == "gemini-helium-medium"));
+        // When reasoning is on with empty effort, default cleanly to medium.
+        let args_on = build_agy_cli_args("gemini-helium", "", true, "hello");
+        assert!(args_on.windows(2).any(|w| w == ["--effort", "medium"]));
+        assert!(args_on.windows(2).any(|w| w == ["--model", "gemini-helium-medium"]));
     }
 }

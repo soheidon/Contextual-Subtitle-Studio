@@ -350,6 +350,14 @@ struct RunArgs {
     #[arg(long)]
     compact_model: Option<String>,
 
+    /// Compactness reasoning effort: low | medium | high | xhigh (defaults to --translation-effort)
+    #[arg(long)]
+    compact_effort: Option<String>,
+
+    /// Compactness reasoning toggle: on | off (defaults to --translation-reasoning)
+    #[arg(long)]
+    compact_reasoning: Option<String>,
+
     /// Max CPS for compaction (0 disables compaction, default 4.0)
     #[arg(long)]
     max_cps: Option<f64>,
@@ -1683,6 +1691,14 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                             .compact_provider
                             .clone()
                             .or_else(|| args.translation_provider.clone());
+                        let c_effort = args
+                            .compact_effort
+                            .clone()
+                            .or_else(|| args.translation_effort.clone());
+                        let c_reasoning = args
+                            .compact_reasoning
+                            .clone()
+                            .or_else(|| args.translation_reasoning.clone());
                         let src_map: std::collections::BTreeMap<String, String> = scene_utts
                             .iter()
                             .map(|u| (u.id.clone(), u.text.clone()))
@@ -1717,9 +1733,19 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                                 let b = c_backend.clone();
                                 let p = c_provider.clone();
                                 let m = c_model.clone();
+                                let e = c_effort.clone();
+                                let r = c_reasoning.clone();
                                 async move {
-                                    run_llm_chat(&b, p.as_deref(), Some(&m), None, None, &sys, &usr)
-                                        .await
+                                    run_llm_chat(
+                                        &b,
+                                        p.as_deref(),
+                                        Some(&m),
+                                        e.as_deref(),
+                                        r.as_deref(),
+                                        &sys,
+                                        &usr,
+                                    )
+                                    .await
                                 }
                             },
                             |evt| {
