@@ -1203,12 +1203,19 @@ fn cluster_avg_step_ms(tokens: &[AlignTokenDto], start: usize, end: usize) -> u6
     span / count
 }
 
+fn has_stretched_token(tokens: &[AlignTokenDto], start: usize, end: usize) -> bool {
+    tokens[start..end]
+        .iter()
+        .any(|t| t.end_ms.saturating_sub(t.start_ms) >= OUTLIER_GAP_MS)
+}
+
 /// Clamp isolated leading/trailing outlier token clusters separated by `>= OUTLIER_GAP_MS`
 /// (e.g. EP03 `seg-0009` where the first character `天` snapped 17.6s ahead of the rest),
-/// and also clamp stretched leading drift clusters (`avg >= 500ms/tok`) separated by
-/// `>= OUTLIER_GAP_MS` from a normal-cadence trailing cluster (`avg < 400ms/tok`, e.g.
-/// EP03 `seg-0008` where `阿楚天雄哥哥你` drifted across 60.1–66.86s before `再这样` at 79.42s).
-/// Leaves normal tokens (`gap < 2000ms`), normal pauses, and interior pauses untouched.
+/// and also clamp stretched/drifted leading clusters separated from a normal-cadence trailing
+/// cluster (`avg < 400ms/tok`) by either a `>= 2,000ms` inter-token gap OR a single stretched
+/// token lasting `>= 2,000ms` (e.g. EP03 `seg-0008` where `雄`=5.12s and `你`=13.36s pulled
+/// the cue start 18 seconds too early before `再这样` at 79.42s).
+/// Leaves normal tokens (`gap < 2000ms`, `dur < 2000ms`), normal pauses, and interior pauses untouched.
 fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
     let n = tokens.len();
     if n < 2 {
@@ -1217,7 +1224,10 @@ fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
     let mut clusters: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     for i in 1..n {
-        if tokens[i].start_ms.saturating_sub(tokens[i - 1].end_ms) >= OUTLIER_GAP_MS {
+        let gap = tokens[i].start_ms.saturating_sub(tokens[i - 1].end_ms);
+        let prev_stretched =
+            tokens[i - 1].end_ms.saturating_sub(tokens[i - 1].start_ms) >= OUTLIER_GAP_MS;
+        if gap >= OUTLIER_GAP_MS || prev_stretched {
             clusters.push((start, i));
             start = i;
         }
@@ -1231,11 +1241,28 @@ fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
         .unwrap_or(0);
     let mut repaired = 0usize;
 
-    let clamp_leading_small = main_idx == 1 && (clusters[0].1 - clusters[0].0) <= OUTLIER_MAX_CLUSTER_TOKENS;
-    let clamp_leading_drift = clusters.len() == 2
-        && cluster_avg_step_ms(tokens, clusters[0].0, clusters[0].1) >= DRIFT_LEADING_AVG_MS
-        && cluster_avg_step_ms(tokens, clusters[1].0, clusters[1].1) < DRIFT_TRAILING_MAX_AVG_MS;
-    if clamp_leading_small || clamp_leading_drift {
+    let (last_s, last_e) = clusters[clusters.len() - 1];
+    let last_normal = !has_stretched_token(tokens, last_s, last_e)
+        && cluster_avg_step_ms(tokens, last_s, last_e) < DRIFT_TRAILING_MAX_AVG_MS;
+    let lead_drifted_to_last = last_normal
+        && (has_stretched_token(tokens, 0, last_s)
+            || (clusters.len() == 2
+                && cluster_avg_step_ms(tokens, 0, last_s) >= DRIFT_LEADING_AVG_MS));
+    let clamp_leading_small =
+        main_idx == 1 && (clusters[0].1 - clusters[0].0) <= OUTLIER_MAX_CLUSTER_TOKENS;
+
+    if lead_drifted_to_last {
+        let anchor_start = tokens[last_s].start_ms;
+        for (offset, i) in (0..last_s).rev().enumerate() {
+            let end_ms = anchor_start
+                .saturating_sub((offset as u64) * OUTLIER_CHAR_DUR_MS)
+                .min(anchor_start);
+            let start_ms = end_ms.saturating_sub(OUTLIER_CHAR_DUR_MS);
+            tokens[i].start_ms = start_ms;
+            tokens[i].end_ms = end_ms;
+            repaired += 1;
+        }
+    } else if clamp_leading_small {
         let (ls, le) = clusters[0];
         let anchor_start = tokens[clusters[1].0].start_ms;
         for (offset, i) in (ls..le).rev().enumerate() {
@@ -3504,5 +3531,34 @@ mod outlier_token_tests {
         let err = wait_child_with_timeout(slow_child, Duration::from_millis(400), "slow")
             .expect_err("should timeout");
         assert!(err.contains("タイムアウト"));
+    }
+
+    #[test]
+    fn test_align_chunks_clamps_ep03_seg0008_stretched_single_tokens() {
+        // Real ep03_10min seg-0008 tokens: zero inter-token gaps, but `雄` lasts 5.12s
+        // and `你` lasts 13.36s, pulling the subtitle start 18 seconds too early.
+        let chunks = vec![AlignChunkOutputDto {
+            chunk_id: "seg-0008".into(),
+            start_secs: 60.3,
+            end_secs: 79.98,
+            status: "ok".into(),
+            timestamp_source: "forced_alignment".into(),
+            text: "天雄哥哥，你再这样，".into(),
+            tokens: vec![
+                tok("天", 60_300, 60_460),
+                tok("雄", 60_460, 65_580),
+                tok("哥", 65_580, 65_980),
+                tok("哥", 66_060, 66_060),
+                tok("你", 66_060, 79_420),
+                tok("再", 79_420, 79_660),
+                tok("这", 79_660, 79_820),
+                tok("样", 79_900, 79_980),
+            ],
+        }];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].start_ms, 78_620);
+        assert_eq!(segs[0].end_ms, 79_980);
+        assert_eq!(segs[0].end_ms - segs[0].start_ms, 1_360);
     }
 }
