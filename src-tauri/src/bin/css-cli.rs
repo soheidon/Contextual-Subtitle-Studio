@@ -7,6 +7,9 @@ use contextual_subtitle_studio_lib::commands::pipeline::{
     pipeline_cli_chat, pipeline_ollama_chat_core, AlignInputSegment, AlignedUtterance,
 };
 use contextual_subtitle_studio_lib::commands::transcribe::get_audio_duration_secs;
+use contextual_subtitle_studio_lib::pipeline::handoff::{
+    load_handoff_bundle, write_handoff_bundle, HandoffAsrPayload, HandoffExportRequest,
+};
 use contextual_subtitle_studio_lib::pipeline::job::compute_job_id;
 use contextual_subtitle_studio_lib::pipeline::scene_pipeline::{
     apply_outputs_non_mutating, detect_screen_line_overflows,
@@ -104,6 +107,8 @@ struct ConfigFile {
     output_dest: Option<String>,
     base_name: Option<String>,
     output_tag: Option<String>,
+    handoff_dir: Option<String>,
+    from_handoff: Option<String>,
     formats: Option<String>,
     lang: Option<String>,
     mode: Option<String>,
@@ -169,6 +174,14 @@ struct RunArgs {
     #[arg(long)]
     output_tag: Option<String>,
 
+    /// Export ASR + alignment handoff JSON bundle (no media) to this separate folder (e.g. Google Drive sync folder)
+    #[arg(long)]
+    handoff_dir: Option<String>,
+
+    /// Resume correction/translation/export from a handoff bundle folder or handoff_manifest.json (no media/Docker required)
+    #[arg(long)]
+    from_handoff: Option<String>,
+
     /// Comma-separated output formats (e.g. srt,ass,json,txt)
     #[arg(long, default_value = "srt,ass")]
     formats: String,
@@ -201,9 +214,9 @@ struct RunArgs {
     #[arg(long, default_value_t = false)]
     skip_translation: bool,
 
-    /// Source language: zh-CN | yue-Hant-HK | ko-KR
-    #[arg(long, default_value = "zh-CN")]
-    lang: String,
+    /// Source language: zh-CN | yue-Hant-HK | ko-KR (defaults to manifest language in --from-handoff mode, else zh-CN)
+    #[arg(long)]
+    lang: Option<String>,
 
     /// ASR mode: single | dual
     #[arg(long, default_value = "dual")]
@@ -391,6 +404,8 @@ struct ResolvedRunPlan {
     output_dir: PathBuf,
     base_name: String,
     formats: Vec<String>,
+    handoff_dir: Option<PathBuf>,
+    from_handoff: Option<PathBuf>,
 }
 
 fn load_config_file(path: &Path) -> Result<ConfigFile, String> {
@@ -408,7 +423,7 @@ fn load_config_file(path: &Path) -> Result<ConfigFile, String> {
     }
 }
 
-fn resolve_stages(args: &RunArgs) -> Result<Vec<PipelineStageArg>, String> {
+fn resolve_stages(args: &RunArgs, has_from_handoff: bool) -> Result<Vec<PipelineStageArg>, String> {
     if args.only_stage.is_some() && (args.from.is_some() || args.to.is_some()) {
         return Err("--only-stage は --from / --to と同時指定できません。".to_string());
     }
@@ -426,7 +441,12 @@ fn resolve_stages(args: &RunArgs) -> Result<Vec<PipelineStageArg>, String> {
     if let Some(only) = args.only_stage {
         return Ok(vec![only]);
     }
-    let start = args.from.map(|s| s.order()).unwrap_or(1);
+    let default_start = if has_from_handoff {
+        PipelineStageArg::Correction.order()
+    } else {
+        1
+    };
+    let start = args.from.map(|s| s.order()).unwrap_or(default_start);
     let end = args.to.map(|s| s.order()).unwrap_or(9);
     if start > end {
         return Err("--from は --to 以前の工程を指定してください。".to_string());
@@ -538,45 +558,107 @@ fn resolve_shared_config(
 }
 
 fn validate_and_resolve_run(args: &RunArgs, cfg: Option<&ConfigFile>) -> Result<ResolvedRunPlan, String> {
-    let input_str = args
-        .input
+    let from_handoff = args
+        .from_handoff
         .clone()
-        .or_else(|| cfg.and_then(|c| c.input.clone()))
-        .ok_or_else(|| "--input を指定してください。".to_string())?;
-    let work_dir_str = args
-        .work_dir
+        .or_else(|| cfg.and_then(|c| c.from_handoff.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let handoff_dir = args
+        .handoff_dir
         .clone()
-        .or_else(|| cfg.and_then(|c| c.work_dir.clone()))
-        .ok_or_else(|| "--work-dir を指定してください。".to_string())?;
-    if work_dir_str.trim().is_empty() {
-        return Err("--work-dir が空です。".to_string());
-    }
-    if is_unc_path(&work_dir_str) {
-        return Err("--work-dir に UNC パスは指定できません。ローカルディレクトリを指定してください。".to_string());
-    }
+        .or_else(|| cfg.and_then(|c| c.handoff_dir.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let has_from_handoff = from_handoff.is_some();
 
-    let stages = resolve_stages(args)?;
-    let input = PathBuf::from(input_str.trim());
-    let work_dir = PathBuf::from(work_dir_str.trim());
-    let job_id = compute_job_id(&input);
-    let job_dir = work_dir.join("_work").join(&job_id);
-    let base_name = args
-        .base_name
-        .clone()
-        .or_else(|| cfg.and_then(|c| c.base_name.clone()))
-        .unwrap_or_else(|| {
-            input
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("output")
-                .to_string()
-        });
-    let output_dir = args
-        .output_dir
-        .clone()
-        .or_else(|| cfg.and_then(|c| c.output_dir.clone()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| job_dir.join("output"));
+    let stages = resolve_stages(args, has_from_handoff)?;
+
+    let (input, work_dir, job_id, job_dir, base_name, output_dir) = if let Some(ref hf_path) = from_handoff {
+        let bundle = load_handoff_bundle(hf_path)?;
+        let bundle_dir = PathBuf::from(&bundle.bundle_dir);
+        let input = args
+            .input
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.input.clone()))
+            .map(|s| PathBuf::from(s.trim()))
+            .unwrap_or_else(|| PathBuf::from(&bundle.manifest.source_file_name));
+        let work_dir = match args
+            .work_dir
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.work_dir.clone()))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(wd) => {
+                if is_unc_path(&wd) {
+                    return Err("--work-dir に UNC パスは指定できません。ローカルディレクトリを指定してください。".to_string());
+                }
+                PathBuf::from(wd)
+            }
+            None => bundle_dir.join("_work"),
+        };
+        let job_id = if bundle.manifest.job_id.trim().is_empty() {
+            compute_job_id(&input)
+        } else {
+            bundle.manifest.job_id.trim().to_string()
+        };
+        let job_dir = work_dir.join("_work").join(&job_id);
+        let base_name = args
+            .base_name
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.base_name.clone()))
+            .unwrap_or_else(|| bundle.manifest.base_name.clone());
+        let output_dir = args
+            .output_dir
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.output_dir.clone()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| bundle_dir.join("output"));
+        (input, work_dir, job_id, job_dir, base_name, output_dir)
+    } else {
+        let input_str = args
+            .input
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.input.clone()))
+            .ok_or_else(|| "--input を指定してください。".to_string())?;
+        let work_dir_str = args
+            .work_dir
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.work_dir.clone()))
+            .ok_or_else(|| "--work-dir を指定してください。".to_string())?;
+        if work_dir_str.trim().is_empty() {
+            return Err("--work-dir が空です。".to_string());
+        }
+        if is_unc_path(&work_dir_str) {
+            return Err("--work-dir に UNC パスは指定できません。ローカルディレクトリを指定してください。".to_string());
+        }
+        let input = PathBuf::from(input_str.trim());
+        let work_dir = PathBuf::from(work_dir_str.trim());
+        let job_id = compute_job_id(&input);
+        let job_dir = work_dir.join("_work").join(&job_id);
+        let base_name = args
+            .base_name
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.base_name.clone()))
+            .unwrap_or_else(|| {
+                input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("output")
+                    .to_string()
+            });
+        let output_dir = args
+            .output_dir
+            .clone()
+            .or_else(|| cfg.and_then(|c| c.output_dir.clone()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| job_dir.join("output"));
+        (input, work_dir, job_id, job_dir, base_name, output_dir)
+    };
+
     let formats_raw = args.formats.clone();
     let formats = formats_raw
         .split(',')
@@ -595,6 +677,8 @@ fn validate_and_resolve_run(args: &RunArgs, cfg: Option<&ConfigFile>) -> Result<
         output_dir,
         base_name,
         formats,
+        handoff_dir,
+        from_handoff,
     })
 }
 
@@ -841,12 +925,26 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             "outputDir": plan.output_dir,
             "baseName": plan.base_name,
             "formats": plan.formats,
+            "handoffDir": plan.handoff_dir,
+            "fromHandoff": plan.from_handoff,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         return ExitCode::SUCCESS;
     }
 
-    if !plan.input.exists() {
+    let needs_media_tools = plan.stages.iter().any(|s| {
+        matches!(
+            s,
+            PipelineStageArg::AudioExtract
+                | PipelineStageArg::Diarization
+                | PipelineStageArg::Chunks
+                | PipelineStageArg::Asr1
+                | PipelineStageArg::Asr2
+                | PipelineStageArg::Alignment
+        )
+    });
+
+    if needs_media_tools && !plan.input.exists() {
         log_event(
             args.log_format,
             false,
@@ -857,19 +955,62 @@ async fn execute_run(args: RunArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let prereq = pipeline_check_prerequisites();
-    if prereq.docker.path.is_none() || prereq.ffmpeg.path.is_none() {
-        log_event(
-            args.log_format,
-            false,
-            "error",
-            "env",
-            "Docker または ffmpeg が見つかりません。`css-cli doctor` で確認してください。",
-        );
-        return ExitCode::from(3);
+    if needs_media_tools {
+        let prereq = pipeline_check_prerequisites();
+        if prereq.docker.path.is_none() || prereq.ffmpeg.path.is_none() {
+            log_event(
+                args.log_format,
+                false,
+                "error",
+                "env",
+                "Docker または ffmpeg が見つかりません。`css-cli doctor` で確認してください。",
+            );
+            return ExitCode::from(3);
+        }
     }
 
-    let local_lang = normalize_local_lang(&args.lang);
+    let loaded_handoff = if let Some(ref hf_path) = plan.from_handoff {
+        match load_handoff_bundle(hf_path) {
+            Ok(b) => {
+                log_event(
+                    args.log_format,
+                    args.quiet,
+                    "info",
+                    "handoff",
+                    &format!(
+                        "ハンドオフ読込完了: {} ({} 件 / 言語={})",
+                        b.bundle_dir,
+                        b.aligned.len(),
+                        b.manifest.language
+                    ),
+                );
+                Some(b)
+            }
+            Err(e) => {
+                log_event(args.log_format, false, "error", "handoff", &e);
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
+    let effective_lang = args
+        .lang
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.lang.clone()))
+        .or_else(|| loaded_handoff.as_ref().map(|b| b.manifest.language.clone()))
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let local_lang = normalize_local_lang(&effective_lang);
+    let effective_output_tag = args
+        .output_tag
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.output_tag.clone()))
+        .or_else(|| loaded_handoff.as_ref().and_then(|b| b.manifest.output_tag.clone()))
+        .unwrap_or_default();
+    let effective_duration_secs = args
+        .duration_secs
+        .or_else(|| loaded_handoff.as_ref().and_then(|b| b.manifest.duration_secs));
     let prompt_text = args
         .glossary
         .as_deref()
@@ -883,6 +1024,18 @@ async fn execute_run(args: RunArgs) -> ExitCode {
     let mut asr2_segments: Vec<AlignInputSegment> = Vec::new();
     let mut aligned_utterances: Vec<AlignedUtterance> = Vec::new();
     let mut translated_utterances: Vec<AlignedUtterance> = Vec::new();
+
+    if let Some(ref b) = loaded_handoff {
+        if let Some(ref a1) = b.asr1 {
+            asr1_text = a1.text.clone();
+            asr1_segments = a1.segments.clone();
+        }
+        if let Some(ref a2) = b.asr2 {
+            asr2_text = a2.text.clone();
+            asr2_segments = a2.segments.clone();
+        }
+        aligned_utterances = b.aligned.clone();
+    }
 
     if plan.stages.contains(&PipelineStageArg::Asr1) {
         log_event(args.log_format, args.quiet, "info", "asr_1", &format!("実行開始: {}", args.engine1));
@@ -1032,6 +1185,96 @@ async fn execute_run(args: RunArgs) -> ExitCode {
         }
     }
 
+    // Export handoff bundle (ASR + alignment JSON only, no media) when --handoff-dir is specified.
+    if let Some(ref handoff_root) = plan.handoff_dir {
+        if !aligned_utterances.is_empty() {
+            let source_file_name = plan
+                .input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&plan.base_name)
+                .to_string();
+            let asr1_payload = if !asr1_text.trim().is_empty() || !asr1_segments.is_empty() {
+                Some(HandoffAsrPayload {
+                    text: asr1_text.clone(),
+                    segments: asr1_segments.clone(),
+                })
+            } else {
+                None
+            };
+            let asr2_payload = if !asr2_text.trim().is_empty() || !asr2_segments.is_empty() {
+                Some(HandoffAsrPayload {
+                    text: asr2_text.clone(),
+                    segments: asr2_segments.clone(),
+                })
+            } else {
+                None
+            };
+            let duration_secs = match effective_duration_secs {
+                Some(d) => Some(d),
+                None => {
+                    if plan.input.exists() {
+                        get_audio_duration_secs(plan.input.to_string_lossy().to_string())
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
+                }
+            };
+            let req = HandoffExportRequest {
+                handoff_root: handoff_root.to_string_lossy().to_string(),
+                job_id: plan.job_id.clone(),
+                source_file_name,
+                base_name: plan.base_name.clone(),
+                language: effective_lang.clone(),
+                mode: args.mode.clone(),
+                engine1: args.engine1.clone(),
+                engine2: if args.mode.trim().eq_ignore_ascii_case("dual") {
+                    Some(args.engine2.clone())
+                } else {
+                    None
+                },
+                anchor: args.anchor,
+                duration_secs,
+                output_tag: if effective_output_tag.trim().is_empty() {
+                    None
+                } else {
+                    Some(effective_output_tag.clone())
+                },
+                asr1: asr1_payload,
+                asr2: asr2_payload,
+                aligned: aligned_utterances.clone(),
+            };
+            match write_handoff_bundle(&req) {
+                Ok(res) => {
+                    log_event(
+                        args.log_format,
+                        args.quiet,
+                        "info",
+                        "handoff",
+                        &format!(
+                            "ハンドオフ出力完了: {} ({} 件, manifest={})",
+                            res.bundle_dir, res.aligned_count, res.manifest_path
+                        ),
+                    );
+                }
+                Err(e) => {
+                    log_event(args.log_format, false, "error", "handoff", &e);
+                    return ExitCode::from(4);
+                }
+            }
+        } else {
+            log_event(
+                args.log_format,
+                false,
+                "warning",
+                "handoff",
+                "--handoff-dir が指定されていますが、時刻合わせ結果（aligned）が空のため出力をスキップしました。",
+            );
+        }
+    }
+
     let mut prior_valid_utts: Vec<SceneUtterance> = Vec::new();
     if plan.stages.contains(&PipelineStageArg::Correction) && !aligned_utterances.is_empty() {
         if let Some(model) = args.correction_model.as_deref() {
@@ -1101,59 +1344,85 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             .await
             {
                 Ok(summary) => {
-                    let changed_count = apply_correction_and_realign_if_changed(
-                        &scene_utts,
-                        &summary.outputs,
-                        &mut aligned_utterances,
-                        |corrected_full, realign_segs| {
-                            let input_s = plan.input.to_string_lossy().to_string();
-                            let lang = local_lang.clone();
-                            let work_s = plan.work_dir.to_string_lossy().to_string();
-                            let job_s = plan.job_id.clone();
-                            async move {
-                                log_event(
-                                    args.log_format,
-                                    args.quiet,
-                                    "info",
-                                    "realign",
-                                    &format!("差分再アラインメントを実行中（入力チャンク {} 件）...", realign_segs.len()),
-                                );
-                                pipeline_align_and_diarize_core(
-                                    None,
-                                    input_s,
-                                    corrected_full,
-                                    lang,
-                                    Some(work_s),
-                                    Some(job_s),
-                                    Some(realign_segs),
-                                    Some(true),
-                                )
-                                .await
-                                .map(|r| r.segments)
+                    if plan.from_handoff.is_some() {
+                        let mut changed = 0usize;
+                        for u in aligned_utterances.iter_mut() {
+                            if let Some(out) = summary.outputs.get(&u.id) {
+                                if !out.fell_back_to_original
+                                    && !out.text.trim().is_empty()
+                                    && out.text != u.text
+                                {
+                                    u.text = out.text.clone();
+                                    changed += 1;
+                                }
                             }
-                        },
-                    )
-                    .await;
-                    match changed_count {
-                        Ok(0) => {}
-                        Ok(n) => {
+                        }
+                        if changed > 0 {
                             log_event(
                                 args.log_format,
                                 args.quiet,
                                 "info",
                                 "realign",
-                                &format!("差分再アラインメント完了: {n} チャンク"),
+                                &format!(
+                                    "ハンドオフモードのため音声再アラインメントをスキップし、補正テキストのみ反映しました（変更 {changed} 件 / 元の時刻を維持）"
+                                ),
                             );
                         }
-                        Err(e) => {
-                            log_event(
-                                args.log_format,
-                                false,
-                                "error",
-                                "realign",
-                                &format!("差分再アラインメントに失敗しました: {e}"),
-                            );
-                            return ExitCode::from(4);
+                    } else {
+                        let changed_count = apply_correction_and_realign_if_changed(
+                            &scene_utts,
+                            &summary.outputs,
+                            &mut aligned_utterances,
+                            |corrected_full, realign_segs| {
+                                let input_s = plan.input.to_string_lossy().to_string();
+                                let lang = local_lang.clone();
+                                let work_s = plan.work_dir.to_string_lossy().to_string();
+                                let job_s = plan.job_id.clone();
+                                async move {
+                                    log_event(
+                                        args.log_format,
+                                        args.quiet,
+                                        "info",
+                                        "realign",
+                                        &format!("差分再アラインメントを実行中（入力チャンク {} 件）...", realign_segs.len()),
+                                    );
+                                    pipeline_align_and_diarize_core(
+                                        None,
+                                        input_s,
+                                        corrected_full,
+                                        lang,
+                                        Some(work_s),
+                                        Some(job_s),
+                                        Some(realign_segs),
+                                        Some(true),
+                                    )
+                                    .await
+                                    .map(|r| r.segments)
+                                }
+                            },
+                        )
+                        .await;
+                        match changed_count {
+                            Ok(0) => {}
+                            Ok(n) => {
+                                log_event(
+                                    args.log_format,
+                                    args.quiet,
+                                    "info",
+                                    "realign",
+                                    &format!("差分再アラインメント完了: {n} チャンク"),
+                                );
+                            }
+                            Err(e) => {
+                                log_event(
+                                    args.log_format,
+                                    false,
+                                    "error",
+                                    "realign",
+                                    &format!("差分再アラインメントに失敗しました: {e}"),
+                                );
+                                return ExitCode::from(4);
+                            }
                         }
                     }
                 }
@@ -1256,7 +1525,18 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                                         .await
                                 }
                             },
-                            |_| {},
+                            |evt| {
+                                log_event(
+                                    args.log_format,
+                                    args.quiet,
+                                    "info",
+                                    "compaction",
+                                    &format!(
+                                        "scene {}/{}: {}",
+                                        evt.scene_index, evt.scene_total, evt.status
+                                    ),
+                                );
+                            },
                         )
                         .await
                         {
@@ -1359,9 +1639,15 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                         Some("estimated") | Some("unresolved")
                     )
             });
-        let probed_duration = match args.duration_secs {
+        let probed_duration = match effective_duration_secs {
             Some(d) => Some(d),
-            None => get_audio_duration_secs(plan.input.to_string_lossy().to_string()).await.ok(),
+            None => {
+                if plan.from_handoff.is_some() || !plan.input.exists() {
+                    None
+                } else {
+                    get_audio_duration_secs(plan.input.to_string_lossy().to_string()).await.ok()
+                }
+            }
         };
         if has_provisional && !shared_cfg.allow_provisional {
             log_event(
@@ -1392,12 +1678,16 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 "provisional=true: 有効確定キューのみ参考用字幕として _provisional サフィックス付きで出力します（正式成功ではありません）",
             );
         }
-        let target_dirs = resolve_export_dirs(
-            args.output_dir.as_ref().map(|_| &plan.output_dir),
-            &args.output_dest,
-            &plan.input,
-            &plan.work_dir,
-        );
+        let target_dirs = if plan.from_handoff.is_some() {
+            vec![plan.output_dir.clone()]
+        } else {
+            resolve_export_dirs(
+                args.output_dir.as_ref().map(|_| &plan.output_dir),
+                &args.output_dest,
+                &plan.input,
+                &plan.work_dir,
+            )
+        };
         let linger_ms = shared_cfg.end_linger_ms();
         let mut all_exports_ok = true;
         for dir in target_dirs {
@@ -1468,12 +1758,7 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                         "txt" => ("txt", render_txt_from_utterances(cues)),
                         _ => continue,
                     };
-                    let raw_tag = args
-                        .output_tag
-                        .as_deref()
-                        .or_else(|| cfg.as_ref().and_then(|c| c.output_tag.as_deref()))
-                        .unwrap_or("");
-                    let clean_tag = sanitize_output_tag(raw_tag);
+                    let clean_tag = sanitize_output_tag(&effective_output_tag);
                     let tag_part = if clean_tag.is_empty() {
                         String::new()
                     } else {
@@ -1971,5 +2256,83 @@ mod tests {
         assert_eq!(cfg_conflict.src_max_chars, 30);
         assert_eq!(cfg_conflict.jp_max_chars, 18);
         assert_eq!(w_conflict.len(), 1);
+    }
+
+    #[test]
+    fn test_handoff_dir_and_from_handoff_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handoff_root = tmp.path().join("gdrive_handoff");
+
+        // 1. Export side (--handoff-dir with --to alignment)
+        let cli_export = Cli::parse_from([
+            "css-cli",
+            "run",
+            "--input",
+            "C:\\videos\\ep01.mp4",
+            "--work-dir",
+            "C:\\work",
+            "--to",
+            "alignment",
+            "--handoff-dir",
+            &handoff_root.to_string_lossy(),
+        ]);
+        let Commands::Run(args_export) = cli_export.command else { panic!("expected run") };
+        let plan_export = validate_and_resolve_run(&args_export, None).unwrap();
+        assert_eq!(plan_export.handoff_dir.as_deref(), Some(handoff_root.as_path()));
+        assert!(plan_export.from_handoff.is_none());
+        assert_eq!(
+            plan_export.stages.last().copied(),
+            Some(PipelineStageArg::Alignment)
+        );
+
+        // Create a real handoff bundle to test --from-handoff
+        let exported = write_handoff_bundle(&HandoffExportRequest {
+            handoff_root: handoff_root.to_string_lossy().to_string(),
+            job_id: "ep01_12345678".to_string(),
+            source_file_name: "ep01.mp4".to_string(),
+            base_name: "ep01".to_string(),
+            language: "yue-Hant-HK".to_string(),
+            mode: "dual".to_string(),
+            engine1: "qwen3-asr".to_string(),
+            engine2: Some("firered-asr2-aed".to_string()),
+            anchor: 1,
+            duration_secs: Some(90.0),
+            output_tag: Some("GDRIVE".to_string()),
+            asr1: None,
+            asr2: None,
+            aligned: vec![AlignedUtterance {
+                id: "u-0001".to_string(),
+                start_ms: 0,
+                end_ms: 1200,
+                speaker_id: Some("S1".to_string()),
+                text: "你好".to_string(),
+                timestamp_source: "forced_alignment".to_string(),
+            }],
+        })
+        .unwrap();
+
+        // 2. Consume side (--from-handoff without --input or --work-dir)
+        let cli_import = Cli::parse_from([
+            "css-cli",
+            "run",
+            "--from-handoff",
+            &exported.bundle_dir,
+        ]);
+        let Commands::Run(args_import) = cli_import.command else { panic!("expected run") };
+        let plan_import = validate_and_resolve_run(&args_import, None).unwrap();
+        assert_eq!(plan_import.base_name, "ep01");
+        assert_eq!(plan_import.job_id, "ep01_12345678");
+        assert_eq!(
+            plan_import.stages,
+            vec![
+                PipelineStageArg::Correction,
+                PipelineStageArg::Translation,
+                PipelineStageArg::Export
+            ]
+        );
+        assert_eq!(
+            plan_import.output_dir,
+            PathBuf::from(&exported.bundle_dir).join("output")
+        );
     }
 }

@@ -129,29 +129,94 @@ pub fn ensure_unix_process_path() {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn collect_windows_search_path_dirs(
+    existing_path: Option<&std::ffi::OsStr>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let lower = dir.to_string_lossy().to_ascii_lowercase();
+        if !dirs.iter().any(|existing| existing.to_string_lossy().to_ascii_lowercase() == lower) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(path_var) = existing_path {
+        for dir in std::env::split_paths(path_var) {
+            push_unique(dir);
+        }
+    }
+
+    for base in [program_files, program_files_x86].into_iter().flatten() {
+        let candidate = base.join("nodejs");
+        if candidate.is_dir() {
+            push_unique(candidate);
+        }
+    }
+    if let Some(local) = local_app_data {
+        let candidate = local.join("Programs").join("nodejs");
+        if candidate.is_dir() {
+            push_unique(candidate);
+        }
+    }
+    if let Some(roaming) = app_data {
+        let candidate = roaming.join("npm");
+        if candidate.is_dir() {
+            push_unique(candidate);
+        }
+    }
+
+    dirs
+}
+
+#[cfg(windows)]
+fn effective_windows_path_dirs() -> Vec<PathBuf> {
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let pfx86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    collect_windows_search_path_dirs(
+        std::env::var_os("PATH").as_deref(),
+        pf.as_deref(),
+        pfx86.as_deref(),
+        local.as_deref(),
+        appdata.as_deref(),
+    )
+}
+
+#[cfg(windows)]
+fn effective_windows_path_env() -> Option<std::ffi::OsString> {
+    let dirs = effective_windows_path_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 pub fn get_cli_tools_env_allowlist() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut vars = Vec::new();
+    let keys: &[&str] = &[
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "TMP",
+        "TEMP",
+        "USERPROFILE",
+        "HOME",
+    ];
     #[cfg(windows)]
-    let keys: &[&str] = &[
-        "PATH",
-        "SYSTEMROOT",
-        "COMSPEC",
-        "PATHEXT",
-        "TMP",
-        "TEMP",
-        "USERPROFILE",
-        "HOME",
-    ];
-    #[cfg(not(windows))]
-    let keys: &[&str] = &[
-        "SYSTEMROOT",
-        "COMSPEC",
-        "PATHEXT",
-        "TMP",
-        "TEMP",
-        "USERPROFILE",
-        "HOME",
-    ];
+    {
+        if let Some(path_val) = effective_windows_path_env().or_else(|| std::env::var_os("PATH")) {
+            vars.push(("PATH".into(), path_val));
+        }
+    }
     #[cfg(not(windows))]
     {
         if let Some(path_val) = effective_unix_path_env().or_else(|| std::env::var_os("PATH")) {
@@ -303,23 +368,21 @@ pub fn resolve_cli_path_with_prefix(name: &str, npm_prefix: Option<&Path>) -> Op
         }
     }
 
-    // 3. Scan PATH (augmented with standard macOS Homebrew / version-manager dirs on non-Windows)
+    // 3. Scan PATH (augmented with standard Node/npm install dirs on Windows & Unix)
     #[cfg(windows)]
     {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let cmd = dir.join(format!("{name}.cmd"));
-                if cmd.is_file() {
-                    return Some(cmd);
-                }
-                let exe = dir.join(format!("{name}.exe"));
-                if exe.is_file() {
-                    return Some(exe);
-                }
-                let bat = dir.join(format!("{name}.bat"));
-                if bat.is_file() {
-                    return Some(bat);
-                }
+        for dir in effective_windows_path_dirs() {
+            let cmd = dir.join(format!("{name}.cmd"));
+            if cmd.is_file() {
+                return Some(cmd);
+            }
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+            let bat = dir.join(format!("{name}.bat"));
+            if bat.is_file() {
+                return Some(bat);
             }
         }
     }
@@ -349,16 +412,14 @@ pub fn resolve_cli_path(name: &str) -> Option<PathBuf> {
 pub fn resolve_node_path() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let exe = dir.join("node.exe");
-                if exe.is_file() {
-                    return Ok(exe);
-                }
-                let cmd = dir.join("node.cmd");
-                if cmd.is_file() {
-                    return Ok(cmd);
-                }
+        for dir in effective_windows_path_dirs() {
+            let exe = dir.join("node.exe");
+            if exe.is_file() {
+                return Ok(exe);
+            }
+            let cmd = dir.join("node.cmd");
+            if cmd.is_file() {
+                return Ok(cmd);
             }
         }
     }
@@ -383,16 +444,14 @@ pub fn resolve_npm_path() -> Result<PathBuf, String> {
                 return Ok(npm_cmd);
             }
         }
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let cmd = dir.join("npm.cmd");
-                if cmd.is_file() {
-                    return Ok(cmd);
-                }
-                let exe = dir.join("npm.exe");
-                if exe.is_file() {
-                    return Ok(exe);
-                }
+        for dir in effective_windows_path_dirs() {
+            let cmd = dir.join("npm.cmd");
+            if cmd.is_file() {
+                return Ok(cmd);
+            }
+            let exe = dir.join("npm.exe");
+            if exe.is_file() {
+                return Ok(exe);
             }
         }
     }

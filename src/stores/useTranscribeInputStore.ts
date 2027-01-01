@@ -94,6 +94,7 @@ interface TranscribeInputState {
   engine2: string;
   correctionMode: CorrectionMode;
   outputDir: string;
+  handoffDir: string;
   outputFileName: string;
   includeDate: boolean;
   includeEngine: boolean;
@@ -119,6 +120,7 @@ interface TranscribeInputState {
   setEngine2: (engine: string) => void;
   setCorrectionMode: (mode: CorrectionMode) => void;
   setOutputDir: (dir: string) => void;
+  setHandoffDir: (dir: string) => void;
   setOutputFileName: (name: string) => void;
   setIncludeDate: (v: boolean) => void;
   setIncludeEngine: (v: boolean) => void;
@@ -150,6 +152,13 @@ const INITIAL_STATE = {
   engine2: "firered-asr2-aed",
   correctionMode: "standard" as CorrectionMode,
   outputDir: "",
+  handoffDir: (() => {
+    try {
+      return window.localStorage.getItem("css-transcribe-handoff-dir") ?? "";
+    } catch {
+      return "";
+    }
+  })(),
   outputFileName: "",
   includeDate: true,
   includeEngine: true,
@@ -179,6 +188,14 @@ export const useTranscribeInputStore = create<TranscribeInputState>((set) => ({
   setEngine2: (engine2) => set({ engine2 }),
   setCorrectionMode: (correctionMode) => set({ correctionMode }),
   setOutputDir: (outputDir) => set({ outputDir }),
+  setHandoffDir: (handoffDir) => {
+    try {
+      window.localStorage.setItem("css-transcribe-handoff-dir", handoffDir);
+    } catch {
+      // Ignore storage errors
+    }
+    set({ handoffDir });
+  },
   setOutputFileName: (outputFileName) => set({ outputFileName }),
   setIncludeDate: (includeDate) => set({ includeDate }),
   setIncludeEngine: (includeEngine) => set({ includeEngine }),

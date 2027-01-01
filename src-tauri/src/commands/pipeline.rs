@@ -2206,6 +2206,19 @@ fn resolve_agy_model_id(model: &str, effort: &str) -> String {
     format!("{m}-{e}")
 }
 
+fn apply_no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 #[tauri::command]
 pub async fn pipeline_cli_chat(
     provider: String,
@@ -2256,6 +2269,7 @@ pub async fn pipeline_cli_chat(
 
             let mut child = if cfg!(windows) {
                 let mut cmd = Command::new("cmd.exe");
+                apply_no_window(&mut cmd);
                 cmd.arg("/C").arg("codex").args(&args);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2292,6 +2306,7 @@ pub async fn pipeline_cli_chat(
         } else if prov.contains("dsh") || prov.contains("deepseek") {
             let mut child = if cfg!(windows) {
                 let mut cmd = Command::new("cmd.exe");
+                apply_no_window(&mut cmd);
                 cmd.args(["/C", "dsh", "--profile", "headless", "-"]);
                 cmd.stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2336,7 +2351,9 @@ pub async fn pipeline_cli_chat(
             }
             args.push(format!("--print={combined_prompt}"));
 
-            let output = Command::new("agy")
+            let mut agy_cmd = Command::new("agy");
+            apply_no_window(&mut agy_cmd);
+            let output = agy_cmd
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -2880,4 +2897,33 @@ pub fn pipeline_render_subtitles(
         "ass" => Ok(crate::pipeline::scene_pipeline::render_ass_unified(&utterances, mc, ml, linger_ms)),
         other => Err(format!("未対応の字幕形式です: {other}")),
     }
+}
+
+#[tauri::command]
+pub fn pipeline_export_handoff_bundle(
+    request: crate::pipeline::handoff::HandoffExportRequest,
+) -> Result<crate::pipeline::handoff::HandoffExportResult, String> {
+    crate::pipeline::handoff::write_handoff_bundle(&request)
+}
+
+#[tauri::command]
+pub fn pipeline_load_handoff_bundle(
+    path: String,
+) -> Result<crate::pipeline::handoff::LoadedHandoffBundle, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("ハンドオフバンドルのパスが空です。".to_string());
+    }
+    crate::pipeline::handoff::load_handoff_bundle(std::path::Path::new(trimmed))
+}
+
+#[tauri::command]
+pub fn pipeline_list_handoff_bundles(
+    handoff_root: String,
+) -> Result<Vec<crate::pipeline::handoff::HandoffBundleSummary>, String> {
+    let trimmed = handoff_root.trim();
+    if trimmed.is_empty() {
+        return Err("ハンドオフフォルダが空です。".to_string());
+    }
+    crate::pipeline::handoff::list_handoff_bundles(std::path::Path::new(trimmed))
 }

@@ -4,7 +4,13 @@ import { MemoryRouter } from "react-router-dom";
 import { AutoBatchPage } from "./AutoBatchPage";
 import { buildStageSteps, computeFileProgressPct } from "./batchRunner";
 import { useAutoBatchStore } from "./useAutoBatchStore";
-import { DEFAULT_BATCH_SETTINGS, loadBatchSettings, saveBatchSettings } from "./batchSettings";
+import {
+  buildCssCliCommand,
+  DEFAULT_BATCH_SETTINGS,
+  loadBatchSettings,
+  resolveBatchProcessingMode,
+  saveBatchSettings,
+} from "./batchSettings";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockResolvedValue([]),
@@ -161,5 +167,172 @@ describe("AutoBatchPage", () => {
     expect(screen.getByLabelText("工程ステッパー")).toBeInTheDocument();
     expect(screen.getByLabelText("現在の工程進捗")).toBeInTheDocument();
     expect(screen.getByText(/チャンク 12 \/ 24/)).toBeInTheDocument();
+  });
+
+  it("includes compaction stage step only when maxCps > 0 and computes progress with dedicated seek bar", () => {
+    const withComp = buildStageSteps({ ...DEFAULT_BATCH_SETTINGS, maxCps: 4.0 });
+    expect(withComp.map((s) => s.key)).toEqual([
+      "asr_1",
+      "asr_2",
+      "alignment",
+      "correction",
+      "save_source",
+      "translation",
+      "compaction",
+      "save_jp",
+    ]);
+
+    const withoutComp = buildStageSteps({ ...DEFAULT_BATCH_SETTINGS, maxCps: 0 });
+    expect(withoutComp.map((s) => s.key)).not.toContain("compaction");
+
+    const pctAtStart = computeFileProgressPct(withComp, "compaction", 0);
+    const pctAtHalf = computeFileProgressPct(withComp, "compaction", 50);
+    expect(pctAtHalf).toBeGreaterThanOrEqual(pctAtStart);
+
+    const activeSteps = withComp.map((s) =>
+      s.key === "compaction" ? { ...s, status: "running" as const } : s,
+    );
+    useAutoBatchStore.setState({
+      isRunning: true,
+      currentIndex: 1,
+      totalCount: 1,
+      completedCount: 0,
+      currentFileName: "ep01.mp4",
+      currentStage: "日本語コンパクト化",
+      currentStageKey: "compaction",
+      currentStagePct: 40,
+      currentFilePct: pctAtHalf,
+      stageDetail: "場面 4 / 10 (compacting)",
+      stageSteps: activeSteps,
+    });
+
+    render(
+      <MemoryRouter>
+        <AutoBatchPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByLabelText("現在の工程進捗")).toBeInTheDocument();
+    expect(screen.getByText(/日本語コンパクト化 — 場面 4 \/ 10/)).toBeInTheDocument();
+    expect(screen.getByText("40%")).toBeInTheDocument();
+  });
+
+  it("switches between 3 handoff modes (通常 / 引き渡し / 引き受け) and syncs validation, bundle list, and CLI", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const mockInvoke = vi.mocked(invoke);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "pipeline_list_handoff_bundles") {
+        return [
+          {
+            bundleDir: "G:\\CSS_Handoff\\ep01_aaaa",
+            manifestPath: "G:\\CSS_Handoff\\ep01_aaaa\\handoff_manifest.json",
+            jobId: "ep01_aaaa",
+            sourceFileName: "ep01.mp4",
+            baseName: "ep01",
+            language: "zh-CN",
+            mode: "dual",
+            engine1: "qwen3-asr",
+            engine2: "firered-asr2-aed",
+            alignedCount: 42,
+            createdAtUnix: 1798780000,
+          },
+        ];
+      }
+      return [];
+    });
+
+    useAutoBatchStore.getState().setVideos([
+      {
+        path: "D:\\v\\ep01.mp4",
+        fileName: "ep01.mp4",
+        relativePath: "ep01.mp4",
+        sizeBytes: 1024,
+        modifiedUnixSecs: 1,
+        status: "pending",
+        projectId: null,
+        completedStages: 0,
+        hasSourceSubtitle: false,
+        hasJapaneseSubtitle: false,
+      },
+    ]);
+    useAutoBatchStore.setState({ handoffBundles: [], selectedBundlePaths: [] });
+
+    render(
+      <MemoryRouter>
+        <AutoBatchPage />
+      </MemoryRouter>,
+    );
+
+    const normalBtn = screen.getByRole("radio", { name: "通常" });
+    const exportBtn = screen.getByRole("radio", { name: "引き渡し" });
+    const receiveBtn = screen.getByRole("radio", { name: "引き受け" });
+    expect(normalBtn).toBeChecked();
+    expect(screen.getByText(/通常モード/)).toBeInTheDocument();
+
+    // Switch to 引き渡し without folder -> start disabled
+    fireEvent.click(exportBtn);
+    expect(exportBtn).toBeChecked();
+    expect(screen.getByText(/引き渡しモード:/)).toBeInTheDocument();
+    const exportStartBtn = screen.getByRole("button", { name: /選択した 1 本の字幕を連続作成/ });
+    expect(exportStartBtn).toBeDisabled();
+
+    const input = screen.getByLabelText("クラウド引き渡し用フォルダ");
+    fireEvent.change(input, { target: { value: "G:\\CSS_Handoff" } });
+    expect(exportStartBtn).not.toBeDisabled();
+    expect(useAutoBatchStore.getState().settings.handoffMode).toBe("handoff_export");
+
+    const cliExport = buildCssCliCommand({
+      settings: useAutoBatchStore.getState().settings,
+      inputPath: "D:\\v\\ep01.mp4",
+      workDir: "D:\\work",
+    });
+    expect(cliExport).toContain("--handoff-dir");
+    expect(cliExport).toContain("--to alignment");
+
+    // Switch to 引き受け -> load bundles & verify select / CLI
+    fireEvent.click(receiveBtn);
+    expect(receiveBtn).toBeChecked();
+    expect(screen.getByText(/引き受けモード:/)).toBeInTheDocument();
+    const receiveStartBtn = screen.getByRole("button", { name: /選択した 0 件の引き受け処理を実行/ });
+    expect(receiveStartBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "バンドル読込" }));
+    expect(await screen.findByText("ep01")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).not.toBeDisabled();
+
+    const cliReceive = buildCssCliCommand({
+      settings: useAutoBatchStore.getState().settings,
+      bundleDir: "G:\\CSS_Handoff\\ep01_aaaa",
+    });
+    expect(cliReceive).toContain('--from-handoff "G:\\CSS_Handoff\\ep01_aaaa"');
+    expect(cliReceive).not.toContain("--input");
+
+    // Switch back to 通常 -> hides folder input
+    fireEvent.click(normalBtn);
+    expect(normalBtn).toBeChecked();
+    expect(screen.queryByLabelText("クラウド引き渡し用フォルダ")).not.toBeInTheDocument();
+    expect(resolveBatchProcessingMode(useAutoBatchStore.getState().settings)).toBe("local_full");
+  });
+
+  it("normalizes legacy handoff settings safely on loadBatchSettings", () => {
+    window.localStorage.setItem(
+      "css-batch-auto-settings",
+      JSON.stringify({ handoffEnabled: false, stopAfterHandoff: false }),
+    );
+    const offLoaded = loadBatchSettings();
+    expect(offLoaded.handoffMode).toBe("local_full");
+    expect(offLoaded.handoffEnabled).toBe(false);
+    expect(offLoaded.stopAfterHandoff).toBe(true);
+    expect(resolveBatchProcessingMode(offLoaded)).toBe("local_full");
+
+    window.localStorage.setItem(
+      "css-batch-auto-settings",
+      JSON.stringify({ handoffEnabled: true, stopAfterHandoff: false, handoffDir: "G:\\H" }),
+    );
+    const legacyLoaded = loadBatchSettings();
+    expect(legacyLoaded.handoffMode).toBe("handoff_export");
+    expect(legacyLoaded.handoffEnabled).toBe(true);
+    expect(legacyLoaded.stopAfterHandoff).toBe(false);
+    expect(resolveBatchProcessingMode(legacyLoaded)).toBe("handoff_and_continue");
   });
 });

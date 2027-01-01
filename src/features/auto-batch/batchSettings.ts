@@ -1,6 +1,8 @@
 import type { EngineSelection } from "../pipeline/EngineSelector";
 import type { CorrectionMode, TranscribeMode } from "../../stores/useTranscribeInputStore";
 
+export type HandoffMode = "local_full" | "handoff_export" | "handoff_receive";
+
 export interface BatchAutoSettings {
   folderPath: string;
   includeSubfolders: boolean;
@@ -31,6 +33,10 @@ export interface BatchAutoSettings {
   endLingerSecs: number;
   continueOnError: boolean;
   outputTag: string;
+  handoffMode: HandoffMode;
+  handoffEnabled: boolean;
+  handoffDir: string;
+  stopAfterHandoff: boolean;
 }
 
 export const BATCH_SETTINGS_STORAGE_KEY = "css-batch-auto-settings";
@@ -83,6 +89,10 @@ export const DEFAULT_BATCH_SETTINGS: BatchAutoSettings = {
   endLingerSecs: 0.7,
   continueOnError: true,
   outputTag: "",
+  handoffMode: "local_full",
+  handoffEnabled: false,
+  handoffDir: "",
+  stopAfterHandoff: true,
 };
 
 /**
@@ -108,14 +118,49 @@ export function formatTodayDateTag(date: Date = new Date()): string {
   return `${y}${m}${d}`;
 }
 
+export type BatchProcessingMode =
+  | "local_full"
+  | "handoff_after_alignment"
+  | "handoff_and_continue";
+
+export function resolveBatchProcessingMode(
+  settings: Pick<BatchAutoSettings, "handoffEnabled" | "stopAfterHandoff">,
+): BatchProcessingMode {
+  if (!settings.handoffEnabled) return "local_full";
+  return settings.stopAfterHandoff ? "handoff_after_alignment" : "handoff_and_continue";
+}
+
 export function loadBatchSettings(): BatchAutoSettings {
   try {
     const raw = window.localStorage.getItem(BATCH_SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_BATCH_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<BatchAutoSettings>;
+    const validModes: HandoffMode[] = ["local_full", "handoff_export", "handoff_receive"];
+    const hasExplicitMode =
+      typeof parsed.handoffMode === "string" &&
+      validModes.includes(parsed.handoffMode as HandoffMode);
+    const legacyHandoffEnabled =
+      typeof parsed.handoffEnabled === "boolean"
+        ? parsed.handoffEnabled
+        : DEFAULT_BATCH_SETTINGS.handoffEnabled;
+    const handoffMode: HandoffMode = hasExplicitMode
+      ? (parsed.handoffMode as HandoffMode)
+      : legacyHandoffEnabled
+        ? "handoff_export"
+        : "local_full";
+    const handoffEnabled = handoffMode === "handoff_export";
+    const stopAfterHandoff = handoffMode === "handoff_export"
+      ? typeof parsed.stopAfterHandoff === "boolean"
+        ? parsed.stopAfterHandoff
+        : true
+      : true;
     return {
       ...DEFAULT_BATCH_SETTINGS,
       ...parsed,
+      handoffMode,
+      handoffEnabled,
+      handoffDir: typeof parsed.handoffDir === "string" ? parsed.handoffDir : "",
+      stopAfterHandoff,
       correctionEngine: {
         ...DEFAULT_BATCH_SETTINGS.correctionEngine,
         ...(parsed.correctionEngine ?? {}),
@@ -154,6 +199,7 @@ function quoteCliArg(val: string): string {
 export function buildCssCliCommand(params: {
   settings: BatchAutoSettings;
   inputPath?: string | null;
+  bundleDir?: string | null;
   workDir?: string | null;
   outputDest?: "both" | "work_dir" | "source_dir";
   cleanupPolicy?: "never" | "after_export" | "keep" | "after_transcribe";
@@ -183,6 +229,57 @@ export function buildCssCliCommand(params: {
     }
   }
 
+  if (settings.handoffMode === "handoff_receive") {
+    const bundle = (params.bundleDir ?? "").trim() || "<ハンドオフバンドルフォルダ>";
+    const rArgs: string[] = [
+      ...cmdHead,
+      "run",
+      "--from-handoff",
+      quoteCliArg(bundle),
+      "--formats",
+      fmtStr,
+    ];
+    const tag = sanitizeOutputTag(settings.outputTag);
+    if (tag) {
+      rArgs.push("--output-tag", quoteCliArg(tag));
+    }
+    rArgs.push("--src-max-chars", String(Math.max(8, settings.srcMaxChars)));
+    rArgs.push("--src-max-lines", String(Math.max(1, Math.min(3, settings.srcMaxLines))));
+    rArgs.push("--jp-max-chars", String(Math.max(8, settings.jpMaxChars)));
+    rArgs.push("--jp-max-lines", String(Math.max(1, Math.min(3, settings.jpMaxLines))));
+    rArgs.push("--screen-max-lines", "3");
+    rArgs.push("--max-cps", String(settings.maxCps));
+    rArgs.push("--end-linger-secs", String(Math.max(0, Math.min(2, settings.endLingerSecs))));
+    if (!settings.enableLlmCorrection) {
+      rArgs.push("--skip-correction");
+    } else {
+      const c = settings.correctionEngine;
+      rArgs.push("--correction-backend", c.backend);
+      if (c.provider) rArgs.push("--correction-provider", c.provider);
+      if (c.model) rArgs.push("--correction-model", c.model);
+      if (c.effort) rArgs.push("--correction-effort", c.effort);
+      if (c.reasoning) rArgs.push("--correction-reasoning", c.reasoning);
+    }
+    if (!settings.enableTranslation || !settings.saveJapaneseSubtitle) {
+      rArgs.push("--skip-translation");
+    } else {
+      const t = settings.translationEngine;
+      rArgs.push("--translation-backend", t.backend);
+      if (t.provider) rArgs.push("--translation-provider", t.provider);
+      if (t.model) rArgs.push("--translation-model", t.model);
+      if (t.effort) rArgs.push("--translation-effort", t.effort);
+      if (t.reasoning) rArgs.push("--translation-reasoning", t.reasoning);
+      if (settings.maxCps > 0) {
+        const comp = settings.compactEngine;
+        rArgs.push("--compact-backend", comp.backend);
+        if (comp.provider) rArgs.push("--compact-provider", comp.provider);
+        if (comp.model) rArgs.push("--compact-model", comp.model);
+      }
+    }
+    rArgs.push("--resume", "true");
+    return `${cdPrefix}${rArgs.join(" ")}`;
+  }
+
   const args: string[] = [
     ...cmdHead,
     "run",
@@ -196,7 +293,17 @@ export function buildCssCliCommand(params: {
     args.push("--engine2", settings.engine2);
     args.push("--anchor", String(settings.anchorEngine));
   }
-  if (params.outputDest) {
+  const handoffDir = settings.handoffDir.trim();
+  const isHandoffOnly =
+    settings.handoffMode === "handoff_export" ||
+    (settings.handoffEnabled && settings.stopAfterHandoff);
+  if ((settings.handoffMode === "handoff_export" || settings.handoffEnabled) && handoffDir) {
+    args.push("--handoff-dir", quoteCliArg(handoffDir));
+    if (isHandoffOnly) {
+      args.push("--to", "alignment");
+    }
+  }
+  if (params.outputDest && !isHandoffOnly) {
     args.push("--output-dest", params.outputDest);
   }
   const cleanup = params.cleanupPolicy === "after_export" ? "after_export" : "never";
@@ -213,6 +320,11 @@ export function buildCssCliCommand(params: {
   args.push("--screen-max-lines", "3");
   args.push("--max-cps", String(settings.maxCps));
   args.push("--end-linger-secs", String(Math.max(0, Math.min(2, settings.endLingerSecs))));
+
+  if (isHandoffOnly) {
+    args.push("--resume", "true");
+    return `${cdPrefix}${args.join(" ")}`;
+  }
 
   if (!settings.enableLlmCorrection) {
     args.push("--skip-correction");

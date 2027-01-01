@@ -205,9 +205,15 @@ export function TranscribePage() {
   const navigate = useNavigate();
   const result1 = useTranscribeInputStore((s) => s.lastResult1);
   const result2 = useTranscribeInputStore((s) => s.lastResult2);
+  const alignedSegments = useTranscribeInputStore((s) => s.alignedSegments);
+  const durationSecs = useTranscribeInputStore((s) => s.durationSecs);
+  const handoffDir = useTranscribeInputStore((s) => s.handoffDir);
+  const setHandoffDir = useTranscribeInputStore((s) => s.setHandoffDir);
   const setResult1 = useTranscribeInputStore((s) => s.setLastResult1);
   const setAlignedSegments = useTranscribeInputStore((s) => s.setAlignedSegments);
   const setTranslatedCues = useTranscribeInputStore((s) => s.setTranslatedCues);
+  const [handoffRunning, setHandoffRunning] = useState(false);
+  const [handoffNotice, setHandoffNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const clearAllCorrectionHistory = useTranscribeInputStore((s) => s.clearAllCorrectionHistory);
   const setAutoCorrectPending = useTranscribeInputStore((s) => s.setAutoCorrectPending);
   const setResult2 = useTranscribeInputStore((s) => s.setLastResult2);
@@ -1030,6 +1036,141 @@ export function TranscribePage() {
           </div>
         )}
         {error && <p className="transcribe-error-msg">{error}</p>}
+
+        {/* Google Drive Handoff Export */}
+        <section className="section-card" aria-label="クラウド引き渡しモード（ハンドオフ）">
+          <div className="section-header">
+            <h3 className="section-title">クラウド引き渡しモード（ハンドオフ）</h3>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="drop-zone-hint">
+              作業フォルダとは別に、同期フォルダ（Google Drive / OneDrive / Dropbox 等、例: <code>G:\マイドライブ\CSS_Handoff</code>）へ
+              ASR＋時刻合わせ結果（JSON のみ・動画/音声なし）を出力します。別PCで <code>css-cli run --from-handoff &lt;フォルダ&gt;</code> を実行できます。
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <input
+                type="text"
+                className="form-input"
+                style={{ flex: 1, minWidth: 240, fontSize: 12 }}
+                value={handoffDir}
+                disabled={running || handoffRunning}
+                onChange={(e) => setHandoffDir(e.target.value)}
+                placeholder="例: G:\マイドライブ\CSS_Handoff"
+                aria-label="クラウド引き渡し用フォルダ"
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={running || handoffRunning}
+                onClick={async () => {
+                  try {
+                    const selected = await open({
+                      directory: true,
+                      multiple: false,
+                      title: "クラウド引き渡し用フォルダを選択",
+                    });
+                    if (typeof selected === "string" && selected) {
+                      setHandoffDir(selected);
+                    }
+                  } catch (e) {
+                    setHandoffNotice({ type: "err", text: String(e) });
+                  }
+                }}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+                フォルダ選択
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={
+                  running ||
+                  handoffRunning ||
+                  !handoffDir.trim() ||
+                  !audioPath.trim() ||
+                  (!result1.trim() && !result2.trim() && alignedSegments.length === 0)
+                }
+                onClick={async () => {
+                  setHandoffNotice(null);
+                  setHandoffRunning(true);
+                  try {
+                    const useSecond = mode === "dual" && anchorEngine === "2" && result2.trim().length > 0;
+                    const anchorText = (useSecond ? result2 : result1).trim() || result2.trim();
+                    let segs = alignedSegments;
+                    if (segs.length === 0) {
+                      if (!anchorText) {
+                        throw new Error("引き渡し対象の文字起こし結果がありません。先に文字起こしを実行してください。");
+                      }
+                      addLog("info", "ハンドオフ", "時刻合わせ（Forced Aligner）を実行して引き渡しデータを準備中...");
+                      const aligned = await invoke<{ segments: typeof alignedSegments }>(
+                        "pipeline_align_and_diarize",
+                        {
+                          audioPath: audioPath.trim(),
+                          text: anchorText,
+                          language: normalizeLocalLanguageCode(language),
+                          workDir: workDir?.trim() || undefined,
+                          resume: true,
+                        },
+                      );
+                      segs = aligned.segments ?? [];
+                      setAlignedSegments(segs);
+                    }
+                    const fileName = audioPath.replace(/\\/g, "/").split("/").pop() ?? "transcript";
+                    const baseName = fileName.replace(/\.[^.]+$/, "") || "transcript";
+                    const res = await invoke<{
+                      bundleDir: string;
+                      manifestPath: string;
+                      alignedCount: number;
+                    }>("pipeline_export_handoff_bundle", {
+                      request: {
+                        handoffRoot: handoffDir.trim(),
+                        jobId: baseName,
+                        sourceFileName: fileName,
+                        baseName,
+                        language,
+                        mode,
+                        engine1,
+                        engine2: mode === "dual" ? engine2 : undefined,
+                        anchor: useSecond ? 2 : 1,
+                        durationSecs: durationSecs ?? undefined,
+                        asr1: result1.trim() ? { text: result1, segments: [] } : undefined,
+                        asr2: mode === "dual" && result2.trim() ? { text: result2, segments: [] } : undefined,
+                        aligned: segs,
+                      },
+                    });
+                    setHandoffNotice({
+                      type: "ok",
+                      text: `引き渡し出力完了: ${res.bundleDir}（${res.alignedCount} 件）`,
+                    });
+                    addLog("success", "ハンドオフ", `引き渡し出力完了: ${res.bundleDir} (${res.alignedCount} 件)`);
+                  } catch (e) {
+                    const msg = e instanceof Error ? e.message : String(e);
+                    setHandoffNotice({ type: "err", text: msg });
+                    addLog("error", "ハンドオフ", `引き渡し出力失敗: ${msg}`);
+                  } finally {
+                    setHandoffRunning(false);
+                  }
+                }}
+              >
+                {handoffRunning
+                  ? "出力中..."
+                  : alignedSegments.length > 0
+                    ? "引き渡し出力"
+                    : "時刻合わせして引き渡し出力"}
+              </button>
+            </div>
+            {handoffNotice && (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: handoffNotice.type === "ok" ? "#15803d" : "#ba1a1a",
+                }}
+              >
+                {handoffNotice.text}
+              </div>
+            )}
+          </div>
+        </section>
 
     </div>
   );

@@ -18,9 +18,13 @@ import { WorkDirCard } from "../../components/common/WorkDirCard";
 import { EngineSelector } from "../pipeline/EngineSelector";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { useAppLogStore } from "../../stores/useAppLogStore";
-import { cancelAutoBatch, runAutoBatch } from "./batchRunner";
-import { buildCssCliCommand, formatTodayDateTag } from "./batchSettings";
-import { useAutoBatchStore, type VideoFileEntry } from "./useAutoBatchStore";
+import { cancelAutoBatch, runAutoBatch, runHandoffReceiveBatch } from "./batchRunner";
+import { buildCssCliCommand, formatTodayDateTag, type HandoffMode } from "./batchSettings";
+import {
+  useAutoBatchStore,
+  type HandoffBundleSummary,
+  type VideoFileEntry,
+} from "./useAutoBatchStore";
 import type { TranscribeMode } from "../../stores/useTranscribeInputStore";
 
 interface AsrOption {
@@ -129,6 +133,8 @@ export function AutoBatchPage() {
   const settings = useAutoBatchStore((s) => s.settings);
   const videos = useAutoBatchStore((s) => s.videos);
   const selectedPaths = useAutoBatchStore((s) => s.selectedPaths);
+  const handoffBundles = useAutoBatchStore((s) => s.handoffBundles);
+  const selectedBundlePaths = useAutoBatchStore((s) => s.selectedBundlePaths);
   const isRunning = useAutoBatchStore((s) => s.isRunning);
   const currentIndex = useAutoBatchStore((s) => s.currentIndex);
   const totalCount = useAutoBatchStore((s) => s.totalCount);
@@ -149,9 +155,15 @@ export function AutoBatchPage() {
   const toggleSelected = useAutoBatchStore((s) => s.toggleSelected);
   const selectAll = useAutoBatchStore((s) => s.selectAll);
   const clearSelection = useAutoBatchStore((s) => s.clearSelection);
+  const setHandoffBundles = useAutoBatchStore((s) => s.setHandoffBundles);
+  const toggleBundleSelected = useAutoBatchStore((s) => s.toggleBundleSelected);
+  const selectAllBundles = useAutoBatchStore((s) => s.selectAllBundles);
+  const clearBundleSelection = useAutoBatchStore((s) => s.clearBundleSelection);
 
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [loadingBundles, setLoadingBundles] = useState(false);
+  const [bundleError, setBundleError] = useState<string | null>(null);
   const [cliCopied, setCliCopied] = useState(false);
   const [showCliCommand, setShowCliCommand] = useState(false);
   const [cliExePath, setCliExePath] = useState<string | null>(null);
@@ -211,11 +223,27 @@ export function AutoBatchPage() {
     [videos, selectedPaths],
   );
 
-  const canStart =
-    !isRunning &&
-    selectedTargets.length > 0 &&
-    (settings.saveSourceSubtitle || settings.saveJapaneseSubtitle) &&
-    (settings.formatSrt || settings.formatAss);
+  const selectedBundles = useMemo(
+    () => handoffBundles.filter((b) => selectedBundlePaths.includes(b.bundleDir)),
+    [handoffBundles, selectedBundlePaths],
+  );
+
+  const handoffMode = settings.handoffMode;
+  const isHandoffExport = handoffMode === "handoff_export";
+  const isHandoffReceive = handoffMode === "handoff_receive";
+  const isHandoffOnly = isHandoffExport || (settings.handoffEnabled && settings.stopAfterHandoff);
+  const handoffValid = !isHandoffExport || settings.handoffDir.trim().length > 0;
+  const canStart = isHandoffReceive
+    ? !isRunning &&
+      selectedBundles.length > 0 &&
+      (settings.saveSourceSubtitle || settings.saveJapaneseSubtitle) &&
+      (settings.formatSrt || settings.formatAss)
+    : !isRunning &&
+      selectedTargets.length > 0 &&
+      handoffValid &&
+      (isHandoffOnly ||
+        ((settings.saveSourceSubtitle || settings.saveJapaneseSubtitle) &&
+          (settings.formatSrt || settings.formatAss)));
 
   const loadFolder = async (folder: string, recursive: boolean) => {
     const trimmed = folder.trim();
@@ -255,8 +283,62 @@ export function AutoBatchPage() {
     }
   };
 
+  const loadHandoffBundles = async (rootDir: string) => {
+    const trimmed = rootDir.trim();
+    if (!trimmed) return;
+    setLoadingBundles(true);
+    setBundleError(null);
+    try {
+      const list = await invoke<HandoffBundleSummary[]>("pipeline_list_handoff_bundles", {
+        handoffRoot: trimmed,
+      });
+      setHandoffBundles(Array.isArray(list) ? list : []);
+      addLog(
+        "info",
+        "自動連続字幕作成",
+        `ハンドオフバンドルを読み込みました: ${Array.isArray(list) ? list.length : 0} 件 (${trimmed})`,
+      );
+    } catch (e) {
+      const msg = String(e);
+      setBundleError(msg);
+      addLog("error", "自動連続字幕作成", `ハンドオフ読込失敗: ${msg}`);
+    } finally {
+      setLoadingBundles(false);
+    }
+  };
+
+  const handleSelectHandoffDir = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "クラウド引き渡し用フォルダを選択",
+      });
+      if (selected && typeof selected === "string") {
+        updateSettings({ handoffDir: selected });
+        if (settings.handoffMode === "handoff_receive") {
+          await loadHandoffBundles(selected);
+        }
+      }
+    } catch (e) {
+      addLog("error", "自動連続字幕作成", `引き渡し先フォルダの選択に失敗: ${String(e)}`);
+    }
+  };
+
+  const handleSetHandoffMode = (mode: HandoffMode) => {
+    updateSettings({
+      handoffMode: mode,
+      handoffEnabled: mode === "handoff_export",
+      stopAfterHandoff: true,
+    });
+  };
+
   const handleStartBatch = () => {
     if (!canStart) return;
+    if (isHandoffReceive) {
+      void runHandoffReceiveBatch(selectedBundles, settings);
+      return;
+    }
     void runAutoBatch(selectedTargets, settings);
   };
 
@@ -276,9 +358,11 @@ export function AutoBatchPage() {
 
   const handleCopyCliCommand = async () => {
     const sampleInput = selectedTargets[0]?.path ?? videos[0]?.path ?? null;
+    const sampleBundle = selectedBundles[0]?.bundleDir ?? handoffBundles[0]?.bundleDir ?? null;
     const cmd = buildCssCliCommand({
       settings,
       inputPath: sampleInput,
+      bundleDir: sampleBundle,
       workDir: workDir?.trim() || null,
       cliExecutablePath: cliExePath,
     });
@@ -882,6 +966,193 @@ export function AutoBatchPage() {
         </div>
       </section>
 
+      {/* 6. Google Drive handoff */}
+      <section className="section-card">
+        <h3 className="section-header">
+          <span className="section-title">6. クラウド引き渡しモード（ハンドオフ）</span>
+        </h3>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div
+            role="radiogroup"
+            aria-label="ハンドオフ動作モード"
+            style={{
+              display: "inline-flex",
+              alignSelf: "flex-start",
+              padding: 3,
+              borderRadius: 10,
+              backgroundColor: "var(--surface-container-low, #f4f4f5)",
+              border: "1px solid var(--outline-variant)",
+              gap: 4,
+              flexWrap: "wrap",
+            }}
+          >
+            {(
+              [
+                { id: "local_full", label: "通常" },
+                { id: "handoff_export", label: "引き渡し" },
+                { id: "handoff_receive", label: "引き受け" },
+              ] as const
+            ).map((opt) => {
+              const active = handoffMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={isRunning}
+                  onClick={() => handleSetHandoffMode(opt.id)}
+                  style={{
+                    padding: "6px 16px",
+                    borderRadius: 7,
+                    fontSize: 13,
+                    fontWeight: active ? 600 : 500,
+                    border: "none",
+                    cursor: isRunning ? "not-allowed" : "pointer",
+                    backgroundColor: active ? "var(--primary)" : "transparent",
+                    color: active ? "var(--on-primary)" : "var(--on-surface-variant)",
+                    opacity: isRunning ? 0.6 : 1,
+                    transition: "background-color 0.15s ease, color 0.15s ease",
+                  }}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
+            {handoffMode === "handoff_export" ? (
+              <>
+                <strong>引き渡しモード:</strong> このPCは ASR → 時刻合わせ → 同期フォルダ（Google Drive / OneDrive / Dropbox 等）への JSON 出力（動画/音声なし）のみ実行し、
+                LLM補正・翻訳・字幕出力は別PCで「引き受け」または <code>css-cli run --from-handoff &lt;フォルダ&gt;</code> を実行します。
+              </>
+            ) : handoffMode === "handoff_receive" ? (
+              <>
+                <strong>引き受けモード:</strong> 同期フォルダ（Google Drive / OneDrive / Dropbox 等）内のバンドルを読み込み、このPCで LLM補正 → 翻訳・字幕出力のみ実行します（ASR・Docker・動画不要）。
+              </>
+            ) : (
+              <>
+                <strong>通常モード（このPCで全工程）:</strong> ASR → 時刻合わせ → LLM補正 → 翻訳・字幕出力まですべてこのPCで実行します。
+              </>
+            )}
+          </div>
+
+          {handoffMode !== "local_full" && (
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <input
+                type="text"
+                className="form-input"
+                style={{ flex: 1, minWidth: 260, fontSize: 12 }}
+                value={settings.handoffDir}
+                disabled={isRunning}
+                onChange={(e) => updateSettings({ handoffDir: e.target.value })}
+                placeholder="例: G:\マイドライブ\CSS_Handoff"
+                aria-label="クラウド引き渡し用フォルダ"
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={isRunning}
+                onClick={() => void handleSelectHandoffDir()}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+                フォルダ選択
+              </button>
+              {handoffMode === "handoff_receive" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={isRunning || loadingBundles || !settings.handoffDir.trim()}
+                  onClick={() => void loadHandoffBundles(settings.handoffDir)}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  {loadingBundles ? "読込中..." : "バンドル読込"}
+                </button>
+              )}
+            </div>
+          )}
+
+          {handoffMode === "handoff_receive" && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                padding: 10,
+                borderRadius: 8,
+                border: "1px solid var(--outline-variant)",
+                backgroundColor: "var(--accent-surface)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12, fontWeight: 600 }}>
+                  引き受け対象バンドル: {handoffBundles.length} 件中 {selectedBundles.length} 件選択
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isRunning || handoffBundles.length === 0}
+                    onClick={selectAllBundles}
+                  >
+                    全選択
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isRunning || selectedBundlePaths.length === 0}
+                    onClick={clearBundleSelection}
+                  >
+                    全解除
+                  </button>
+                </div>
+              </div>
+              {bundleError && (
+                <div style={{ fontSize: 12, color: "#ba1a1a" }}>{bundleError}</div>
+              )}
+              {handoffBundles.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
+                  バンドルがありません。同期フォルダ（Google Drive / OneDrive / Dropbox 等）を選択して「バンドル読込」を押してください。
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 220, overflowY: "auto" }}>
+                  {handoffBundles.map((b) => {
+                    const checked = selectedBundlePaths.includes(b.bundleDir);
+                    return (
+                      <label
+                        key={b.bundleDir}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          fontSize: 12,
+                          cursor: isRunning ? "not-allowed" : "pointer",
+                          backgroundColor: checked ? "var(--accent-soft)" : "transparent",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={isRunning}
+                          onChange={() => toggleBundleSelected(b.bundleDir)}
+                        />
+                        <span style={{ fontWeight: 600 }}>{b.baseName || b.jobId}</span>
+                        <span style={{ color: "var(--on-surface-variant)" }}>
+                          ({b.language} ・ {b.alignedCount} 件 ・ {b.engine1})
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* Run controls & multi-level progress */}
       <section className="section-card">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
@@ -925,7 +1196,11 @@ export function AutoBatchPage() {
               onClick={handleStartBatch}
             >
               <PlayCircle size={16} aria-hidden="true" />
-              <span>選択した {selectedTargets.length} 本の字幕を連続作成</span>
+              <span>
+                {isHandoffReceive
+                  ? `選択した ${selectedBundles.length} 件の引き受け処理を実行`
+                  : `選択した ${selectedTargets.length} 本の字幕を連続作成`}
+              </span>
             </button>
             {isRunning && (
               <button

@@ -23,6 +23,7 @@ import {
   type AsrChunkProgress,
   type BatchStageKey,
   type BatchStageStep,
+  type HandoffBundleSummary,
   type VideoFileEntry,
 } from "./useAutoBatchStore";
 
@@ -32,9 +33,11 @@ const STAGE_WEIGHTS: Record<BatchStageKey, number> = {
   asr_1: 30,
   asr_2: 30,
   alignment: 12,
+  handoff: 3,
   correction: 12,
   save_source: 3,
   translation: 10,
+  compaction: 6,
   save_jp: 3,
 };
 
@@ -46,15 +49,24 @@ export function buildStageSteps(settings: BatchAutoSettings): BatchStageStep[] {
     steps.push({ key: "asr_2", label: `ASR 2 (${settings.engine2})`, status: "pending" });
   }
   steps.push({ key: "alignment", label: "時刻合わせ", status: "pending" });
-  if (settings.enableLlmCorrection) {
-    steps.push({ key: "correction", label: "LLM 補正", status: "pending" });
+  const isHandoffOnly = settings.handoffEnabled && settings.stopAfterHandoff;
+  if (settings.handoffEnabled) {
+    steps.push({ key: "handoff", label: "引き渡し出力", status: "pending" });
   }
-  if (settings.saveSourceSubtitle) {
-    steps.push({ key: "save_source", label: "原語保存", status: "pending" });
-  }
-  if (settings.saveJapaneseSubtitle && settings.enableTranslation) {
-    steps.push({ key: "translation", label: "日本語翻訳", status: "pending" });
-    steps.push({ key: "save_jp", label: "日本語保存", status: "pending" });
+  if (!isHandoffOnly) {
+    if (settings.enableLlmCorrection) {
+      steps.push({ key: "correction", label: "LLM 補正", status: "pending" });
+    }
+    if (settings.saveSourceSubtitle) {
+      steps.push({ key: "save_source", label: "原語保存", status: "pending" });
+    }
+    if (settings.saveJapaneseSubtitle && settings.enableTranslation) {
+      steps.push({ key: "translation", label: "日本語翻訳", status: "pending" });
+      if (settings.maxCps > 0) {
+        steps.push({ key: "compaction", label: "日本語コンパクト化", status: "pending" });
+      }
+      steps.push({ key: "save_jp", label: "日本語保存", status: "pending" });
+    }
   }
   return steps;
 }
@@ -185,8 +197,13 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
   const addLog = useAppLogStore.getState().addLog;
   const workDir = useProjectStore.getState().baseDir?.trim() || undefined;
 
+  const isHandoffOnly = settings.handoffEnabled && settings.stopAfterHandoff;
   if (targets.length === 0) return;
-  if (!settings.saveSourceSubtitle && !settings.saveJapaneseSubtitle) return;
+  if (settings.handoffEnabled && !settings.handoffDir.trim()) {
+    addLog("error", LOG_TAG, "ハンドオフ出力フォルダが未設定です。同期フォルダ（Google Drive / OneDrive / Dropbox 等）を選択してください。");
+    return;
+  }
+  if (!isHandoffOnly && !settings.saveSourceSubtitle && !settings.saveJapaneseSubtitle) return;
 
   activeAbort = new AbortController();
   const signal = activeAbort.signal;
@@ -461,6 +478,70 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
         } catch {
           mediaDurationSecs = null;
         }
+
+        if (settings.handoffEnabled && settings.handoffDir.trim()) {
+          setStage("handoff", "クラウド引き渡しフォルダへ出力中", settings.handoffDir.trim(), 50);
+          const stemForHandoff = baseFileNameWithoutExt(video.path);
+          const handoffRes = await invoke<{
+            bundleDir: string;
+            manifestPath: string;
+            alignedCount: number;
+          }>("pipeline_export_handoff_bundle", {
+            request: {
+              handoffRoot: settings.handoffDir.trim(),
+              jobId: video.projectId || stemForHandoff,
+              sourceFileName: video.fileName,
+              baseName: stemForHandoff,
+              language: settings.language,
+              mode: settings.mode,
+              engine1: settings.engine1,
+              engine2: settings.mode === "dual" ? settings.engine2 : undefined,
+              anchor: Number(settings.anchorEngine) === 2 ? 2 : 1,
+              durationSecs: mediaDurationSecs ?? undefined,
+              outputTag: sanitizeOutputTag(settings.outputTag) || undefined,
+              asr1: {
+                text: asr1.text,
+                segments: asr1.segments,
+              },
+              asr2: asr2
+                ? {
+                    text: asr2.text,
+                    segments: asr2.segments,
+                  }
+                : undefined,
+              aligned: cues,
+            },
+          });
+          finishStage("handoff");
+          addLog(
+            "info",
+            LOG_TAG,
+            `${activeFileLabel} ハンドオフ出力完了: ${handoffRes.bundleDir} (${handoffRes.alignedCount} 件 / manifest=${handoffRes.manifestPath})`,
+          );
+          if (settings.stopAfterHandoff) {
+            const fileDur = (Date.now() - currentFileStartedAt) / 1000;
+            completed += 1;
+            completedDurationSum += fileDur;
+            const avgPerFile = completedDurationSum / completed;
+            const remaining = Math.max(0, targets.length - (i + 1));
+            store.updateVideoStatus(video.path, "completed", {
+              hasSourceSubtitle: video.hasSourceSubtitle,
+              hasJapaneseSubtitle: video.hasJapaneseSubtitle,
+            });
+            store.setRunProgress({
+              completedCount: completed,
+              currentFilePct: 100,
+              stageSteps: currentSteps,
+              etaTotalSecs: remaining > 0 ? Math.round(avgPerFile * remaining) : 0,
+            });
+            addLog(
+              "info",
+              LOG_TAG,
+              `${activeFileLabel} 引き渡し出力のみ完了（LLM 補正・翻訳・字幕生成はスキップ）: ${video.fileName} (${formatMmSs(fileDur)})`,
+            );
+            continue;
+          }
+        }
         const beforeCorrUtts = toSceneUtterances(cues);
         if (settings.enableLlmCorrection && cues.length > 0) {
           const corrStart = Date.now();
@@ -673,8 +754,22 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
             const out = transSummary.outputs[u.id];
             return out ? { ...u, text: out.text } : u;
           });
+          finishStage("translation");
+          addLog(
+            "info",
+            LOG_TAG,
+            `${activeFileLabel} 日本語翻訳完了 (${formatMmSs((Date.now() - transStart) / 1000)}, 完了=${transSummary.completedScenes}/${transSummary.totalScenes}場面, 再開=${transSummary.resumedScenes}, fallback=${transSummary.fallbackIds.length}件)`,
+          );
           // Phase C: Unified CPS compaction
           if (settings.maxCps > 0) {
+            const compStart = Date.now();
+            setStage(
+              "compaction",
+              "日本語コンパクト化",
+              `上限 ${settings.maxCps} 文字/秒で超過セリフを調整中...`,
+              0,
+            );
+            addLog("info", LOG_TAG, `${activeFileLabel} 日本語コンパクト化開始 (上限 ${settings.maxCps} 文字/秒)`);
             const srcMap: Record<string, string> = {};
             for (const u of srcUtts) srcMap[u.id] = u.text;
             const compRes = await runSharedSceneCompaction({
@@ -682,18 +777,27 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
               sourceTexts: srcMap,
               llm: settings.compactEngine,
               maxCps: settings.maxCps,
+              onProgress: (evt) => {
+                const pct =
+                  evt.sceneTotal > 0
+                    ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100))
+                    : 0;
+                setStage(
+                  "compaction",
+                  "日本語コンパクト化",
+                  `場面 ${evt.sceneIndex} / ${evt.sceneTotal} (${evt.status})`,
+                  pct,
+                );
+              },
             });
             jpUtts = compRes.utterances;
-            if (compRes.compactedCount > 0) {
-              addLog("info", LOG_TAG, `${activeFileLabel} CPS コンパクト化完了: ${compRes.compactedCount} 件圧縮`);
-            }
+            finishStage("compaction");
+            addLog(
+              "info",
+              LOG_TAG,
+              `${activeFileLabel} 日本語コンパクト化完了 (${formatMmSs((Date.now() - compStart) / 1000)}, 圧縮 ${compRes.compactedCount} 件)`,
+            );
           }
-          finishStage("translation");
-          addLog(
-            "info",
-            LOG_TAG,
-            `${activeFileLabel} 日本語翻訳完了 (${formatMmSs((Date.now() - transStart) / 1000)}, 完了=${transSummary.completedScenes}/${transSummary.totalScenes}場面, 再開=${transSummary.resumedScenes}, fallback=${transSummary.fallbackIds.length}件)`,
-          );
 
           setStage("save_jp", "日本語字幕を保存中", `${outDirs.length} 箇所へ書き出し中...`, 50);
           addLog("info", LOG_TAG, `${activeFileLabel} 日本語字幕を保存中 (${outDirs.length} 箇所)`);
@@ -822,6 +926,352 @@ export async function runAutoBatch(targets: VideoFileEntry[], settings: BatchAut
       isRunning: false,
       currentStage: signal.aborted ? "キャンセル済み" : "完了",
       stageDetail: signal.aborted ? "完了済みのファイル・チャンクは保持されています" : null,
+      etaTotalSecs: null,
+    });
+  }
+}
+
+interface LoadedHandoffBundleDto {
+  bundleDir: string;
+  manifestPath: string;
+  manifest: {
+    jobId: string;
+    sourceFileName: string;
+    baseName: string;
+    language: string;
+    durationSecs?: number | null;
+    outputTag?: string | null;
+  };
+  aligned: AlignedUtterance[];
+  asr1?: { text: string; segments: Asr2SegmentRefDto[] } | null;
+  asr2?: { text: string; segments: Asr2SegmentRefDto[] } | null;
+}
+
+/**
+ * Receive-mode runner: loads handoff JSON bundles (no video/audio, no Docker/ffmpeg/ASR)
+ * and runs LLM correction -> translation -> compaction -> subtitle export into `<bundleDir>/output`.
+ */
+export async function runHandoffReceiveBatch(
+  targets: HandoffBundleSummary[],
+  settings: BatchAutoSettings,
+): Promise<void> {
+  const store = useAutoBatchStore.getState();
+  const addLog = useAppLogStore.getState().addLog;
+  if (targets.length === 0) return;
+  if (!settings.saveSourceSubtitle && !settings.saveJapaneseSubtitle) return;
+
+  activeAbort = new AbortController();
+  const signal = activeAbort.signal;
+  const startedAt = Date.now();
+  let completed = 0;
+  let errorCount = 0;
+  let completedDurationSum = 0;
+
+  const buildReceiveSteps = (): BatchStageStep[] => {
+    const steps: BatchStageStep[] = [];
+    if (settings.enableLlmCorrection) {
+      steps.push({ key: "correction", label: "LLM 補正", status: "pending" });
+    }
+    if (settings.saveSourceSubtitle) {
+      steps.push({ key: "save_source", label: "原語保存", status: "pending" });
+    }
+    if (settings.saveJapaneseSubtitle && settings.enableTranslation) {
+      steps.push({ key: "translation", label: "日本語翻訳", status: "pending" });
+      if (settings.maxCps > 0) {
+        steps.push({ key: "compaction", label: "日本語コンパクト化", status: "pending" });
+      }
+      steps.push({ key: "save_jp", label: "日本語保存", status: "pending" });
+    }
+    return steps;
+  };
+
+  store.setRunProgress({
+    isRunning: true,
+    currentIndex: 0,
+    totalCount: targets.length,
+    completedCount: 0,
+    currentFileName: null,
+    currentStage: "引き受け処理開始...",
+    currentStageKey: null,
+    currentStagePct: null,
+    currentFilePct: 0,
+    currentFileElapsedSecs: 0,
+    stageDetail: null,
+    stageSteps: buildReceiveSteps(),
+    chunkProgress: null,
+    elapsedSecs: 0,
+    etaTotalSecs: null,
+    lastError: null,
+  });
+
+  addLog(
+    "info",
+    LOG_TAG,
+    `引き受けバッチ開始: 対象 ${targets.length} バンドル（ASR/Docker/動画なし）`,
+  );
+
+  let currentFileStartedAt = Date.now();
+  const timer = window.setInterval(() => {
+    useAutoBatchStore.getState().setRunProgress({
+      elapsedSecs: Math.floor((Date.now() - startedAt) / 1000),
+      currentFileElapsedSecs: Math.floor((Date.now() - currentFileStartedAt) / 1000),
+    });
+  }, 1000);
+
+  try {
+    for (let i = 0; i < targets.length; i += 1) {
+      if (signal.aborted) break;
+      const target = targets[i];
+      const label = `[${i + 1}/${targets.length}]`;
+      currentFileStartedAt = Date.now();
+      let steps = buildReceiveSteps();
+      let activeKey: BatchStageKey | null = null;
+
+      const setStage = (
+        key: BatchStageKey,
+        stageLabel: string,
+        detail: string | null = null,
+        pct: number | null = null,
+      ) => {
+        activeKey = key;
+        steps = steps.map((s) =>
+          s.key === key
+            ? { ...s, status: "running" }
+            : s.status === "running"
+              ? { ...s, status: "done" }
+              : s,
+        );
+        useAutoBatchStore.getState().setRunProgress({
+          currentStage: stageLabel,
+          currentStageKey: key,
+          currentStagePct: pct,
+          currentFilePct: computeFileProgressPct(steps, key, pct),
+          stageDetail: detail,
+          stageSteps: steps,
+        });
+      };
+      const finishStage = (key: BatchStageKey) => {
+        steps = markStep(steps, key, "done");
+        useAutoBatchStore.getState().setRunProgress({
+          stageSteps: steps,
+          currentFilePct: computeFileProgressPct(steps, null, null),
+        });
+      };
+
+      store.setRunProgress({
+        currentIndex: i + 1,
+        currentFileName: target.baseName || target.jobId,
+        currentFilePct: 0,
+        currentFileElapsedSecs: 0,
+        stageSteps: steps,
+      });
+
+      try {
+        const bundle = await invoke<LoadedHandoffBundleDto>("pipeline_load_handoff_bundle", {
+          path: target.bundleDir,
+        });
+        const localLang = sanitizeOutputTag(normalizeLocalLang(bundle.manifest.language || settings.language)).replace(/\.\./g, "") || "src";
+        const stem = sanitizeOutputTag(bundle.manifest.baseName || target.baseName || target.jobId).replace(/\.\./g, "") || "output";
+        const rawTag = sanitizeOutputTag(settings.outputTag).replace(/\.\./g, "") || sanitizeOutputTag(bundle.manifest.outputTag).replace(/\.\./g, "");
+        const tagSuffix = rawTag ? `_${rawTag}` : "";
+        const outDir = joinDirPath(bundle.bundleDir, "output");
+        const endLingerSecs = Math.max(0, Math.min(2, settings.endLingerSecs));
+        const mediaDurationSecs = bundle.manifest.durationSecs ?? null;
+
+        let cues: AlignedUtterance[] = bundle.aligned ?? [];
+        const secondarySegs: Asr2SegmentRefDto[] = bundle.asr2?.segments ?? [];
+
+        if (settings.enableLlmCorrection && cues.length > 0) {
+          setStage("correction", "原語 LLM 補正", `${cues.length} 件を補正中...`, null);
+          const corrSummary = await runSharedSceneCorrection({
+            utterances: toSceneUtterances(cues),
+            asr2Segments: secondarySegs,
+            llm: settings.correctionEngine,
+            correctionMode: settings.correctionMode,
+            resume: true,
+            onProgress: (evt) => {
+              const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
+              setStage("correction", "原語 LLM 補正", `場面 ${evt.sceneIndex}/${evt.sceneTotal}`, pct);
+            },
+          });
+          let changedCount = 0;
+          cues = cues.map((c) => {
+            const out = corrSummary.outputs[c.id];
+            if (out && out.text !== c.text) {
+              changedCount += 1;
+              return { ...c, text: out.text };
+            }
+            return c;
+          });
+          finishStage("correction");
+          if (changedCount > 0) {
+            addLog("info", LOG_TAG, `${label} 引き受けモードのため音声再アラインメントをスキップし、補正テキストのみ反映しました (${changedCount} 件)`);
+          }
+        }
+        if (signal.aborted) break;
+
+        const exportUtts = toSceneUtterances(cues);
+
+        if (settings.saveSourceSubtitle && exportUtts.length > 0) {
+          setStage("save_source", "原語字幕を保存中", outDir, 50);
+          if (settings.formatSrt) {
+            const srt = await renderSharedSubtitles({
+              utterances: exportUtts,
+              format: "srt",
+              maxChars: settings.srcMaxChars,
+              maxLines: settings.srcMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: true,
+            });
+            const p = joinDirPath(outDir, `${stem}_${localLang}${tagSuffix}.srt`);
+            await invoke("save_text_file", { path: p, content: srt });
+            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+          }
+          if (settings.formatAss) {
+            const ass = await renderSharedSubtitles({
+              utterances: exportUtts,
+              format: "ass",
+              maxChars: settings.srcMaxChars,
+              maxLines: settings.srcMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: true,
+            });
+            const p = joinDirPath(outDir, `${stem}_${localLang}${tagSuffix}.ass`);
+            await invoke("save_text_file", { path: p, content: ass });
+            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+          }
+          finishStage("save_source");
+        }
+
+        if (settings.saveJapaneseSubtitle && settings.enableTranslation && exportUtts.length > 0) {
+          setStage("translation", "日本語翻訳", `${exportUtts.length} 件を翻訳中...`, null);
+          const transSummary = await runSharedSceneTranslation({
+            utterances: exportUtts,
+            llm: settings.translationEngine,
+            resume: true,
+            onProgress: (evt) => {
+              const pct = evt.sceneTotal > 0 ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100)) : 0;
+              setStage("translation", "日本語翻訳", `場面 ${evt.sceneIndex}/${evt.sceneTotal}`, pct);
+            },
+          });
+          let jpUtts: SceneUtteranceDto[] = exportUtts.map((u) => {
+            const out = transSummary.outputs[u.id];
+            return out ? { ...u, text: out.text } : u;
+          });
+          finishStage("translation");
+          if (settings.maxCps > 0) {
+            const compStart = Date.now();
+            setStage(
+              "compaction",
+              "日本語コンパクト化",
+              `上限 ${settings.maxCps} 文字/秒で超過セリフを調整中...`,
+              0,
+            );
+            addLog("info", LOG_TAG, `${label} 日本語コンパクト化開始 (上限 ${settings.maxCps} 文字/秒)`);
+            const srcMap: Record<string, string> = {};
+            for (const u of exportUtts) srcMap[u.id] = u.text;
+            const compRes = await runSharedSceneCompaction({
+              utterances: jpUtts,
+              sourceTexts: srcMap,
+              llm: settings.compactEngine,
+              maxCps: settings.maxCps,
+              onProgress: (evt) => {
+                const pct =
+                  evt.sceneTotal > 0
+                    ? Math.min(100, Math.round((evt.sceneIndex / evt.sceneTotal) * 100))
+                    : 0;
+                setStage(
+                  "compaction",
+                  "日本語コンパクト化",
+                  `場面 ${evt.sceneIndex} / ${evt.sceneTotal} (${evt.status})`,
+                  pct,
+                );
+              },
+            });
+            jpUtts = compRes.utterances;
+            finishStage("compaction");
+            addLog(
+              "info",
+              LOG_TAG,
+              `${label} 日本語コンパクト化完了 (${formatMmSs((Date.now() - compStart) / 1000)}, 圧縮 ${compRes.compactedCount} 件)`,
+            );
+          }
+
+          setStage("save_jp", "日本語字幕を保存中", outDir, 50);
+          if (settings.formatSrt) {
+            const srt = await renderSharedSubtitles({
+              utterances: jpUtts,
+              format: "srt",
+              maxChars: settings.jpMaxChars,
+              maxLines: settings.jpMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: true,
+            });
+            const p = joinDirPath(outDir, `${stem}_jp${tagSuffix}.srt`);
+            await invoke("save_text_file", { path: p, content: srt });
+            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+          }
+          if (settings.formatAss) {
+            const ass = await renderSharedSubtitles({
+              utterances: jpUtts,
+              format: "ass",
+              maxChars: settings.jpMaxChars,
+              maxLines: settings.jpMaxLines,
+              endLingerSecs,
+              durationSecs: mediaDurationSecs,
+              allowProvisional: true,
+            });
+            const p = joinDirPath(outDir, `${stem}_jp${tagSuffix}.ass`);
+            await invoke("save_text_file", { path: p, content: ass });
+            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+          }
+          finishStage("save_jp");
+        }
+
+        const fileDur = (Date.now() - currentFileStartedAt) / 1000;
+        completed += 1;
+        completedDurationSum += fileDur;
+        const avg = completedDurationSum / completed;
+        const remaining = Math.max(0, targets.length - (i + 1));
+        useAutoBatchStore.getState().setRunProgress({
+          completedCount: completed,
+          currentFilePct: 100,
+          stageSteps: steps,
+          etaTotalSecs: remaining > 0 ? Math.round(avg * remaining) : 0,
+        });
+        addLog("info", LOG_TAG, `${label} 引き受け処理完了: ${stem} (${formatMmSs(fileDur)})`);
+      } catch (e) {
+        errorCount += 1;
+        const msg = String(e);
+        if (activeKey) {
+          steps = markStep(steps, activeKey, "error");
+        }
+        useAutoBatchStore.getState().setRunProgress({
+          stageSteps: steps,
+          lastError: `${target.baseName || target.jobId}: ${msg}`,
+        });
+        addLog("error", LOG_TAG, `${label} 引き受けエラー (${target.bundleDir}): ${msg}`);
+        if (!settings.continueOnError) {
+          break;
+        }
+      }
+    }
+  } finally {
+    window.clearInterval(timer);
+    activeAbort = null;
+    const totalDur = (Date.now() - startedAt) / 1000;
+    addLog(
+      signal.aborted ? "warning" : errorCount > 0 ? "warning" : "info",
+      LOG_TAG,
+      `引き受けバッチ${signal.aborted ? "キャンセル" : "終了"}: 完了 ${completed}/${targets.length} 件 / エラー ${errorCount} 件 / 合計 ${formatMmSs(totalDur)}`,
+    );
+    useAutoBatchStore.getState().setRunProgress({
+      isRunning: false,
+      currentStage: signal.aborted ? "キャンセル済み" : "完了",
+      stageDetail: null,
       etaTotalSecs: null,
     });
   }

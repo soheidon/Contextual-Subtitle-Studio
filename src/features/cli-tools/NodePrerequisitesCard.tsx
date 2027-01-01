@@ -336,7 +336,9 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
     (status !== null && !status.node_installed && !canInstallNode);
 
   const bothUpToDate =
-    wingetInfo?.status === "up_to_date" && npmInfo?.status === "up_to_date";
+    Boolean(status?.node_installed && status?.npm_installed) &&
+    wingetInfo?.status === "up_to_date" &&
+    npmInfo?.status === "up_to_date";
 
   const upgradeBtnLabel =
     canUpgradeNode && canUpgradeNpm
@@ -730,7 +732,7 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
               <span style={{ fontSize: 13, fontWeight: 700, color: "#1f2937" }}>
                 {t("cliTools.nodeStatus")}
               </span>
-              {wingetInfo?.status === "up_to_date" && (
+              {wingetInfo?.status === "up_to_date" && status?.node_installed && (
                 <span
                   data-testid="node-winget-uptodate-badge"
                   style={{
@@ -744,6 +746,22 @@ export function NodePrerequisitesCard({ client = tauriCliToolsClient }: NodePrer
                   }}
                 >
                   ✓ {t("cliTools.nodeWingetUpToDate")}
+                </span>
+              )}
+              {wingetInfo?.status === "up_to_date" && status !== null && !status.node_installed && (
+                <span
+                  data-testid="node-winget-path-pending-badge"
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 600,
+                    background: "#fff8c5",
+                    color: "#9a6700",
+                    padding: "1px 6px",
+                    borderRadius: 4,
+                    border: "1px solid #d4a72c",
+                  }}
+                >
+                  PATH未反映（再起動推奨）
                 </span>
               )}
               {wingetInfo?.status === "update_available" && (

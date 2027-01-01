@@ -5,9 +5,11 @@ export type BatchStageKey =
   | "asr_1"
   | "asr_2"
   | "alignment"
+  | "handoff"
   | "correction"
   | "save_source"
   | "translation"
+  | "compaction"
   | "save_jp";
 
 export type BatchStageStepStatus = "pending" | "running" | "done" | "skipped" | "error";
@@ -26,6 +28,21 @@ export interface AsrChunkProgress {
   audioTotalSecs: number;
   etaSecs: number;
   resumedCount: number;
+}
+
+export interface HandoffBundleSummary {
+  bundleDir: string;
+  manifestPath: string;
+  jobId: string;
+  sourceFileName: string;
+  baseName: string;
+  language: string;
+  mode: string;
+  engine1: string;
+  engine2?: string | null;
+  alignedCount: number;
+  createdAtUnix: number;
+  outputTag?: string | null;
 }
 
 export interface VideoFileEntry {
@@ -65,6 +82,8 @@ interface AutoBatchState {
   settings: BatchAutoSettings;
   videos: VideoFileEntry[];
   selectedPaths: string[];
+  handoffBundles: HandoffBundleSummary[];
+  selectedBundlePaths: string[];
   isRunning: boolean;
   currentIndex: number;
   totalCount: number;
@@ -87,6 +106,10 @@ interface AutoBatchState {
   toggleSelected: (path: string) => void;
   selectAll: () => void;
   clearSelection: () => void;
+  setHandoffBundles: (bundles: HandoffBundleSummary[]) => void;
+  toggleBundleSelected: (bundleDir: string) => void;
+  selectAllBundles: () => void;
+  clearBundleSelection: () => void;
   updateVideoStatus: (
     path: string,
     status: VideoFileEntry["status"],
@@ -99,6 +122,8 @@ export const useAutoBatchStore = create<AutoBatchState>((set) => ({
   settings: loadBatchSettings(),
   videos: [],
   selectedPaths: [],
+  handoffBundles: [],
+  selectedBundlePaths: [],
   isRunning: false,
   currentIndex: 0,
   totalCount: 0,
@@ -135,6 +160,20 @@ export const useAutoBatchStore = create<AutoBatchState>((set) => ({
     })),
   selectAll: () => set((state) => ({ selectedPaths: state.videos.map((v) => v.path) })),
   clearSelection: () => set({ selectedPaths: [] }),
+  setHandoffBundles: (handoffBundles) =>
+    set(() => ({
+      handoffBundles,
+      selectedBundlePaths: handoffBundles.map((b) => b.bundleDir),
+    })),
+  toggleBundleSelected: (bundleDir) =>
+    set((state) => ({
+      selectedBundlePaths: state.selectedBundlePaths.includes(bundleDir)
+        ? state.selectedBundlePaths.filter((p) => p !== bundleDir)
+        : [...state.selectedBundlePaths, bundleDir],
+    })),
+  selectAllBundles: () =>
+    set((state) => ({ selectedBundlePaths: state.handoffBundles.map((b) => b.bundleDir) })),
+  clearBundleSelection: () => set({ selectedBundlePaths: [] }),
   updateVideoStatus: (path, status, extra) =>
     set((state) => ({
       videos: state.videos.map((v) =>
