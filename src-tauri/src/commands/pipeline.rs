@@ -1227,29 +1227,58 @@ fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
         let gap = tokens[i].start_ms.saturating_sub(tokens[i - 1].end_ms);
         let prev_stretched =
             tokens[i - 1].end_ms.saturating_sub(tokens[i - 1].start_ms) >= OUTLIER_GAP_MS;
-        if gap >= OUTLIER_GAP_MS || prev_stretched {
+        let curr_stretched =
+            tokens[i].end_ms.saturating_sub(tokens[i].start_ms) >= OUTLIER_GAP_MS;
+        if gap >= OUTLIER_GAP_MS || prev_stretched || curr_stretched {
             clusters.push((start, i));
             start = i;
         }
     }
     clusters.push((start, n));
-    if clusters.len() < 2 {
+    let mut repaired = 0usize;
+
+    if clusters.len() == 1 {
+        return 0;
+    }
+    // Never clamp genuinely sustained/sung lines where every token is stretched.
+    if tokens
+        .iter()
+        .all(|t| t.end_ms.saturating_sub(t.start_ms) >= OUTLIER_GAP_MS)
+    {
         return 0;
     }
     let main_idx = (0..clusters.len())
         .max_by_key(|&idx| (clusters[idx].1 - clusters[idx].0, idx))
         .unwrap_or(0);
-    let mut repaired = 0usize;
+
+    let (c0_s, c0_e) = clusters[0];
+    let first_cluster_normal = c0_e - c0_s >= 3
+        && !has_stretched_token(tokens, c0_s, c0_e)
+        && cluster_avg_step_ms(tokens, c0_s, c0_e) < DRIFT_LEADING_AVG_MS;
+
+    // Evaluate trailing single stretched token eligibility from the original
+    // token timings BEFORE any earlier mutations run, so earlier cluster repairs
+    // cannot mask or double-count the trailing token.
+    let last_tok_stretched =
+        tokens[n - 1].end_ms.saturating_sub(tokens[n - 1].start_ms) >= OUTLIER_GAP_MS;
+    let trailing_orig_start = tokens[n - 1].start_ms;
+    let trailing_prev_orig_end = tokens[n - 2].end_ms;
+    let trailing_gap_before = trailing_orig_start.saturating_sub(trailing_prev_orig_end);
+    let trailing_stretched_eligible = last_tok_stretched
+        && !has_stretched_token(tokens, 0, n - 1)
+        && cluster_avg_step_ms(tokens, 0, n - 1) < 800;
 
     let (last_s, last_e) = clusters[clusters.len() - 1];
     let last_normal = !has_stretched_token(tokens, last_s, last_e)
         && cluster_avg_step_ms(tokens, last_s, last_e) < DRIFT_TRAILING_MAX_AVG_MS;
     let lead_drifted_to_last = last_normal
+        && !first_cluster_normal
         && (has_stretched_token(tokens, 0, last_s)
             || (clusters.len() == 2
                 && cluster_avg_step_ms(tokens, 0, last_s) >= DRIFT_LEADING_AVG_MS));
-    let clamp_leading_small =
-        main_idx == 1 && (clusters[0].1 - clusters[0].0) <= OUTLIER_MAX_CLUSTER_TOKENS;
+    let clamp_leading_small = main_idx == 1
+        && (clusters[0].1 - clusters[0].0) <= OUTLIER_MAX_CLUSTER_TOKENS
+        && !has_stretched_token(tokens, clusters[1].0, clusters[1].1);
 
     if lead_drifted_to_last {
         let anchor_start = tokens[last_s].start_ms;
@@ -1275,7 +1304,41 @@ fn repair_outlier_tokens_in_place(tokens: &mut [AlignTokenDto]) -> usize {
             repaired += 1;
         }
     }
-    if main_idx == clusters.len() - 2 {
+
+    // Isolate and clamp interior single stretched tokens (e.g. EP03 seg-0614 `无`=3.76s)
+    // without disturbing a preceding genuine normal-cadence clause (`翡翠在雕琢`).
+    if first_cluster_normal {
+        for c_idx in 1..clusters.len().saturating_sub(1) {
+            let (cs, ce) = clusters[c_idx];
+            if ce - cs == 1
+                && tokens[cs].end_ms.saturating_sub(tokens[cs].start_ms) >= OUTLIER_GAP_MS
+            {
+                let (ns, ne) = clusters[c_idx + 1];
+                let next_normal = !has_stretched_token(tokens, ns, ne)
+                    && cluster_avg_step_ms(tokens, ns, ne) < DRIFT_LEADING_AVG_MS;
+                let gap_after = tokens[ns].start_ms.saturating_sub(tokens[cs].end_ms);
+                if next_normal && gap_after >= OUTLIER_GAP_MS {
+                    let end_ms = tokens[ns].start_ms;
+                    tokens[cs].end_ms = end_ms;
+                    tokens[cs].start_ms = end_ms.saturating_sub(OUTLIER_CHAR_DUR_MS);
+                } else {
+                    tokens[cs].end_ms = tokens[cs].start_ms + OUTLIER_CHAR_DUR_MS;
+                }
+                repaired += 1;
+            }
+        }
+    }
+
+    // Trailing outlier/stretched single token clamp (e.g. EP03 seg-0442 `了`=6.0s, seg-0643 `谜`=7.04s).
+    if trailing_stretched_eligible {
+        if trailing_gap_before >= OUTLIER_GAP_MS {
+            tokens[n - 1].start_ms = trailing_prev_orig_end;
+            tokens[n - 1].end_ms = trailing_prev_orig_end + OUTLIER_CHAR_DUR_MS;
+        } else {
+            tokens[n - 1].end_ms = trailing_orig_start + OUTLIER_CHAR_DUR_MS;
+        }
+        repaired += 1;
+    } else if main_idx == clusters.len() - 2 {
         let (ts, te) = clusters[clusters.len() - 1];
         if te - ts <= OUTLIER_MAX_CLUSTER_TOKENS {
             let anchor_end = tokens[clusters[clusters.len() - 2].1 - 1].end_ms;
@@ -1305,6 +1368,22 @@ fn align_chunks_with_tokens_and_speakers(
             continue;
         }
         let chunk_start_ms = (chunk.start_secs.max(0.0) * 1000.0).round() as u64;
+        // Handle punctuation-only chunks (which align.py intentionally emits with `tokens: []`)
+        // BEFORE the `tokens.is_empty()` unresolved check so lone `。` never forces provisional export.
+        if text.chars().all(is_punct_or_space) {
+            let spk = dominant_speaker(chunk_start_ms, chunk_start_ms, activities);
+            if let Some(prev) = out.last_mut() {
+                let same_or_unknown = prev.speaker_id == spk
+                    || prev.speaker_id.is_none()
+                    || spk.is_none();
+                if prev.timestamp_source != "unresolved" && same_or_unknown {
+                    if !prev.text.ends_with(text) {
+                        prev.text.push_str(text);
+                    }
+                }
+            }
+            continue;
+        }
         if chunk.status != "ok" || chunk.tokens.is_empty() {
             // Isolate unresolved chunk strictly to itself; never affect subsequent chunks.
             out.push(AlignedUtterance {
@@ -3560,5 +3639,131 @@ mod outlier_token_tests {
         assert_eq!(segs[0].start_ms, 78_620);
         assert_eq!(segs[0].end_ms, 79_980);
         assert_eq!(segs[0].end_ms - segs[0].start_ms, 1_360);
+    }
+
+    #[test]
+    fn test_repair_outlier_tokens_clamps_ep03_seg0442_seg0643_and_seg0614() {
+        // Real EP03 seg-0442: trailing `了` stretched 6.0s.
+        let mut seg442 = vec![
+            tok("更", 1_704_980, 1_705_140),
+            tok("衣", 1_705_140, 1_705_220),
+            tok("起", 1_705_220, 1_705_460),
+            tok("驾", 1_705_460, 1_705_620),
+            tok("去", 1_705_860, 1_706_020),
+            tok("寺", 1_706_020, 1_706_180),
+            tok("庙", 1_706_180, 1_706_340),
+            tok("祭", 1_706_340, 1_706_500),
+            tok("祖", 1_706_500, 1_706_580),
+            tok("了", 1_706_660, 1_712_660),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut seg442), 1);
+        assert_eq!(seg442[0].start_ms, 1_704_980);
+        assert_eq!(seg442[9].start_ms, 1_706_660);
+        assert_eq!(seg442[9].end_ms, 1_706_820);
+
+        // Real EP03 seg-0643: `终成` (480ms/tok) + trailing `谜` stretched 7.04s.
+        let mut seg643 = vec![
+            tok("终", 2_688_850, 2_688_851),
+            tok("成", 2_688_850, 2_689_810),
+            tok("谜", 2_689_810, 2_696_850),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut seg643), 1);
+        assert_eq!(seg643[2].start_ms, 2_689_810);
+        assert_eq!(seg643[2].end_ms, 2_689_970);
+
+        // Real EP03 seg-0614: normal prefix `翡翠在雕琢` + interior stretched `无` (3.76s) + `非..乌有`.
+        let mut seg614 = vec![
+            tok("翡", 2_517_260, 2_517_340),
+            tok("翠", 2_517_340, 2_517_420),
+            tok("在", 2_517_420, 2_517_420),
+            tok("雕", 2_517_500, 2_517_580),
+            tok("琢", 2_517_580, 2_517_580),
+            tok("无", 2_517_580, 2_521_340),
+            tok("非", 2_525_100, 2_525_100),
+            tok("是", 2_525_100, 2_525_260),
+            tok("痛", 2_525_260, 2_525_260),
+            tok("终", 2_525_260, 2_525_260),
+            tok("会", 2_525_900, 2_525_900),
+            tok("化", 2_526_620, 2_526_620),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut seg614), 1);
+        // Normal prefix MUST NOT be dragged forward to 2524s.
+        assert_eq!(seg614[0].start_ms, 2_517_260);
+        assert_eq!(seg614[4].end_ms, 2_517_580);
+        assert_eq!(seg614[5].start_ms, 2_524_940);
+        assert_eq!(seg614[5].end_ms, 2_525_100);
+
+        // Singing / multi-stretched utterance must remain untouched.
+        let mut singing = vec![
+            tok("啊", 10_000, 12_500),
+            tok("哦", 12_500, 15_000),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut singing), 0);
+
+        // 2-token normal + stretched trailing token must clamp trailing token once.
+        let mut two_tok = vec![tok("好", 10_000, 10_200), tok("啊", 10_200, 15_200)];
+        assert_eq!(repair_outlier_tokens_in_place(&mut two_tok), 1);
+        assert_eq!(two_tok[1].start_ms, 10_200);
+        assert_eq!(two_tok[1].end_ms, 10_360);
+
+        // Leading small cluster followed by a contiguous stretched final token:
+        // trailing eligibility is evaluated from original timings, and repair count is 1.
+        let mut lead_small_trailing_stretched = vec![
+            tok("天", 10_000, 10_150),
+            tok("雄", 10_150, 10_300),
+            tok("啊", 10_300, 16_300),
+        ];
+        assert_eq!(repair_outlier_tokens_in_place(&mut lead_small_trailing_stretched), 1);
+        assert_eq!(lead_small_trailing_stretched[2].start_ms, 10_300);
+        assert_eq!(lead_small_trailing_stretched[2].end_ms, 10_460);
+    }
+
+    #[test]
+    fn test_lone_punctuation_chunk_with_empty_tokens_merged_or_dropped_never_unresolved() {
+        let chunks = vec![
+            AlignChunkOutputDto {
+                chunk_id: "seg-0000".into(),
+                start_secs: 0.0,
+                end_secs: 0.5,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "。".into(),
+                tokens: vec![],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0012".into(),
+                start_secs: 10.0,
+                end_secs: 11.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "你好。".into(),
+                tokens: vec![tok("你", 10_000, 10_200), tok("好", 10_200, 10_400)],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0013".into(),
+                start_secs: 11.0,
+                end_secs: 12.0,
+                status: "ok".into(),
+                timestamp_source: "forced_alignment".into(),
+                text: "。".into(),
+                tokens: vec![],
+            },
+            AlignChunkOutputDto {
+                chunk_id: "seg-0014".into(),
+                start_secs: 15.0,
+                end_secs: 15.1,
+                status: "unresolved".into(),
+                timestamp_source: "unresolved".into(),
+                text: "啊！".into(),
+                tokens: vec![],
+            },
+        ];
+        let segs = align_chunks_with_tokens_and_speakers(&chunks, &[], 400, 18);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "你好。"); // no duplicate "。。"
+        assert_eq!(segs[0].timestamp_source, "forced_alignment");
+        // Real 1-char speech with empty tokens remains strictly unresolved.
+        assert_eq!(segs[1].text, "啊！");
+        assert_eq!(segs[1].timestamp_source, "unresolved");
     }
 }
