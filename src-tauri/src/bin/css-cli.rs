@@ -294,6 +294,10 @@ struct RunArgs {
     #[arg(long, default_value_t = false)]
     allow_provisional: bool,
 
+    /// Suppress automatic mirroring of exported subtitles into the input video folder
+    #[arg(long, default_value_t = false)]
+    no_video_dir_export: bool,
+
     /// Correction backend: ollama | cli | api
     #[arg(long, default_value = "ollama")]
     correction_backend: String,
@@ -1899,12 +1903,17 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                 "provisional=true: 有効確定キューのみ参考用字幕として _provisional サフィックス付きで出力します（正式成功ではありません）",
             );
         }
+        let effective_output_dest = if args.no_video_dir_export {
+            "work_dir"
+        } else {
+            &args.output_dest
+        };
         let target_dirs = if plan.from_handoff.is_some() {
             vec![plan.output_dir.clone()]
         } else {
             resolve_export_dirs(
                 args.output_dir.as_ref().map(|_| &plan.output_dir),
-                &args.output_dest,
+                effective_output_dest,
                 &plan.input,
                 &plan.work_dir,
             )
@@ -2867,5 +2876,37 @@ mod tests {
         assert_eq!(aligned[2].start_ms, 500_000);
         assert_eq!(aligned[2].end_ms, 509_000);
         assert_eq!(aligned[2].timestamp_source, "forced_alignment");
+    }
+
+    #[test]
+    fn test_no_video_dir_export_suppresses_source_dir_mirror() {
+        let cli = Cli::parse_from([
+            "css-cli",
+            "run",
+            "--input",
+            r"C:\nas\episode3.mp4",
+            "--work-dir",
+            r"D:\CCS",
+            "--no-video-dir-export",
+        ]);
+        let Commands::Run(args) = cli.command else { panic!("expected run") };
+        assert!(args.no_video_dir_export);
+        let input = Path::new(r"C:\nas\episode3.mp4");
+        let work_dir = Path::new(r"D:\CCS");
+        let both_dirs = resolve_export_dirs(None, &args.output_dest, input, work_dir);
+        assert_eq!(
+            both_dirs,
+            vec![PathBuf::from(r"D:\CCS\output"), PathBuf::from(r"C:\nas")]
+        );
+        let effective = if args.no_video_dir_export {
+            "work_dir"
+        } else {
+            &args.output_dest
+        };
+        let suppressed_dirs = resolve_export_dirs(None, effective, input, work_dir);
+        assert_eq!(suppressed_dirs, vec![PathBuf::from(r"D:\CCS\output")]);
+        let explicit = PathBuf::from(r"E:\custom_out");
+        let override_dirs = resolve_export_dirs(Some(&explicit), effective, input, work_dir);
+        assert_eq!(override_dirs, vec![explicit]);
     }
 }
