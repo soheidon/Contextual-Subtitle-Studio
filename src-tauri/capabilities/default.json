@@ -12,6 +12,7 @@
     "fs:allow-read",
     "fs:allow-write",
     "fs:allow-exists",
+    "updater:default",
     "core:window:allow-create",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",

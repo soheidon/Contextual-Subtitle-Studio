@@ -211,11 +211,78 @@ button, input, select, textarea {
 .titlebar-version {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 10px;
   font-size: 12px;
   font-weight: 500;
   color: var(--on-surface-variant);
   white-space: nowrap;
+}
+
+.header-updater-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.header-updater-btn--idle {
+  width: 28px;
+  padding: 0;
+  color: var(--on-surface-variant);
+}
+
+.header-updater-btn--idle:hover:not(:disabled) {
+  background: var(--surface-container);
+  color: var(--on-surface);
+}
+
+.header-updater-btn--idle:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.header-updater-btn--available {
+  padding: 0 8px;
+  color: var(--primary);
+}
+
+.header-updater-btn--available:hover:not(:disabled) {
+  background: var(--surface-container);
+}
+
+.header-updater-btn--available:disabled {
+  cursor: default;
+  opacity: 0.8;
+}
+
+.header-updater-label {
+  color: inherit;
+  line-height: 1;
+}
+
+@keyframes header-updater-spin-kf {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.header-updater-spin {
+  animation: header-updater-spin-kf 1s linear infinite;
 }
 
 .titlebar-left {

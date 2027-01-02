@@ -22,6 +22,7 @@ Thumbs.db
 # Tauri specific
 src-tauri/gen/
 src-tauri/permissions/
+src-tauri/binaries/
 
 # Claude code project memory
 .claude/
@@ -31,3 +32,6 @@ src-tauri/permissions/
 
 # Local sample media (never commit)
 .sample/
+
+# Local release staging directory
+.GitHubReleases/

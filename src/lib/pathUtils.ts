@@ -60,3 +60,32 @@ export function resolveFinalOutputDirs(
   }
   return unique;
 }
+
+export function resolveHandoffOutputDirs(
+  dest: FinalOutputDest,
+  bundleOutDir: string,
+  videoFolderPath: string | null | undefined,
+): string[] {
+  const trimmedBundleOut = bundleOutDir.trim();
+  const trimmedVideoDir = (videoFolderPath ?? "").trim();
+
+  const candidates: string[] = [];
+  if (dest === "both") {
+    if (trimmedBundleOut) candidates.push(trimmedBundleOut);
+    if (trimmedVideoDir) candidates.push(trimmedVideoDir);
+  } else if (dest === "work_dir") {
+    if (trimmedBundleOut) candidates.push(trimmedBundleOut);
+  } else if (dest === "source_dir") {
+    if (trimmedVideoDir) candidates.push(trimmedVideoDir);
+  }
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const dir of candidates) {
+    const key = normalizeDirKey(dir);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(dir);
+  }
+  return unique;
+}

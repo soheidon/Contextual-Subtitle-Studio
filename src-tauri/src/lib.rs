@@ -39,6 +39,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // Load persisted env vars into process env, migrate MCP provider keys to OS credential store,
             // and keep MCP provider keys out of in-memory EnvStoreState.
@@ -298,6 +299,8 @@ pub fn run() {
             check_antigravity_cli_latest_version,
             install_antigravity_cli,
             update_antigravity_cli,
+            is_updater_configured,
+            restart_app_for_update,
             mcp_api_settings::get_mcp_api_settings,
             mcp_api_settings::update_mcp_provider_settings,
             mcp_api_settings::set_mcp_provider_api_key,
@@ -526,4 +529,22 @@ async fn install_antigravity_cli() -> Result<cli_tools::AntigravityCliPreflightS
 #[tauri::command]
 async fn update_antigravity_cli() -> Result<cli_tools::AntigravityCliPreflightStatus, String> {
     cli_tools::update_antigravity_cli().await
+}
+
+#[tauri::command]
+fn is_updater_configured(app_handle: tauri::AppHandle) -> bool {
+    app_handle
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn restart_app_for_update(app_handle: tauri::AppHandle) {
+    app_handle.restart();
 }

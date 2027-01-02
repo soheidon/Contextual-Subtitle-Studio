@@ -17,7 +17,13 @@ import {
   type SceneUtteranceDto,
 } from "../pipeline/sharedScenePipeline";
 import { getServiceSettings } from "../../lib/tauri";
-import { joinDirPath, resolveFinalOutputDirs, type FinalOutputDest, type TempFileCleanup } from "../../lib/pathUtils";
+import {
+  joinDirPath,
+  resolveFinalOutputDirs,
+  resolveHandoffOutputDirs,
+  type FinalOutputDest,
+  type TempFileCleanup,
+} from "../../lib/pathUtils";
 import { useAppLogStore } from "../../stores/useAppLogStore";
 import { useProjectStore } from "../../stores/useProjectStore";
 import { sanitizeOutputTag, type BatchAutoSettings } from "./batchSettings";
@@ -988,9 +994,34 @@ interface LoadedHandoffBundleDto {
   asr2?: { text: string; segments: Asr2SegmentRefDto[] } | null;
 }
 
+export function resolveServiceOutputDests(svc: unknown): {
+  outputDestSrc: FinalOutputDest;
+  outputDestJp: FinalOutputDest;
+} {
+  const rec = (svc ?? {}) as {
+    final_output_dest?: string;
+    final_output_dest_src?: string;
+    final_output_dest_jp?: string;
+  };
+  const isValid = (v: unknown): v is FinalOutputDest =>
+    v === "both" || v === "work_dir" || v === "source_dir";
+  const legacyDest: FinalOutputDest = isValid(rec.final_output_dest)
+    ? rec.final_output_dest
+    : "both";
+  return {
+    outputDestSrc: isValid(rec.final_output_dest_src)
+      ? rec.final_output_dest_src
+      : legacyDest,
+    outputDestJp: isValid(rec.final_output_dest_jp)
+      ? rec.final_output_dest_jp
+      : legacyDest,
+  };
+}
+
 /**
  * Receive-mode runner: loads handoff JSON bundles (no video/audio, no Docker/ffmpeg/ASR)
- * and runs LLM correction -> translation -> compaction -> subtitle export into `<bundleDir>/output`.
+ * and runs LLM correction -> translation -> compaction -> subtitle export into
+ * `<bundleDir>/output` and/or `settings.folderPath` based on service output destination settings.
  */
 export async function runHandoffReceiveBatch(
   targets: HandoffBundleSummary[],
@@ -1000,6 +1031,44 @@ export async function runHandoffReceiveBatch(
   const addLog = useAppLogStore.getState().addLog;
   if (targets.length === 0) return;
   if (!settings.saveSourceSubtitle && !settings.saveJapaneseSubtitle) return;
+
+  let outputDestSrc: FinalOutputDest = "both";
+  let outputDestJp: FinalOutputDest = "both";
+  try {
+    const svc = await getServiceSettings();
+    const resolved = resolveServiceOutputDests(svc);
+    outputDestSrc = resolved.outputDestSrc;
+    outputDestJp = resolved.outputDestJp;
+  } catch (e) {
+    addLog("warning", LOG_TAG, `保存先設定の読込に失敗したため既定値(both)を使用します: ${String(e)}`);
+    outputDestSrc = "both";
+    outputDestJp = "both";
+  }
+
+  const videoFolderPath = (settings.folderPath ?? "").trim();
+  const needSourceVideoDir =
+    settings.saveSourceSubtitle &&
+    (outputDestSrc === "source_dir" || outputDestSrc === "both");
+  const needJpVideoDir =
+    settings.saveJapaneseSubtitle &&
+    settings.enableTranslation &&
+    (outputDestJp === "source_dir" || outputDestJp === "both");
+
+  if ((needSourceVideoDir || needJpVideoDir) && !videoFolderPath) {
+    const missingLangs: string[] = [];
+    if (needSourceVideoDir) missingLangs.push("原語");
+    if (needJpVideoDir) missingLangs.push("日本語");
+    const msg = `保存先（${missingLangs.join("・")}）に動画フォルダが指定されていますが、「1. 動画フォルダ」が未入力です。フォルダを指定してから実行してください。`;
+    addLog("error", LOG_TAG, msg);
+    store.setRunProgress({
+      isRunning: false,
+      currentStage: "エラー",
+      stageDetail: null,
+      etaTotalSecs: null,
+      lastError: msg,
+    });
+    return;
+  }
 
   activeAbort = new AbortController();
   const signal = activeAbort.signal;
@@ -1048,7 +1117,7 @@ export async function runHandoffReceiveBatch(
   addLog(
     "info",
     LOG_TAG,
-    `引き受けバッチ開始: 対象 ${targets.length} バンドル（ASR/Docker/動画なし）`,
+    `引き受けバッチ開始: 対象 ${targets.length} バンドル（ASR/Docker/動画なし） / 保存先(原語=${outputDestSrc}, 日本語=${outputDestJp})${videoFolderPath ? ` / 動画フォルダ=${videoFolderPath}` : ""}`,
   );
 
   let dictContent = "";
@@ -1135,6 +1204,24 @@ export async function runHandoffReceiveBatch(
         const rawTag = sanitizeOutputTag(settings.outputTag).replace(/\.\./g, "") || sanitizeOutputTag(bundle.manifest.outputTag).replace(/\.\./g, "");
         const tagSuffix = rawTag ? `_${rawTag}` : "";
         const outDir = joinDirPath(bundle.bundleDir, "output");
+        const srcOutputDirs = resolveHandoffOutputDirs(outputDestSrc, outDir, videoFolderPath);
+        const jpOutputDirs = resolveHandoffOutputDirs(outputDestJp, outDir, videoFolderPath);
+        const saveToDirs = async (dirs: string[], fileName: string, content: string): Promise<string[]> => {
+          const failures: string[] = [];
+          for (const dir of dirs) {
+            const p = joinDirPath(dir, fileName);
+            try {
+              await invoke("save_text_file", { path: p, content });
+              addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+            } catch (err) {
+              const errMsg = `${p}: ${String(err)}`;
+              failures.push(errMsg);
+              addLog("error", LOG_TAG, `${label} 保存失敗: ${errMsg}`);
+            }
+          }
+          return failures;
+        };
+        const bundleSaveFailures: string[] = [];
         const receiveJobDir = joinDirPath(bundle.bundleDir, "_work");
         const endLingerSecs = Math.max(0, Math.min(2, settings.endLingerSecs));
         const mediaDurationSecs = bundle.manifest.durationSecs ?? null;
@@ -1205,7 +1292,7 @@ export async function runHandoffReceiveBatch(
         if (signal.aborted) break;
 
         if (settings.saveSourceSubtitle && exportUtts.length > 0) {
-          setStage("save_source", "原語字幕を保存中", outDir, 50);
+          setStage("save_source", "原語字幕を保存中", srcOutputDirs.join(", "), 50);
           if (settings.formatSrt) {
             const srt = await renderSharedSubtitles({
               utterances: exportUtts,
@@ -1216,9 +1303,9 @@ export async function runHandoffReceiveBatch(
               durationSecs: mediaDurationSecs,
               allowProvisional: true,
             });
-            const p = joinDirPath(outDir, `${stem}_${localLang}${tagSuffix}.srt`);
-            await invoke("save_text_file", { path: p, content: srt });
-            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+            bundleSaveFailures.push(
+              ...(await saveToDirs(srcOutputDirs, `${stem}_${localLang}${tagSuffix}.srt`, srt)),
+            );
           }
           if (settings.formatAss) {
             const ass = await renderSharedSubtitles({
@@ -1230,11 +1317,13 @@ export async function runHandoffReceiveBatch(
               durationSecs: mediaDurationSecs,
               allowProvisional: true,
             });
-            const p = joinDirPath(outDir, `${stem}_${localLang}${tagSuffix}.ass`);
-            await invoke("save_text_file", { path: p, content: ass });
-            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+            bundleSaveFailures.push(
+              ...(await saveToDirs(srcOutputDirs, `${stem}_${localLang}${tagSuffix}.ass`, ass)),
+            );
           }
-          finishStage("save_source");
+          if (bundleSaveFailures.length === 0) {
+            finishStage("save_source");
+          }
         }
 
         if (settings.saveJapaneseSubtitle && settings.enableTranslation && exportUtts.length > 0) {
@@ -1309,7 +1398,8 @@ export async function runHandoffReceiveBatch(
             );
           }
 
-          setStage("save_jp", "日本語字幕を保存中", outDir, 50);
+          const jpSaveFailures: string[] = [];
+          setStage("save_jp", "日本語字幕を保存中", jpOutputDirs.join(", "), 50);
           if (settings.formatSrt) {
             const srt = await renderSharedSubtitles({
               utterances: jpUtts,
@@ -1320,9 +1410,9 @@ export async function runHandoffReceiveBatch(
               durationSecs: mediaDurationSecs,
               allowProvisional: true,
             });
-            const p = joinDirPath(outDir, `${stem}_jp${tagSuffix}.srt`);
-            await invoke("save_text_file", { path: p, content: srt });
-            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+            jpSaveFailures.push(
+              ...(await saveToDirs(jpOutputDirs, `${stem}_jp${tagSuffix}.srt`, srt)),
+            );
           }
           if (settings.formatAss) {
             const ass = await renderSharedSubtitles({
@@ -1334,11 +1424,18 @@ export async function runHandoffReceiveBatch(
               durationSecs: mediaDurationSecs,
               allowProvisional: true,
             });
-            const p = joinDirPath(outDir, `${stem}_jp${tagSuffix}.ass`);
-            await invoke("save_text_file", { path: p, content: ass });
-            addLog("info", LOG_TAG, `${label} 保存完了: ${p}`);
+            jpSaveFailures.push(
+              ...(await saveToDirs(jpOutputDirs, `${stem}_jp${tagSuffix}.ass`, ass)),
+            );
           }
-          finishStage("save_jp");
+          bundleSaveFailures.push(...jpSaveFailures);
+          if (jpSaveFailures.length === 0) {
+            finishStage("save_jp");
+          }
+        }
+
+        if (bundleSaveFailures.length > 0) {
+          throw new Error(`字幕保存に失敗しました (${bundleSaveFailures.length} 件): ${bundleSaveFailures.join(" | ")}`);
         }
 
         const fileDur = (Date.now() - currentFileStartedAt) / 1000;

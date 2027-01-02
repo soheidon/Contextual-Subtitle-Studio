@@ -1,13 +1,13 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicegui/tauri-v2/main/tauri.conf.schema.json",
   "productName": "Contextual Subtitle Studio",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "identifier": "com.css.app",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeDevCommand": "node scripts/prepare-css-cli-sidecar.mjs --debug --if-missing && npm run dev",
+    "beforeBuildCommand": "npm run prepare:cli-sidecar && npm run build"
   },
   "app": {
     "windows": [
@@ -26,11 +26,24 @@
   "plugins": {
     "fs": {
       "requireLiteralLeadingDot": false
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ2MTRBRUIyNUZCQUE5NUMKUldSY3FicGZzcTRVUm5KUkN0MnNZcFA4WU5WSlZIRkprbDdHaFIwYk5ReFZPc0JtL1o0YWZYOEsK",
+      "endpoints": [
+        "https://github.com/soheidon/Contextual-Subtitle-Studio/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "externalBin": [
+      "binaries/css-cli"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -14,7 +14,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { joinDirPath } from "../../lib/pathUtils";
-import { getServiceSettings } from "../../lib/tauri";
+import { getServiceSettings, saveServiceSettings } from "../../lib/tauri";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import { EngineSelector } from "../pipeline/EngineSelector";
 import { RerunStageSelector } from "../pipeline/RerunStageSelector";
@@ -133,6 +133,8 @@ export function AutoBatchPage() {
   const addLog = useAppLogStore((s) => s.addLog);
   const [cliOutputDestSrc, setCliOutputDestSrc] = useState<"both" | "work_dir" | "source_dir">("both");
   const [cliOutputDestJp, setCliOutputDestJp] = useState<"both" | "work_dir" | "source_dir">("both");
+  const [outputDestError, setOutputDestError] = useState<string | null>(null);
+  const [savingOutputDest, setSavingOutputDest] = useState(false);
   const [cliCleanupPolicy, setCliCleanupPolicy] = useState<"keep" | "after_transcribe" | "after_export">("keep");
 
   useEffect(() => {
@@ -257,8 +259,20 @@ export function AutoBatchPage() {
   const isHandoffReceive = handoffMode === "handoff_receive";
   const isHandoffOnly = isHandoffExport || (settings.handoffEnabled && settings.stopAfterHandoff);
   const handoffValid = !isHandoffExport || settings.handoffDir.trim().length > 0;
+  const receiveNeedSourceVideoDir =
+    isHandoffReceive &&
+    settings.saveSourceSubtitle &&
+    (cliOutputDestSrc === "source_dir" || cliOutputDestSrc === "both");
+  const receiveNeedJpVideoDir =
+    isHandoffReceive &&
+    settings.saveJapaneseSubtitle &&
+    settings.enableTranslation &&
+    (cliOutputDestJp === "source_dir" || cliOutputDestJp === "both");
+  const receiveNeedVideoDir = receiveNeedSourceVideoDir || receiveNeedJpVideoDir;
+  const receiveVideoDirMissing = receiveNeedVideoDir && settings.folderPath.trim().length === 0;
   const canStart = isHandoffReceive
     ? !isRunning &&
+      !receiveVideoDirMissing &&
       selectedBundles.length > 0 &&
       (settings.saveSourceSubtitle || settings.saveJapaneseSubtitle) &&
       (settings.formatSrt || settings.formatAss)
@@ -268,6 +282,37 @@ export function AutoBatchPage() {
       (isHandoffOnly ||
         ((settings.saveSourceSubtitle || settings.saveJapaneseSubtitle) &&
           (settings.formatSrt || settings.formatAss)));
+
+  const handleChangeReceiveOutputDest = async (
+    target: "src" | "jp",
+    nextDest: "work_dir" | "source_dir" | "both",
+  ) => {
+    const prevSrc = cliOutputDestSrc;
+    const prevJp = cliOutputDestJp;
+    setOutputDestError(null);
+    setSavingOutputDest(true);
+    if (target === "src") {
+      setCliOutputDestSrc(nextDest);
+    } else {
+      setCliOutputDestJp(nextDest);
+    }
+    try {
+      const current = await getServiceSettings();
+      await saveServiceSettings({
+        ...current,
+        final_output_dest_src: target === "src" ? nextDest : current.final_output_dest_src ?? cliOutputDestSrc,
+        final_output_dest_jp: target === "jp" ? nextDest : current.final_output_dest_jp ?? cliOutputDestJp,
+      });
+    } catch (e) {
+      setCliOutputDestSrc(prevSrc);
+      setCliOutputDestJp(prevJp);
+      const msg = `保存先設定の更新に失敗しました: ${String(e)}`;
+      setOutputDestError(msg);
+      addLog("error", "自動連続字幕作成", msg);
+    } finally {
+      setSavingOutputDest(false);
+    }
+  };
 
   const loadFolder = async (folder: string, recursive: boolean) => {
     const trimmed = folder.trim();
@@ -1120,6 +1165,113 @@ export function AutoBatchPage() {
                   <RefreshCw size={14} aria-hidden="true" />
                   {loadingBundles ? "読込中..." : "バンドル読込"}
                 </button>
+              )}
+            </div>
+          )}
+
+          {handoffMode === "handoff_receive" && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                padding: 10,
+                borderRadius: 8,
+                border: "1px solid var(--outline-variant)",
+                backgroundColor: "var(--accent-surface)",
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 600 }}>
+                引き受け時の最終字幕（SRT / ASS）保存先
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {(
+                  [
+                    { target: "src" as const, label: "原語", value: cliOutputDestSrc },
+                    { target: "jp" as const, label: "日本語", value: cliOutputDestJp },
+                  ] as const
+                ).map((row) => (
+                  <div
+                    key={row.target}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: "var(--on-surface-variant)", minWidth: 48 }}>
+                      {row.label}
+                    </span>
+                    <div
+                      role="radiogroup"
+                      aria-label={`引き受けモード${row.label}保存先`}
+                      style={{
+                        display: "inline-flex",
+                        padding: 2,
+                        borderRadius: 8,
+                        backgroundColor: "var(--surface-container-low, #f4f4f5)",
+                        border: "1px solid var(--outline-variant)",
+                        gap: 2,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      {(
+                        [
+                          { id: "work_dir" as const, label: "バンドルの output" },
+                          { id: "source_dir" as const, label: "動画フォルダ" },
+                          { id: "both" as const, label: "両方" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = row.value === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={isRunning || savingOutputDest}
+                            onClick={() => void handleChangeReceiveOutputDest(row.target, opt.id)}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: 6,
+                              fontSize: 12,
+                              fontWeight: active ? 600 : 500,
+                              border: "none",
+                              cursor: isRunning || savingOutputDest ? "not-allowed" : "pointer",
+                              backgroundColor: active ? "var(--primary)" : "transparent",
+                              color: active ? "var(--on-primary)" : "var(--on-surface-variant)",
+                              opacity: isRunning || savingOutputDest ? 0.6 : 1,
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {(cliOutputDestSrc !== "work_dir" || cliOutputDestJp !== "work_dir") && (
+                <div style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
+                  動画フォルダの参照先（1. 動画フォルダと連動）:{" "}
+                  {settings.folderPath.trim() ? (
+                    <code style={{ wordBreak: "break-all" }}>{settings.folderPath.trim()}</code>
+                  ) : (
+                    <span>（未入力）</span>
+                  )}
+                </div>
+              )}
+              {receiveVideoDirMissing && (
+                <div style={{ fontSize: 12, color: "#ba1a1a" }} role="alert">
+                  セクション1で動画フォルダを指定してください（動画フォルダ保存が有効な言語があります）。
+                </div>
+              )}
+              {outputDestError && (
+                <div style={{ fontSize: 12, color: "#ba1a1a" }} role="alert">
+                  {outputDestError}
+                </div>
               )}
             </div>
           )}

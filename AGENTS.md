@@ -40,3 +40,10 @@ The application supports two selectable accent themes managed via `src/lib/theme
 - Keep **status colors** semantically independent from the accent theme (success green `#15803d`, warning amber `#b45309`, error red `#ba1a1a` / `#dc2626`).
 - Keep **neutral surfaces and text** consistent across both accent themes (`--surface`, `--surface-container-*`, `--on-surface`, `--on-surface-variant`, `--outline`, `--outline-variant`).
 - Use the existing `src/lib/theme.ts` helpers (`getStoredAccentTheme`, `applyAccentTheme`, `setAccentTheme`) whenever reading or updating the theme.
+
+## 3. GitHub Release Files & Signing Keys
+
+- Store GitHub Release related files (including signing keys and public keys) in `C:\Users\Sohei\dev\Contextual-Subtitle-Studio\.GitHubReleases` (`.GitHubReleases/` at the repository root).
+- `.GitHubReleases/` is gitignored and must **never** be committed.
+- Never read, print, paste, or commit private signing key contents.
+- Never reuse another repository's signing key or `plugins.updater.pubkey` (e.g., `ASR-Composer`'s key). Only the public key generated for **Contextual Subtitle Studio** belongs in `src-tauri/tauri.conf.json` under `plugins.updater.pubkey`.

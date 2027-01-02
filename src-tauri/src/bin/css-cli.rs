@@ -158,6 +158,10 @@ struct RunArgs {
     #[arg(long)]
     output_dir: Option<String>,
 
+    /// Receive-mode video output directory override (local or UNC path; used when output dest is source_dir/both)
+    #[arg(long)]
+    output_video_dir: Option<String>,
+
     /// Output destination: both | work_dir | source_dir
     #[arg(long, default_value = "both")]
     output_dest: String,
@@ -434,6 +438,7 @@ struct ResolvedRunPlan {
     stages: Vec<PipelineStageArg>,
     resume: bool,
     output_dir: PathBuf,
+    output_video_dir: Option<PathBuf>,
     base_name: String,
     formats: Vec<String>,
     handoff_dir: Option<PathBuf>,
@@ -699,6 +704,13 @@ fn validate_and_resolve_run(args: &RunArgs, cfg: Option<&ConfigFile>) -> Result<
         .collect::<Vec<_>>();
     let resume = if args.no_resume { false } else { args.resume };
 
+    let output_video_dir = args
+        .output_video_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
     Ok(ResolvedRunPlan {
         input,
         work_dir,
@@ -707,6 +719,7 @@ fn validate_and_resolve_run(args: &RunArgs, cfg: Option<&ConfigFile>) -> Result<
         stages,
         resume,
         output_dir,
+        output_video_dir,
         base_name,
         formats,
         handoff_dir,
@@ -809,6 +822,90 @@ fn render_txt_from_utterances(utts: &[AlignedUtterance]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
+}
+
+fn normalize_dir_key(dir: &Path) -> String {
+    dir.to_string_lossy()
+        .trim()
+        .trim_end_matches(|c| c == '\\' || c == '/')
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn write_outputs_to_dirs(
+    target_dirs: &[PathBuf],
+    file_name: &str,
+    content: &str,
+) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    let mut written = Vec::new();
+    let mut failures = Vec::new();
+    for dir in target_dirs {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            failures.push((dir.join(file_name), e.to_string()));
+            continue;
+        }
+        let out_path = dir.join(file_name);
+        if let Err(e) = std::fs::write(&out_path, content) {
+            failures.push((out_path, e.to_string()));
+            continue;
+        }
+        written.push(out_path);
+    }
+    (written, failures)
+}
+
+fn resolve_handoff_export_dirs(
+    bundle_output_dir: &Path,
+    output_video_dir: Option<&Path>,
+    output_dest_override: Option<&str>,
+    default_dest: &str,
+    label: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let raw_dest = if let Some(explicit) = output_dest_override {
+        explicit
+    } else if output_video_dir.is_none() {
+        // Backward compatibility: --from-handoff without explicit dest or --output-video-dir writes only to bundle output.
+        "work_dir"
+    } else {
+        default_dest
+    };
+    let dest = raw_dest.trim().to_ascii_lowercase();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    match dest.as_str() {
+        "work_dir" => candidates.push(bundle_output_dir.to_path_buf()),
+        "source_dir" => {
+            let video_dir = output_video_dir.ok_or_else(|| {
+                format!(
+                    "引き受けモードで {label} の保存先に source_dir が指定されていますが、--output-video-dir が未指定です。"
+                )
+            })?;
+            candidates.push(video_dir.to_path_buf());
+        }
+        "both" => {
+            let video_dir = output_video_dir.ok_or_else(|| {
+                format!(
+                    "引き受けモードで {label} の保存先に both が指定されていますが、--output-video-dir が未指定です。"
+                )
+            })?;
+            candidates.push(bundle_output_dir.to_path_buf());
+            candidates.push(video_dir.to_path_buf());
+        }
+        other => {
+            return Err(format!(
+                "不明な出力先指定 ({label}): {other}（work_dir / source_dir / both のいずれかを指定してください）"
+            ));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for dir in candidates {
+        let key = normalize_dir_key(&dir);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        unique.push(dir);
+    }
+    Ok(unique)
 }
 
 fn resolve_export_dirs(
@@ -1948,7 +2045,24 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             args.output_dest_jp.as_deref().unwrap_or(&args.output_dest)
         };
         let src_target_dirs = if plan.from_handoff.is_some() {
-            vec![plan.output_dir.clone()]
+            let override_dest = if args.no_video_dir_export {
+                Some("work_dir")
+            } else {
+                args.output_dest_src.as_deref()
+            };
+            match resolve_handoff_export_dirs(
+                &plan.output_dir,
+                plan.output_video_dir.as_deref(),
+                override_dest,
+                &args.output_dest,
+                "src",
+            ) {
+                Ok(dirs) => dirs,
+                Err(e) => {
+                    log_event(args.log_format, false, "error", "export", &e);
+                    return ExitCode::FAILURE;
+                }
+            }
         } else {
             resolve_export_dirs(
                 args.output_dir.as_ref().map(|_| &plan.output_dir),
@@ -1958,7 +2072,24 @@ async fn execute_run(args: RunArgs) -> ExitCode {
             )
         };
         let jp_target_dirs = if plan.from_handoff.is_some() {
-            vec![plan.output_dir.clone()]
+            let override_dest = if args.no_video_dir_export {
+                Some("work_dir")
+            } else {
+                args.output_dest_jp.as_deref()
+            };
+            match resolve_handoff_export_dirs(
+                &plan.output_dir,
+                plan.output_video_dir.as_deref(),
+                override_dest,
+                &args.output_dest,
+                "jp",
+            ) {
+                Ok(dirs) => dirs,
+                Err(e) => {
+                    log_event(args.log_format, false, "error", "export", &e);
+                    return ExitCode::FAILURE;
+                }
+            }
         } else {
             resolve_export_dirs(
                 args.output_dir.as_ref().map(|_| &plan.output_dir),
@@ -2034,41 +2165,33 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                     ),
                 );
             }
-            for dir in target_dirs {
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    log_event(args.log_format, false, "error", "export", &e.to_string());
-                    return ExitCode::from(4);
-                }
-                for fmt in &plan.formats {
-                    let (ext, content) = match fmt.as_str() {
-                        "srt" => (
-                            "srt",
-                            render_srt_unified(&scene_export_utts, max_chars, max_lines, linger_ms),
-                        ),
-                        "ass" => (
-                            "ass",
-                            render_ass_unified(&scene_export_utts, max_chars, max_lines, linger_ms),
-                        ),
-                        "json" => (
-                            "json",
-                            serde_json::to_string_pretty(cues).unwrap_or_default(),
-                        ),
-                        "txt" => ("txt", render_txt_from_utterances(cues)),
-                        _ => continue,
-                    };
-                    let clean_tag = sanitize_output_tag(&effective_output_tag);
-                    let tag_part = if clean_tag.is_empty() {
-                        String::new()
-                    } else {
-                        format!("_{}", clean_tag)
-                    };
-                    let prov_tag = if is_provisional_export { "_provisional" } else { "" };
-                    let out_path = dir.join(format!("{}_{}{}{}.{}", plan.base_name, suffix, tag_part, prov_tag, ext));
-                    if let Err(e) = std::fs::write(&out_path, content) {
-                        all_exports_ok = false;
-                        log_event(args.log_format, false, "error", "export", &e.to_string());
-                        return ExitCode::from(4);
-                    }
+            let clean_tag = sanitize_output_tag(&effective_output_tag);
+            let tag_part = if clean_tag.is_empty() {
+                String::new()
+            } else {
+                format!("_{}", clean_tag)
+            };
+            let prov_tag = if is_provisional_export { "_provisional" } else { "" };
+            for fmt in &plan.formats {
+                let (ext, content) = match fmt.as_str() {
+                    "srt" => (
+                        "srt",
+                        render_srt_unified(&scene_export_utts, max_chars, max_lines, linger_ms),
+                    ),
+                    "ass" => (
+                        "ass",
+                        render_ass_unified(&scene_export_utts, max_chars, max_lines, linger_ms),
+                    ),
+                    "json" => (
+                        "json",
+                        serde_json::to_string_pretty(cues).unwrap_or_default(),
+                    ),
+                    "txt" => ("txt", render_txt_from_utterances(cues)),
+                    _ => continue,
+                };
+                let file_name = format!("{}_{}{}{}.{}", plan.base_name, suffix, tag_part, prov_tag, ext);
+                let (written, failures) = write_outputs_to_dirs(target_dirs, &file_name, &content);
+                for out_path in written {
                     log_event(
                         args.log_format,
                         args.quiet,
@@ -2077,7 +2200,20 @@ async fn execute_run(args: RunArgs) -> ExitCode {
                         &format!("保存完了: {}", out_path.display()),
                     );
                 }
+                for (out_path, err_msg) in failures {
+                    all_exports_ok = false;
+                    log_event(
+                        args.log_format,
+                        false,
+                        "error",
+                        "export",
+                        &format!("保存失敗 ({}): {}", out_path.display(), err_msg),
+                    );
+                }
             }
+        }
+        if !all_exports_ok {
+            return ExitCode::from(4);
         }
         if all_exports_ok && shared_cfg.cleanup_policy == CleanupPolicy::AfterExport {
             match cleanup_work_job(
@@ -2976,5 +3112,75 @@ mod tests {
         let explicit = PathBuf::from(r"E:\custom_out");
         let override_dirs = resolve_export_dirs(Some(&explicit), effective, input, work_dir);
         assert_eq!(override_dirs, vec![explicit]);
+    }
+
+    #[test]
+    fn test_resolve_handoff_export_dirs_modes_and_compatibility() {
+        let bundle_out = Path::new(r"G:\Drive\bundle\output");
+        let video_unc = Path::new(r"\\diskstation\Drama2\Show");
+
+        // Backward compatibility: no explicit dest and no --output-video-dir -> bundle output only.
+        assert_eq!(
+            resolve_handoff_export_dirs(bundle_out, None, None, "both", "src").unwrap(),
+            vec![bundle_out.to_path_buf()]
+        );
+        // work_dir explicitly.
+        assert_eq!(
+            resolve_handoff_export_dirs(bundle_out, Some(video_unc), Some("work_dir"), "both", "src").unwrap(),
+            vec![bundle_out.to_path_buf()]
+        );
+        // source_dir with UNC video dir.
+        assert_eq!(
+            resolve_handoff_export_dirs(bundle_out, Some(video_unc), Some("source_dir"), "both", "jp").unwrap(),
+            vec![video_unc.to_path_buf()]
+        );
+        // both with UNC video dir.
+        assert_eq!(
+            resolve_handoff_export_dirs(bundle_out, Some(video_unc), Some("both"), "both", "jp").unwrap(),
+            vec![bundle_out.to_path_buf(), video_unc.to_path_buf()]
+        );
+        // Deduplicate same dir ignoring slash/case/trailing separator.
+        assert_eq!(
+            resolve_handoff_export_dirs(
+                bundle_out,
+                Some(Path::new("g:/drive/bundle/output/")),
+                Some("both"),
+                "both",
+                "src"
+            )
+            .unwrap(),
+            vec![bundle_out.to_path_buf()]
+        );
+        // Error when source_dir/both requested without --output-video-dir.
+        assert!(resolve_handoff_export_dirs(bundle_out, None, Some("source_dir"), "both", "src").is_err());
+        assert!(resolve_handoff_export_dirs(bundle_out, None, Some("both"), "both", "jp").is_err());
+    }
+
+    #[test]
+    fn test_write_outputs_to_dirs_continues_after_one_failure() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "css_cli_write_outputs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        // Create a regular file where the first output directory is expected, so create_dir_all fails.
+        let bad_dir = temp_root.join("not_a_dir");
+        std::fs::write(&bad_dir, "blocker").unwrap();
+        let good_dir = temp_root.join("good_out");
+
+        let (written, failures) = write_outputs_to_dirs(
+            &[bad_dir.clone(), good_dir.clone()],
+            "ep01_jp.srt",
+            "1\n00:00:00,000 --> 00:00:01,000\nテスト\n",
+        );
+
+        assert_eq!(written, vec![good_dir.join("ep01_jp.srt")]);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].0.starts_with(&bad_dir));
+        assert!(good_dir.join("ep01_jp.srt").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

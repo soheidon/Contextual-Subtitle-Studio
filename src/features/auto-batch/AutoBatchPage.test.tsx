@@ -1,8 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AutoBatchPage } from "./AutoBatchPage";
-import { buildStageSteps, computeFileProgressPct } from "./batchRunner";
+import {
+  buildStageSteps,
+  computeFileProgressPct,
+  resolveServiceOutputDests,
+  runHandoffReceiveBatch,
+} from "./batchRunner";
+import { resolveHandoffOutputDirs } from "../../lib/pathUtils";
 import { useAutoBatchStore } from "./useAutoBatchStore";
 import {
   buildCssCliCommand,
@@ -11,6 +17,23 @@ import {
   resolveBatchProcessingMode,
   saveBatchSettings,
 } from "./batchSettings";
+
+const mockGetServiceSettings = vi.fn().mockResolvedValue({
+  final_output_dest: "both",
+  final_output_dest_src: "both",
+  final_output_dest_jp: "both",
+  temp_file_cleanup: "keep",
+});
+const mockSaveServiceSettings = vi.fn().mockResolvedValue(undefined);
+
+vi.mock("../../lib/tauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/tauri")>();
+  return {
+    ...actual,
+    getServiceSettings: (...args: unknown[]) => mockGetServiceSettings(...args),
+    saveServiceSettings: (...args: unknown[]) => mockSaveServiceSettings(...args),
+  };
+});
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockResolvedValue([]),
@@ -26,6 +49,15 @@ describe("AutoBatchPage", () => {
   });
 
   beforeEach(() => {
+    mockGetServiceSettings.mockReset();
+    mockGetServiceSettings.mockResolvedValue({
+      final_output_dest: "both",
+      final_output_dest_src: "both",
+      final_output_dest_jp: "both",
+      temp_file_cleanup: "keep",
+    });
+    mockSaveServiceSettings.mockReset();
+    mockSaveServiceSettings.mockResolvedValue(undefined);
     const store = new Map<string, string>();
     Object.defineProperty(window, "localStorage", {
       configurable: true,
@@ -298,14 +330,36 @@ describe("AutoBatchPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "バンドル読込" }));
     expect(await screen.findByText("ep01")).toBeInTheDocument();
+    // Default service dest is "both" and folderPath is empty -> warning + disabled
+    expect(screen.getByRole("alert")).toHaveTextContent("セクション1で動画フォルダを指定してください");
+    expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).toBeDisabled();
+
+    // Fill section 1 folderPath -> warning clears & start becomes enabled
+    fireEvent.change(screen.getByPlaceholderText("D:\\Videos\\Drama_S01"), {
+      target: { value: "\\\\diskstation\\Drama2\\Show" },
+    });
+    expect(screen.queryByText(/セクション1で動画フォルダを指定してください/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).not.toBeDisabled();
 
     const cliReceive = buildCssCliCommand({
       settings: useAutoBatchStore.getState().settings,
       bundleDir: "G:\\CSS_Handoff\\ep01_aaaa",
+      outputDestSrc: "both",
+      outputDestJp: "source_dir",
     });
     expect(cliReceive).toContain('--from-handoff "G:\\CSS_Handoff\\ep01_aaaa"');
+    expect(cliReceive).toContain("--output-dest-src both");
+    expect(cliReceive).toContain("--output-dest-jp source_dir");
+    expect(cliReceive).toContain('--output-video-dir "\\\\diskstation\\Drama2\\Show"');
     expect(cliReceive).not.toContain("--input");
+
+    const cliReceiveWorkOnly = buildCssCliCommand({
+      settings: useAutoBatchStore.getState().settings,
+      bundleDir: "G:\\CSS_Handoff\\ep01_aaaa",
+      outputDestSrc: "work_dir",
+      outputDestJp: "work_dir",
+    });
+    expect(cliReceiveWorkOnly).not.toContain("--output-video-dir");
 
     // Switch back to 通常 -> hides folder input
     fireEvent.click(normalBtn);
@@ -334,6 +388,140 @@ describe("AutoBatchPage", () => {
     expect(legacyLoaded.handoffEnabled).toBe(true);
     expect(legacyLoaded.stopAfterHandoff).toBe(false);
     expect(resolveBatchProcessingMode(legacyLoaded)).toBe("handoff_and_continue");
+  });
+
+  it("syncs receive-mode output destination options to service settings and guards missing folderPath", async () => {
+    useAutoBatchStore.setState({
+      settings: {
+        ...DEFAULT_BATCH_SETTINGS,
+        handoffMode: "handoff_receive",
+        handoffDir: "G:\\CSS_Handoff",
+        folderPath: "",
+      },
+      handoffBundles: [
+        {
+          bundleDir: "G:\\CSS_Handoff\\ep01_aaaa",
+          manifestPath: "G:\\CSS_Handoff\\ep01_aaaa\\handoff_manifest.json",
+          jobId: "ep01_aaaa",
+          sourceFileName: "ep01.mp4",
+          baseName: "ep01",
+          language: "zh-CN",
+          mode: "dual",
+          engine1: "qwen3-asr",
+          alignedCount: 10,
+          createdAtUnix: 1798780000,
+        },
+      ],
+      selectedBundlePaths: ["G:\\CSS_Handoff\\ep01_aaaa"],
+    });
+
+    render(
+      <MemoryRouter>
+        <AutoBatchPage />
+      </MemoryRouter>,
+    );
+
+    const srcGroup = screen.getByRole("radiogroup", { name: "引き受けモード原語保存先" });
+    const jpGroup = screen.getByRole("radiogroup", { name: "引き受けモード日本語保存先" });
+
+    // Wait for initial getServiceSettings load before clicking options
+    await waitFor(() => {
+      expect(mockGetServiceSettings).toHaveBeenCalled();
+    });
+
+    // Switch both to バンドルの output -> no video folder required, start enabled
+    fireEvent.click(within(srcGroup).getByRole("radio", { name: "バンドルの output" }));
+    await waitFor(() => {
+      expect(mockSaveServiceSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ final_output_dest_src: "work_dir" }),
+      );
+    });
+    await waitFor(() => {
+      expect(within(jpGroup).getByRole("radio", { name: "バンドルの output" })).not.toBeDisabled();
+    });
+    fireEvent.click(within(jpGroup).getByRole("radio", { name: "バンドルの output" }));
+    await waitFor(() => {
+      expect(mockSaveServiceSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ final_output_dest_jp: "work_dir" }),
+      );
+    });
+    expect(screen.queryByText(/セクション1で動画フォルダを指定してください/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).not.toBeDisabled();
+
+    // Switch JP to 動画フォルダ while folderPath is empty -> warning + disabled
+    await waitFor(() => {
+      expect(within(jpGroup).getByRole("radio", { name: "動画フォルダ" })).not.toBeDisabled();
+    });
+    fireEvent.click(within(jpGroup).getByRole("radio", { name: "動画フォルダ" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("セクション1で動画フォルダを指定してください");
+    expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).toBeDisabled();
+  });
+
+  it("resolves handoff output dirs with deduplication and fallback rules", () => {
+    const bundleOut = "G:\\Drive\\bundle\\output";
+    const videoUnc = "\\\\diskstation\\Drama2\\Show";
+    expect(resolveHandoffOutputDirs("work_dir", bundleOut, videoUnc)).toEqual([bundleOut]);
+    expect(resolveHandoffOutputDirs("source_dir", bundleOut, videoUnc)).toEqual([videoUnc]);
+    expect(resolveHandoffOutputDirs("both", bundleOut, videoUnc)).toEqual([bundleOut, videoUnc]);
+    expect(resolveHandoffOutputDirs("both", bundleOut, "g:/drive/bundle/output/")).toEqual([bundleOut]);
+    expect(resolveHandoffOutputDirs("source_dir", bundleOut, "")).toEqual([]);
+
+    expect(resolveServiceOutputDests({ final_output_dest: "source_dir" })).toEqual({
+      outputDestSrc: "source_dir",
+      outputDestJp: "source_dir",
+    });
+    expect(
+      resolveServiceOutputDests({
+        final_output_dest: "work_dir",
+        final_output_dest_src: "invalid",
+        final_output_dest_jp: "both",
+      }),
+    ).toEqual({
+      outputDestSrc: "work_dir",
+      outputDestJp: "both",
+    });
+    expect(resolveServiceOutputDests({})).toEqual({
+      outputDestSrc: "both",
+      outputDestJp: "both",
+    });
+  });
+
+  it("blocks runHandoffReceiveBatch before invoking save_text_file when folderPath is empty for source_dir/both", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const mockInvoke = vi.mocked(invoke);
+    mockInvoke.mockClear();
+
+    mockGetServiceSettings.mockResolvedValue({
+      final_output_dest: "source_dir",
+      final_output_dest_src: "source_dir",
+      final_output_dest_jp: "work_dir",
+    });
+
+    await runHandoffReceiveBatch(
+      [
+        {
+          bundleDir: "G:\\CSS_Handoff\\ep01_aaaa",
+          manifestPath: "G:\\CSS_Handoff\\ep01_aaaa\\handoff_manifest.json",
+          jobId: "ep01_aaaa",
+          sourceFileName: "ep01.mp4",
+          baseName: "ep01",
+          language: "zh-CN",
+          mode: "dual",
+          engine1: "qwen3-asr",
+          alignedCount: 10,
+          createdAtUnix: 1798780000,
+        },
+      ],
+      {
+        ...DEFAULT_BATCH_SETTINGS,
+        handoffMode: "handoff_receive",
+        folderPath: "   ",
+      },
+    );
+
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(useAutoBatchStore.getState().lastError).toContain("1. 動画フォルダ");
+    expect(useAutoBatchStore.getState().isRunning).toBe(false);
   });
 
   it("hides the start button and shows only cancel while running", () => {

@@ -1225,9 +1225,17 @@ pub fn open_directory(path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn css_cli_binary_name(is_windows: bool) -> &'static str {
+    if is_windows {
+        "css-cli.exe"
+    } else {
+        "css-cli"
+    }
+}
+
 #[tauri::command]
 pub fn resolve_css_cli_path() -> Option<String> {
-    let bin_name = "css-cli.exe";
+    let bin_name = css_cli_binary_name(cfg!(windows));
     let mut candidates: Vec<PathBuf> = Vec::new();
     let exe_path = std::env::current_exe().ok();
     let exe_dir = exe_path.as_ref().and_then(|p| p.parent());
@@ -1806,5 +1814,11 @@ mod tests {
         assert!(!local_dir.join("stale.tmp").exists());
         assert!(local_dir.join("project.json").exists());
         assert!(local_dir.join("audio_16k.wav").exists());
+    }
+
+    #[test]
+    fn test_css_cli_binary_name_by_platform() {
+        assert_eq!(css_cli_binary_name(true), "css-cli.exe");
+        assert_eq!(css_cli_binary_name(false), "css-cli");
     }
 }

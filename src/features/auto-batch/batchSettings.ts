@@ -302,6 +302,23 @@ export function buildCssCliCommand(params: {
     } else if (settings.rerunFromStage && settings.rerunFromStage !== "resume") {
       rArgs.push("--rerun-from", settings.rerunFromStage);
     }
+    const rDestSrc = params.outputDestSrc ?? params.outputDest;
+    const rDestJp = params.outputDestJp ?? params.outputDest;
+    if (rDestSrc) {
+      rArgs.push("--output-dest-src", rDestSrc);
+    }
+    if (rDestJp) {
+      rArgs.push("--output-dest-jp", rDestJp);
+    }
+    const needsVideoDir =
+      rDestSrc === "source_dir" ||
+      rDestSrc === "both" ||
+      rDestJp === "source_dir" ||
+      rDestJp === "both";
+    const videoDir = (settings.folderPath ?? "").trim();
+    if (needsVideoDir && videoDir) {
+      rArgs.push("--output-video-dir", quoteCliArg(videoDir));
+    }
     rArgs.push("--resume", "true");
     return `${cdPrefix}${rArgs.join(" ")}`;
   }

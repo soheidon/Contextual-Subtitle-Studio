@@ -1,6 +1,11 @@
+import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useLocation, useNavigate } from "react-router-dom";
-import { History } from "lucide-react";
+import { Download, History } from "lucide-react";
+import {
+  createAppUpdaterController,
+  type AppUpdaterSnapshot,
+} from "../../lib/appUpdater";
 import { useTranscribeInputStore } from "../../stores/useTranscribeInputStore";
 import pkg from "../../../package.json";
 
@@ -32,6 +37,29 @@ export default function TopBar() {
   const disableReason = isTranscribing
     ? "文字起こし完了後に移動できます"
     : "文字起こしを実行すると移動できます";
+
+  const [updaterSnap, setUpdaterSnap] = useState<AppUpdaterSnapshot>({
+    state: "idle",
+    availableVersion: null,
+    progressPercent: null,
+    errorMessage: null,
+  });
+  const updaterRef = useRef<ReturnType<typeof createAppUpdaterController> | null>(null);
+
+  useEffect(() => {
+    const controller = createAppUpdaterController(undefined, (snap) => {
+      setUpdaterSnap(snap);
+    });
+    updaterRef.current = controller;
+    return () => {
+      updaterRef.current = null;
+      void controller.dispose();
+    };
+  }, []);
+
+  const isCheckingUpdate = updaterSnap.state === "checking";
+  const isInstallingUpdate = updaterSnap.state === "installing";
+  const hasAvailableUpdate = updaterSnap.state === "available";
 
   return (
     <header
@@ -101,7 +129,54 @@ export default function TopBar() {
         </nav>
 
         <span className="titlebar-version" title={`バージョン v${APP_VERSION}`}>
-          <History size={14} aria-hidden="true" />
+          {hasAvailableUpdate ? (
+            <button
+              type="button"
+              className="header-updater-btn header-updater-btn--available"
+              data-testid="btn-install-app-update"
+              title={
+                updaterSnap.availableVersion
+                  ? `新しいバージョン v${updaterSnap.availableVersion} が利用可能です`
+                  : "アップデートがあります"
+              }
+              aria-label="アップデートがあります"
+              onClick={() => void updaterRef.current?.installAvailableUpdate()}
+            >
+              <Download size={18} aria-hidden="true" />
+              <span className="header-updater-label">アップデートがあります</span>
+            </button>
+          ) : isInstallingUpdate ? (
+            <button
+              type="button"
+              className="header-updater-btn header-updater-btn--available"
+              data-testid="btn-install-app-update"
+              title="アップデート中"
+              aria-label="アップデート中"
+              disabled
+            >
+              <History size={18} className="header-updater-spin" aria-hidden="true" />
+              <span className="header-updater-label">
+                アップデート中...
+                {updaterSnap.progressPercent !== null ? ` (${updaterSnap.progressPercent}%)` : ""}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="header-updater-btn header-updater-btn--idle"
+              data-testid="btn-check-app-update"
+              title={isCheckingUpdate ? "アップデートを確認中" : "アップデートを確認"}
+              aria-label={isCheckingUpdate ? "アップデートを確認中" : "アップデートを確認"}
+              disabled={isCheckingUpdate}
+              onClick={() => void updaterRef.current?.checkForUpdates()}
+            >
+              <History
+                size={18}
+                className={isCheckingUpdate ? "header-updater-spin" : undefined}
+                aria-hidden="true"
+              />
+            </button>
+          )}
           <span>v{APP_VERSION}</span>
         </span>
       </div>
