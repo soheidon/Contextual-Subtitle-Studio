@@ -1,106 +1,60 @@
 # Contextual Subtitle Studio
 
-ドラマ特化型字幕翻訳ツール。英語SRT字幕を日本語字幕へ翻訳します。
+中国語・広東語・韓国語のドラマ動画から、**日本語字幕（SRT / ASS）を作成する Windows 用デスクトップアプリ**です。  
+最大の強みは、**2 つの音声認識（ASR）エンジンを組み合わせて高精度な文字起こし（正本）を作成できる点**です。2 つの認識結果と音声のタイムスタンプ合わせで整えた正本をもとに、AI によるテキスト補正・日本語翻訳・文字数調整・字幕出力までを一貫して行えます。
 
-## Features
+## 主な機能
 
-### 人物辞書
-- **多言語キャスト統合**: Douban（中国語）＋ TMDb（英語）＋ MDL のキャスト表を照合し、日中英＋ローマ字の4言語対応表を自動生成
-- **LLM漢字変換**: 簡体字の役名をLLMで日本語漢字に変換（バッチ処理・pending管理）
-- **キャラクター別名生成**: 翻訳辞書向けの名前バリエーション自動生成（ローマ字→カタカナ変換、肩書分解、反復パターン、所有格・接尾語分解、タイトル句分解）
-- **辞書エイリアス自動補完**: 用語集エントリにカタカナ・ローマ字エイリアスを自動付与
+### 画面構成（メインメニュー）
+- **連続字幕作成**: フォルダ内の動画を複数選択し、文字起こし → 時刻合わせ → LLM 補正 → 日本語翻訳 → 日本語コンパクト化 → SRT/ASS 保存までを連続実行
+- **文字起こし**: 単体ファイルでの文字起こし・時刻合わせおよびハンドオフバンドル出力
+- **正本編集**: 時刻合わせ済みテキストの確認・編集・補正履歴管理
+- **字幕作成**: 翻訳・コンパクト化・字幕ファイル（SRT / ASS）出力
+- **設定**: 原語／日本語別の最終保存先（2 ボタン重複選択）、一時ファイル削除タイミング、アクセントテーマ（Cobalt Blue / Burnt Orange）、ASR API / LLM プロバイダ・CLI ツール設定
 
-### 翻訳パイプライン
-- **JSON翻訳モード**: シーン単位で構造化JSON翻訳、タイムスタンプ保持、自動リトライ
-- **品質管理**: 重大度レベル（high/medium/low）・自動リトライ・空字幕フィルタ・字幕クレジット分類（削除/保持）
-- **バリデーション診断**: 中国語混入行の断片検出・シーン位置・タイムスタンプ詳細ログ出力・JSONレポート保存
-- **バリデーション重複抑制**: エントリ単位の警告で説明済みのカウント不一致を抑制
+### クラウド引き渡しモード（ハンドオフ）
+GPU PC と別 PC で作業を分担できます（動画・音声ファイルは同期フォルダへコピーせず、JSON バンドルのみ受け渡します）。
+- **通常**: この PC で全工程を実行
+- **引き渡し**: ASR と時刻合わせまで実行し、同期フォルダ（Google Drive / OneDrive / Dropbox 等）へ JSON バンドルを出力
+- **引き受け**: 別 PC でバンドルを読み込み、LLM 補正 → 翻訳 → コンパクト化 → 字幕出力を実行（Docker・ASR・動画不要）
+  - セクション 6 内で、原語・日本語それぞれ **「引き受けフォルダ」「元の動画フォルダ」の 2 ボタン重複選択** が可能（両方 ON で両方へ保存、最低 1 つ有効）
+  - セクション 6 内の **「元動画フォルダ」** 入力欄・フォルダ選択ボタンは、セクション 1（`1. 動画フォルダ & 対象選択`）と双方向リンク
 
-### SRT解析パイプライン
-- **あらすじ生成 (2.1)**: LLMによるドラマあらすじ要約と翻訳コンテキスト自動生成、中国語検出リトライ、既知名フィルタ
-- **シーン検出 (2.2)**: 登場人物・関係性・辞書強制適用を含むシーン境界解析
-- **シーン文脈解析 (2.3)**: シーン検出に統合、中国語散文検出・再試行
-- **中国語字幕サポート**: 中国語SRTを読み込み、固有名詞の日中表記ゆれをLLMで曖昧性解消、敬称マッピング、部族パターン対応
-- **表層形マッピング**: 中国語字幕からの日本語表層形自動生成（vitestテスト完備）
-- **解析結果の保存・復元**: `.srt_analysis/` ディレクトリに解析状態を永続化
+### 文字起こし（音声認識）とタイムスタンプ合わせ
+自分の PC（Docker）上で動画の音声を文字起こしし、**セリフの表示タイミング（開始・終了時刻）を音声にぴったり合わせます**。
+- **対応言語**: 中国語（`zh-CN`）・広東語（`yue-Hant-HK`）・韓国語（`ko-KR`）
+- **2 つの音声認識エンジンの併用（最大の強み）**: 2 つのエンジンで文字起こしした結果を組み合わせ、基準（アンカー）と音声の時刻合わせを行うことで、単一エンジンより高精度な正本を作成できます（1 つのエンジンだけでも実行可能）
+- 搭載エンジン（`runtime/`・Docker 実行）：
+  - `qwen3-asr` / `qwen3-asr-ko`
+  - `firered-asr2-aed`
+  - `glm-asr-nano`
+  - `cohere-transcribe2`
+  - `whisper-medium-komixv2`
+  - `forced-aligner`（セリフと音声の時刻を精密に合わせる専用モデル）
+- AI 補正でテキストが変わった箇所の、時刻の合わせ直しに対応
 
-### 未解決固有名詞解決
-- **ヒューリスティック抽出**: SRT本文全体から固有名詞候補を抽出（ノイズ除去パイプライン: 12段階フィルタ、所有格・短縮形・称号句フィルタ）
-- **AI未解決語確認**: OpenAI Responses API / Chat Completions / Gemini による個別・バッチ未解決語確認（5件チャンク分割、429自動リトライ）
-- **ChatGPT貼り付け解析**: ChatGPT返答を直接貼り付けて未解決固有名詞を一括解決（検索エイリアス・文脈付き）
-- **検索エイリアス生成**: 汎用接尾語（City, Palace, River等）の分解、タイトル句（X of Y）の分解、所有格除去
-- **エビデンスURL正規化**: 壊れたJSON断片を含むエビデンスURLを自動修復（3層防御）
+### AI 補正・日本語翻訳・コンパクト化
+- **Ollama / CLI（3 種類）/ API に対応**（工程ごとに個別に指定可能）：
+  - **Ollama**（ローカル LLM）
+  - **CLI（3 種類）**: **Codex CLI** / **DeepSeek Harness** / **Antigravity CLI**
+  - **API**: OpenAI / Anthropic / Google Gemini / DeepSeek 等
+- **日本語コンパクト化**: CPS（文字/秒）上限に基づき超過セリフを圧縮
 
-### 字幕翻訳 (v0.4.0)
-- **複数ファイル一括翻訳**: 翻訳準備状態スキャン、エピソード別進捗表示、一括翻訳・未翻訳のみ翻訳
-- **翻訳準備状態チェック**: 解析JSON・翻訳プロンプト・既存日本語SRTの有無を判定
-- **辞書強制適用**: 翻訳前のシーン検出時に辞書エイリアス・カタカナ表記を強制置換
+### CLI（`css-cli`）
+- サブコマンド: `run` / `status` / `benchmark` / `doctor`
+- `css-cli` は Tauri v2 の `externalBin`（sidecar）として**インストーラーに同梱**されます（`v0.10.3` 以降、単体 `css-cli.exe` の配布は廃止）。
+- 引き受けモード用の `--from-handoff`、`--output-video-dir`、`--output-dest-src`、`--output-dest-jp`、`--no-video-dir-export` に対応
 
-### 翻訳エンジン
-- **マルチプロバイダ対応**: DeepSeek, MiniMax, OpenAI互換API, Gemini, ローカルLLM
-- **工程別モデル選択**: あらすじ生成・シーン検出・文脈解析・固有名詞確認・字幕翻訳・漢字変換の各工程でモデルを個別指定
-- **プロバイダ別詳細設定**: モデル・base_url・APIキー・thinking mode をプロバイダごとに個別設定
-- **サービス設定永続化**: TMDb APIキー・SRTファイルパターンなどの設定を保持
+### アプリ内自動更新（Tauri v2 Updater）
+- ヘッダー右側の時計アイコンをクリックすると、GitHub Releases の `latest.json` を参照して更新確認を実行
+- 更新検出時は「アップデートがあります」ボタンへ切り替わり、ダウンロード進捗表示・minisign 署名検証・インストール・自動再起動まで実行
+- 更新確認・設定確認・適用時のエラーおよび状態遷移は、アプリ内ログ（ソース: `アップデーター`）に記録
 
-### その他
-- **作品検索パネル**: Douban / TMDb / MDL の作品URLを横断検索
-- **SRTフォルダ管理**: マルチファイル・パターンマッチ・エピソード抽出
-- **Rustログシステム**: 全バックエンド処理のログをフロントエンドパネルにリアルタイム表示（レベルフィルタ・保存・エクスポート）
+## インストール（Windows）
 
-## Architecture
-
-```
-[Frontend] Tauri v2 + React + TypeScript + Vite + Zustand
-[Backend]  Rust (scraper, merge, LLM client, translation pipeline, web search)
-[Storage]  JSON-based dictionary files, .srt_analysis/ directory
-[Testing]  Rust: cargo test (394 tests) | TypeScript: vitest
-```
-
-## Getting Started
-
-### Prerequisites
-
-- Node.js 18+
-- Rust 1.70+
-- Tauri v2 CLI
-
-### Install
-
-```bash
-npm install
-```
-
-### Development
-
-```bash
-npm run tauri dev
-```
-
-### Build
-
-```bash
-npm run tauri build
-```
-
-### Test
-
-```bash
-npm test                  # vitest (TypeScript)
-cd src-tauri && cargo test  # Rust
-```
-
-### TMDb API Key
-
-TMDbキャスト自動取得には TMDb API key が必要です（無料）。
-
-1. [themoviedb.org](https://www.themoviedb.org) でアカウント作成
-2. API v3 Key を取得
-3. アプリの設定画面で `TMDB_API_KEY` を保存
+[GitHub Releases](https://github.com/soheidon/Contextual-Subtitle-Studio/releases/latest) から最新のインストーラー（`Contextual.Subtitle.Studio_*_x64-setup.exe`）をダウンロードして実行してください。  
+`css-cli.exe` はインストーラーに同梱されているため、単体でダウンロードする必要はありません。
 
 ## License
 
 MIT — see [LICENSE](./LICENSE) for details.
-
-## Attribution
-
-This product uses the TMDB API but is not endorsed or certified by TMDB.
