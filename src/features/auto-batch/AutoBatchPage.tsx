@@ -13,7 +13,11 @@ import {
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { joinDirPath } from "../../lib/pathUtils";
+import {
+  isOutputDestSelected,
+  joinDirPath,
+  toggleOutputDest,
+} from "../../lib/pathUtils";
 import { getServiceSettings, saveServiceSettings } from "../../lib/tauri";
 import { WorkDirCard } from "../../components/common/WorkDirCard";
 import { EngineSelector } from "../pipeline/EngineSelector";
@@ -391,6 +395,21 @@ export function AutoBatchPage() {
       }
     } catch (e) {
       addLog("error", "自動連続字幕作成", `引き渡し先フォルダの選択に失敗: ${String(e)}`);
+    }
+  };
+
+  const handleSelectReceiveVideoDir = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "保存先の動画フォルダを選択（1. 動画フォルダと連動）",
+      });
+      if (selected && typeof selected === "string") {
+        updateSettings({ folderPath: selected });
+      }
+    } catch (e) {
+      addLog("error", "自動連続字幕作成", `動画フォルダの選択に失敗: ${String(e)}`);
     }
   };
 
@@ -1174,8 +1193,10 @@ export function AutoBatchPage() {
               style={{
                 display: "flex",
                 flexDirection: "column",
+                width: "100%",
+                boxSizing: "border-box",
                 gap: 8,
-                padding: 10,
+                padding: "10px 14px",
                 borderRadius: 8,
                 border: "1px solid var(--outline-variant)",
                 backgroundColor: "var(--accent-surface)",
@@ -1196,16 +1217,16 @@ export function AutoBatchPage() {
                     style={{
                       display: "flex",
                       alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
+                      justifyContent: "flex-start",
+                      gap: 16,
                       flexWrap: "wrap",
                     }}
                   >
-                    <span style={{ fontSize: 12, color: "var(--on-surface-variant)", minWidth: 48 }}>
+                    <span style={{ fontSize: 12, color: "var(--on-surface-variant)", minWidth: 56 }}>
                       {row.label}
                     </span>
                     <div
-                      role="radiogroup"
+                      role="group"
                       aria-label={`引き受けモード${row.label}保存先`}
                       style={{
                         display: "inline-flex",
@@ -1219,20 +1240,22 @@ export function AutoBatchPage() {
                     >
                       {(
                         [
-                          { id: "work_dir" as const, label: "バンドルの output" },
-                          { id: "source_dir" as const, label: "動画フォルダ" },
-                          { id: "both" as const, label: "両方" },
+                          { id: "work_dir" as const, label: "引き受けフォルダ" },
+                          { id: "source_dir" as const, label: "元の動画フォルダ" },
                         ] as const
                       ).map((opt) => {
-                        const active = row.value === opt.id;
+                        const active = isOutputDestSelected(row.value, opt.id);
                         return (
                           <button
                             key={opt.id}
                             type="button"
-                            role="radio"
-                            aria-checked={active}
+                            aria-pressed={active}
                             disabled={isRunning || savingOutputDest}
-                            onClick={() => void handleChangeReceiveOutputDest(row.target, opt.id)}
+                            onClick={() => {
+                              const next = toggleOutputDest(row.value, opt.id);
+                              if (next === row.value) return;
+                              void handleChangeReceiveOutputDest(row.target, next);
+                            }}
                             style={{
                               padding: "4px 10px",
                               borderRadius: 6,
@@ -1253,16 +1276,30 @@ export function AutoBatchPage() {
                   </div>
                 ))}
               </div>
-              {(cliOutputDestSrc !== "work_dir" || cliOutputDestJp !== "work_dir") && (
-                <div style={{ fontSize: 12, color: "var(--on-surface-variant)" }}>
-                  動画フォルダの参照先（1. 動画フォルダと連動）:{" "}
-                  {settings.folderPath.trim() ? (
-                    <code style={{ wordBreak: "break-all" }}>{settings.folderPath.trim()}</code>
-                  ) : (
-                    <span>（未入力）</span>
-                  )}
-                </div>
-              )}
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
+                <span style={{ fontSize: 12, color: "var(--on-surface-variant)", whiteSpace: "nowrap" }}>
+                  元動画フォルダ
+                </span>
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ flex: 1, minWidth: 260, fontSize: 12 }}
+                  value={settings.folderPath}
+                  disabled={isRunning}
+                  onChange={(e) => updateSettings({ folderPath: e.target.value })}
+                  placeholder="D:\Videos\Drama_S01"
+                  aria-label="引き受けモードの動画フォルダ（1. 動画フォルダと連動）"
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={isRunning}
+                  onClick={() => void handleSelectReceiveVideoDir()}
+                >
+                  <FolderOpen size={14} aria-hidden="true" />
+                  フォルダ選択
+                </button>
+              </div>
               {receiveVideoDirMissing && (
                 <div style={{ fontSize: 12, color: "#ba1a1a" }} role="alert">
                   セクション1で動画フォルダを指定してください（動画フォルダ保存が有効な言語があります）。

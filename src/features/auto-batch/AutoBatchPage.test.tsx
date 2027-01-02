@@ -334,10 +334,14 @@ describe("AutoBatchPage", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("セクション1で動画フォルダを指定してください");
     expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).toBeDisabled();
 
-    // Fill section 1 folderPath -> warning clears & start becomes enabled
-    fireEvent.change(screen.getByPlaceholderText("D:\\Videos\\Drama_S01"), {
+    // Fill receive-mode linked video folder input -> syncs with section 1 & enables start
+    const receiveVideoInput = screen.getByLabelText(
+      "引き受けモードの動画フォルダ（1. 動画フォルダと連動）",
+    );
+    fireEvent.change(receiveVideoInput, {
       target: { value: "\\\\diskstation\\Drama2\\Show" },
     });
+    expect(useAutoBatchStore.getState().settings.folderPath).toBe("\\\\diskstation\\Drama2\\Show");
     expect(screen.queryByText(/セクション1で動画フォルダを指定してください/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).not.toBeDisabled();
 
@@ -421,25 +425,40 @@ describe("AutoBatchPage", () => {
       </MemoryRouter>,
     );
 
-    const srcGroup = screen.getByRole("radiogroup", { name: "引き受けモード原語保存先" });
-    const jpGroup = screen.getByRole("radiogroup", { name: "引き受けモード日本語保存先" });
+    const srcGroup = screen.getByRole("group", { name: "引き受けモード原語保存先" });
+    const jpGroup = screen.getByRole("group", { name: "引き受けモード日本語保存先" });
+
+    // 「両方」ボタンは存在せず、2ボタン重複選択になっていること
+    expect(within(srcGroup).queryByText("両方")).not.toBeInTheDocument();
+    expect(within(jpGroup).queryByText("両方")).not.toBeInTheDocument();
 
     // Wait for initial getServiceSettings load before clicking options
     await waitFor(() => {
       expect(mockGetServiceSettings).toHaveBeenCalled();
     });
 
-    // Switch both to バンドルの output -> no video folder required, start enabled
-    fireEvent.click(within(srcGroup).getByRole("radio", { name: "バンドルの output" }));
+    // 初期状態は "both" -> 両ボタンが aria-pressed="true"
+    expect(within(srcGroup).getByRole("button", { name: "引き受けフォルダ" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(srcGroup).getByRole("button", { name: "元の動画フォルダ" })).toHaveAttribute("aria-pressed", "true");
+
+    // 元の動画フォルダを OFF にすると "work_dir" になる
+    fireEvent.click(within(srcGroup).getByRole("button", { name: "元の動画フォルダ" }));
     await waitFor(() => {
       expect(mockSaveServiceSettings).toHaveBeenCalledWith(
         expect.objectContaining({ final_output_dest_src: "work_dir" }),
       );
     });
     await waitFor(() => {
-      expect(within(jpGroup).getByRole("radio", { name: "バンドルの output" })).not.toBeDisabled();
+      expect(within(jpGroup).getByRole("button", { name: "元の動画フォルダ" })).not.toBeDisabled();
     });
-    fireEvent.click(within(jpGroup).getByRole("radio", { name: "バンドルの output" }));
+    // 最後の 1 つ (引き受けフォルダ) を押しても OFF にならない（最低1つ有効）
+    mockSaveServiceSettings.mockClear();
+    fireEvent.click(within(srcGroup).getByRole("button", { name: "引き受けフォルダ" }));
+    expect(within(srcGroup).getByRole("button", { name: "引き受けフォルダ" })).toHaveAttribute("aria-pressed", "true");
+    expect(mockSaveServiceSettings).not.toHaveBeenCalled();
+
+    // 日本語側も 元の動画フォルダ を OFF -> 両方 work_dir -> 警告消滅 & 開始有効
+    fireEvent.click(within(jpGroup).getByRole("button", { name: "元の動画フォルダ" }));
     await waitFor(() => {
       expect(mockSaveServiceSettings).toHaveBeenCalledWith(
         expect.objectContaining({ final_output_dest_jp: "work_dir" }),
@@ -448,11 +467,16 @@ describe("AutoBatchPage", () => {
     expect(screen.queryByText(/セクション1で動画フォルダを指定してください/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).not.toBeDisabled();
 
-    // Switch JP to 動画フォルダ while folderPath is empty -> warning + disabled
+    // 日本語側で 元の動画フォルダ を再び ON にすると "both" -> folderPath 空なので警告 & 開始無効
     await waitFor(() => {
-      expect(within(jpGroup).getByRole("radio", { name: "動画フォルダ" })).not.toBeDisabled();
+      expect(within(jpGroup).getByRole("button", { name: "元の動画フォルダ" })).not.toBeDisabled();
     });
-    fireEvent.click(within(jpGroup).getByRole("radio", { name: "動画フォルダ" }));
+    fireEvent.click(within(jpGroup).getByRole("button", { name: "元の動画フォルダ" }));
+    await waitFor(() => {
+      expect(mockSaveServiceSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ final_output_dest_jp: "both" }),
+      );
+    });
     expect(screen.getByRole("alert")).toHaveTextContent("セクション1で動画フォルダを指定してください");
     expect(screen.getByRole("button", { name: /選択した 1 件の引き受け処理を実行/ })).toBeDisabled();
   });

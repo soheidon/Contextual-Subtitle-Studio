@@ -1,5 +1,27 @@
 export type FinalOutputDest = "both" | "work_dir" | "source_dir";
+export type OutputDestTarget = "work_dir" | "source_dir";
 export type TempFileCleanup = "keep" | "after_transcribe" | "after_export";
+
+export function isOutputDestSelected(
+  dest: FinalOutputDest,
+  target: OutputDestTarget,
+): boolean {
+  return dest === "both" || dest === target;
+}
+
+export function toggleOutputDest(
+  current: FinalOutputDest,
+  target: OutputDestTarget,
+): FinalOutputDest {
+  const hasWork = isOutputDestSelected(current, "work_dir");
+  const hasSource = isOutputDestSelected(current, "source_dir");
+  const nextWork = target === "work_dir" ? !hasWork : hasWork;
+  const nextSource = target === "source_dir" ? !hasSource : hasSource;
+  // Always keep at least one destination active.
+  if (!nextWork && !nextSource) return current;
+  if (nextWork && nextSource) return "both";
+  return nextWork ? "work_dir" : "source_dir";
+}
 
 export function isUncPath(path: string): boolean {
   const trimmed = path.trim();
